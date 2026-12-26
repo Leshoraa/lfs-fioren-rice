@@ -35,6 +35,13 @@ def patch_file(root, rel, repls):
 def main():
     root = sys.argv[1]
 
+    # 0. config.mk: LFS prefix /usr and build without XWayland (so native `make` works cleanly)
+    patch_file(root, "config.mk", [
+        ("PREFIX     = /usr/local", "PREFIX     = /usr"),
+        ("XWAYLAND = -DXWAYLAND", "# XWAYLAND = -DXWAYLAND"),
+        ("XLIBS    = xcb xcb-icccm", "# XLIBS    = xcb xcb-icccm"),
+    ])
+
     # 1. orbit.h: only add last_parent_id (for re-attaching after detach)
     patch_file(root, "src/core/orbit.h", [
         (
