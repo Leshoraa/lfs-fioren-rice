@@ -1,0 +1,6 @@
+#!/bin/sh
+if [ $# -eq 0 ]; then
+    echo "Pakai: wl-run <app> [arg...]" >&2
+    exit 1
+fi
+exec "$@" --ozone-platform=wayland --no-sandbox

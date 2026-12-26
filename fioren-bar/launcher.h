@@ -1,0 +1,846 @@
+#ifndef FIOREN_LAUNCHER_H
+#define FIOREN_LAUNCHER_H
+
+#include <xkbcommon/xkbcommon.h>
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_ONLY_BMP
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#include "stb_image.h"
+#pragma GCC diagnostic pop
+
+#define LN_W 524.0
+#define LN_BODY_H 228.0
+#define LN_ROWS 5
+#define LN_ANIM_SEC 0.16
+#define LN_LEFT_W 178.0
+#define LN_IMG_H (LN_BODY_H - 16.0)
+
+typedef struct {
+    char name[96];
+    char name_lc[96];
+    char exec[320];
+    char icon[8];
+    char tag[12];
+    bool terminal;
+} LnEntry;
+
+static bool g_ln_open = false;
+static double g_ln_prog = 0.0;
+static double g_ln_anim_t0 = 0.0;
+static double g_ln_anim_from = 0.0;
+static double g_ln_anim_to = 0.0;
+static bool g_ln_animating = false;
+
+static int g_ln_mode = 0; /* 0 = Apps (.desktop), 1 = Run ($PATH) */
+static char g_ln_query[128] = "";
+static int g_ln_sel = 0;
+static int g_ln_scroll = 0;
+
+static LnEntry *g_ln_all = NULL;
+static int g_ln_nall = 0;
+static int g_ln_cap = 0;
+static int *g_ln_filt = NULL;
+static int g_ln_nfilt = 0;
+
+static cairo_surface_t *g_ln_wp_surf = NULL;
+static int g_ln_wp_scale = 0;
+static const char *g_ln_wp_override = NULL;
+
+static struct wl_keyboard *g_kbd = NULL;
+static struct xkb_context *g_xkb_ctx = NULL;
+static struct xkb_keymap *g_xkb_keymap = NULL;
+static struct xkb_state *g_xkb_state = NULL;
+static int32_t g_kbd_rate = 30;
+static int32_t g_kbd_delay = 400;
+static uint32_t g_kbd_rep_key = 0;
+static double g_kbd_rep_next = 0.0;
+
+static double ln_now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void ln_str_lower(const char *src, char *dst, size_t cap) {
+    size_t i = 0;
+    while (src[i] && i + 1 < cap) {
+        dst[i] = (char)tolower((unsigned char)src[i]);
+        i++;
+    }
+    dst[i] = 0;
+}
+
+static void ln_free_entries(void) {
+    free(g_ln_all); g_ln_all = NULL; g_ln_nall = 0; g_ln_cap = 0;
+    free(g_ln_filt); g_ln_filt = NULL; g_ln_nfilt = 0;
+}
+
+static void ln_free_wp(void) {
+    if (g_ln_wp_surf) {
+        cairo_surface_destroy(g_ln_wp_surf);
+        g_ln_wp_surf = NULL;
+        g_ln_wp_scale = 0;
+    }
+}
+
+static bool ln_has_name_lc(const char *lc) {
+    for (int i = 0; i < g_ln_nall; i++) {
+        if (!strcmp(g_ln_all[i].name_lc, lc))
+            return true;
+    }
+    return false;
+}
+
+static void ln_push_entry(const char *name, const char *exec, const char *icon,
+                          const char *tag, bool terminal) {
+    if (!name[0] || !exec[0]) return;
+    char lc[96];
+    ln_str_lower(name, lc, sizeof(lc));
+    if (ln_has_name_lc(lc)) return;
+    if (g_ln_nall >= g_ln_cap) {
+        int ncap = g_ln_cap ? g_ln_cap * 2 : 64;
+        LnEntry *nb = realloc(g_ln_all, (size_t)ncap * sizeof(*nb));
+        if (!nb) return;
+        g_ln_all = nb;
+        g_ln_cap = ncap;
+    }
+    LnEntry *e = &g_ln_all[g_ln_nall++];
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    snprintf(e->name_lc, sizeof(e->name_lc), "%s", lc);
+    snprintf(e->exec, sizeof(e->exec), "%s", exec);
+    snprintf(e->icon, sizeof(e->icon), "%s", icon);
+    snprintf(e->tag, sizeof(e->tag), "%s", tag);
+    e->terminal = terminal;
+}
+
+static int ln_cmp_entry(const void *a, const void *b) {
+    const LnEntry *ea = a, *eb = b;
+    return strcmp(ea->name_lc, eb->name_lc);
+}
+
+static void ln_strip_field_codes(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 1 < cap; i++) {
+        if (src[i] == '%' && src[i + 1]) {
+            char n = src[++i];
+            if (n == '%') dst[j++] = '%';
+            continue;
+        }
+        dst[j++] = src[i];
+    }
+    while (j > 0 && (dst[j - 1] == ' ' || dst[j - 1] == '\t')) j--;
+    dst[j] = 0;
+}
+
+static void ln_classify_app(const char *name_lc, const char *path, bool terminal,
+                            const char **out_ico, const char **out_tag) {
+    bool is_nix = (strstr(path, ".nix-profile") || strstr(path, "/nix/store"));
+    const char *ico = "\U000f01a7";
+    const char *tag = is_nix ? "nix" : "app";
+
+    if (strstr(name_lc, "underterm") || strstr(name_lc, "kitty") || strstr(name_lc, "alacritty") ||
+        strstr(name_lc, "wezterm") || strstr(name_lc, "foot") || strstr(name_lc, "terminal") || terminal) {
+        ico = "\U000f018d";
+        if (!is_nix) tag = "term";
+    } else if (strstr(name_lc, "firefox")) {
+        ico = "\uf269";
+        if (!is_nix) tag = "web";
+    } else if (strstr(name_lc, "chrom") || strstr(name_lc, "brave") || strstr(name_lc, "zen") || strstr(name_lc, "browser")) {
+        ico = "\U000f0239";
+        if (!is_nix) tag = "web";
+    } else if (strstr(name_lc, "antigravity") || strstr(name_lc, "code") || strstr(name_lc, "nvim") ||
+               strstr(name_lc, "vim") || strstr(name_lc, "zed")) {
+        ico = "\uf121";
+        if (!is_nix) tag = "code";
+    } else if (strstr(name_lc, "wifi")) {
+        ico = "\U000f05a9";
+        tag = "tui";
+    } else if (strstr(name_lc, "btop") || strstr(name_lc, "htop") || strstr(name_lc, "top")) {
+        ico = "\U000f01a7";
+        if (!is_nix) tag = "tui";
+    } else if (strstr(name_lc, "spotify") || strstr(name_lc, "mpv") || strstr(name_lc, "vlc") || strstr(name_lc, "music")) {
+        ico = "\uf001";
+        if (!is_nix) tag = "media";
+    } else if (strstr(name_lc, "file") || strstr(name_lc, "thunar") || strstr(name_lc, "yazi") || strstr(name_lc, "ranger")) {
+        ico = "\uf07b";
+        if (!is_nix) tag = "files";
+    }
+    *out_ico = ico;
+    *out_tag = tag;
+}
+
+static void ln_parse_desktop_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    bool in_main = false, nodisplay = false, hidden = false, term = false;
+    char type[32] = "", name[96] = "", exec_raw[320] = "", line[512];
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        if (!n || line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_main = !strcmp(line, "[Desktop Entry]");
+            continue;
+        }
+        if (!in_main) continue;
+        if (!strncmp(line, "Type=", 5)) snprintf(type, sizeof(type), "%.31s", line + 5);
+        else if (!strncmp(line, "Name=", 5) && !name[0]) snprintf(name, sizeof(name), "%.95s", line + 5);
+        else if (!strncmp(line, "Exec=", 5) && !exec_raw[0]) snprintf(exec_raw, sizeof(exec_raw), "%.319s", line + 5);
+        else if (!strcmp(line, "NoDisplay=true")) nodisplay = true;
+        else if (!strcmp(line, "Hidden=true")) hidden = true;
+        else if (!strcmp(line, "Terminal=true")) term = true;
+    }
+    fclose(f);
+    if (nodisplay || hidden || !name[0] || !exec_raw[0]) return;
+    if (type[0] && strcmp(type, "Application") != 0) return;
+
+    char exec_clean[320], name_lc[96];
+    ln_strip_field_codes(exec_raw, exec_clean, sizeof(exec_clean));
+    ln_str_lower(name, name_lc, sizeof(name_lc));
+    const char *ico = NULL, *tag = NULL;
+    ln_classify_app(name_lc, path, term, &ico, &tag);
+    ln_push_entry(name, exec_clean, ico, tag, term);
+}
+
+static void ln_scan_desktop_dir(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        size_t nl = strlen(de->d_name);
+        if (nl < 9 || strcmp(de->d_name + nl - 8, ".desktop") != 0) continue;
+        char full[512];
+        snprintf(full, sizeof(full), "%s/%.200s", dir, de->d_name);
+        ln_parse_desktop_file(full);
+    }
+    closedir(d);
+}
+
+static void ln_scan_apps(void) {
+    ln_free_entries();
+    const char *home = getenv("HOME");
+    const char *xdh = getenv("XDG_DATA_HOME");
+    char buf[512];
+    if (xdh && xdh[0]) {
+        snprintf(buf, sizeof(buf), "%s/applications", xdh);
+        ln_scan_desktop_dir(buf);
+    } else if (home && home[0]) {
+        snprintf(buf, sizeof(buf), "%s/.local/share/applications", home);
+        ln_scan_desktop_dir(buf);
+    }
+    if (home && home[0]) {
+        snprintf(buf, sizeof(buf), "%s/.nix-profile/share/applications", home);
+        ln_scan_desktop_dir(buf);
+    }
+    const char *xdd = getenv("XDG_DATA_DIRS");
+    char dirs[1024];
+    snprintf(dirs, sizeof(dirs), "%s", (xdd && xdd[0]) ? xdd : "/usr/local/share:/usr/share");
+    char *save = NULL;
+    for (char *tok = strtok_r(dirs, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
+        if (!tok[0]) continue;
+        snprintf(buf, sizeof(buf), "%s/applications", tok);
+        ln_scan_desktop_dir(buf);
+    }
+    if (access("/usr/local/sbin/wifi-tui", X_OK) == 0)
+        ln_push_entry("wifi-tui", "doas wifi-tui", "\U000f05a9", "tui", true);
+    if (g_ln_nall > 1)
+        qsort(g_ln_all, (size_t)g_ln_nall, sizeof(*g_ln_all), ln_cmp_entry);
+}
+
+static void ln_scan_run(void) {
+    ln_free_entries();
+    const char *path = getenv("PATH");
+    if (!path || !path[0]) path = "/usr/local/bin:/usr/bin";
+    char copy[1024];
+    snprintf(copy, sizeof(copy), "%s", path);
+    char *save = NULL;
+    for (char *dir = strtok_r(copy, ":", &save); dir; dir = strtok_r(NULL, ":", &save)) {
+        if (!dir[0]) continue;
+        DIR *d = opendir(dir);
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (de->d_name[0] == '.') continue;
+            char full[512];
+            snprintf(full, sizeof(full), "%s/%.200s", dir, de->d_name);
+            if (access(full, X_OK) != 0) continue;
+            char target[256];
+            ssize_t rl = readlink(full, target, sizeof(target) - 1);
+            bool is_nix = false;
+            if (rl > 0) {
+                target[rl] = 0;
+                is_nix = (strstr(target, "/nix/") != NULL);
+            } else {
+                is_nix = (strstr(dir, ".nix-profile") || strstr(dir, "/nix/store"));
+            }
+            ln_push_entry(de->d_name, de->d_name, "\uf120", is_nix ? "nix" : "run", false);
+        }
+        closedir(d);
+    }
+    if (g_ln_nall > 1)
+        qsort(g_ln_all, (size_t)g_ln_nall, sizeof(*g_ln_all), ln_cmp_entry);
+}
+
+typedef struct { int idx; int score; } LnMatch;
+static int ln_cmp_match(const void *a, const void *b) {
+    const LnMatch *ma = a, *mb = b;
+    if (ma->score != mb->score) return ma->score - mb->score;
+    return strcmp(g_ln_all[ma->idx].name_lc, g_ln_all[mb->idx].name_lc);
+}
+
+static void ln_refilter(void) {
+    free(g_ln_filt);
+    g_ln_filt = NULL;
+    g_ln_nfilt = 0;
+    if (g_ln_nall <= 0) { g_ln_sel = g_ln_scroll = 0; return; }
+
+    char qlc[128];
+    ln_str_lower(g_ln_query, qlc, sizeof(qlc));
+    LnMatch *ms = malloc((size_t)g_ln_nall * sizeof(*ms));
+    if (!ms) return;
+    int nm = 0;
+    for (int i = 0; i < g_ln_nall; i++) {
+        if (!qlc[0]) {
+            ms[nm++] = (LnMatch){ i, 0 };
+            continue;
+        }
+        const char *hit = strstr(g_ln_all[i].name_lc, qlc);
+        if (!hit) continue;
+        int score = (hit == g_ln_all[i].name_lc) ? 0
+                  : (hit[-1] == '-' || hit[-1] == '_' || hit[-1] == ' ') ? 1 : 2;
+        ms[nm++] = (LnMatch){ i, score };
+    }
+    if (nm > 1) qsort(ms, (size_t)nm, sizeof(*ms), ln_cmp_match);
+    g_ln_filt = malloc((size_t)(nm > 0 ? nm : 1) * sizeof(int));
+    if (g_ln_filt) {
+        for (int i = 0; i < nm; i++) g_ln_filt[i] = ms[i].idx;
+        g_ln_nfilt = nm;
+    }
+    free(ms);
+    if (g_ln_sel >= g_ln_nfilt) g_ln_sel = g_ln_nfilt > 0 ? g_ln_nfilt - 1 : 0;
+    if (g_ln_sel < 0) g_ln_sel = 0;
+    if (g_ln_sel < g_ln_scroll) g_ln_scroll = g_ln_sel;
+    if (g_ln_sel >= g_ln_scroll + LN_ROWS) g_ln_scroll = g_ln_sel - LN_ROWS + 1;
+    if (g_ln_scroll < 0) g_ln_scroll = 0;
+}
+
+static void ln_load_entries(void) {
+    if (g_ln_mode == 0) ln_scan_apps();
+    else ln_scan_run();
+    ln_refilter();
+}
+
+static void ln_find_wallpaper_path(char *out, size_t cap) {
+    if (g_ln_wp_override && g_ln_wp_override[0]) {
+        snprintf(out, cap, "%s", g_ln_wp_override);
+        return;
+    }
+    FILE *f = fopen("/etc/progressive/config.py", "r");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            char *p = strstr(line, "rootimage");
+            if (!p) continue;
+            char *eq = strchr(p, '=');
+            if (!eq) continue;
+            char *q = strchr(eq, '"');
+            if (!q) q = strchr(eq, '\'');
+            if (!q) continue;
+            char quote = *q++;
+            char *e = strchr(q, quote);
+            if (!e || e == q) continue;
+            size_t len = (size_t)(e - q);
+            if (len >= cap) len = cap - 1;
+            char raw[384];
+            if (len >= sizeof(raw)) len = sizeof(raw) - 1;
+            memcpy(raw, q, len);
+            raw[len] = 0;
+            if (raw[0] == '~' && raw[1] == '/') {
+                const char *home = getenv("HOME");
+                if (home) snprintf(out, cap, "%s/%s", home, raw + 2);
+                else snprintf(out, cap, "%s", raw);
+            } else {
+                snprintf(out, cap, "%s", raw);
+            }
+            fclose(f);
+            return;
+        }
+        fclose(f);
+    }
+    snprintf(out, cap, "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg");
+}
+
+static void ln_ensure_wp(int sc) {
+    if (sc < 1) sc = 1;
+    if (g_ln_wp_surf && g_ln_wp_scale == sc) return;
+    ln_free_wp();
+
+    char path[384];
+    ln_find_wallpaper_path(path, sizeof(path));
+    int iw = 0, ih = 0, comp = 0;
+    unsigned char *px = stbi_load(path, &iw, &ih, &comp, 4);
+    if (!px || iw <= 0 || ih <= 0) {
+        if (px) stbi_image_free(px);
+        return;
+    }
+
+    int dw = (int)ceil(LN_LEFT_W * sc);
+    int dh = (int)ceil(LN_IMG_H * sc);
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
+    unsigned char *dst = cairo_image_surface_get_data(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+
+    double scale = fmax((double)dw / (double)iw, (double)dh / (double)ih) * 1.15;
+    double ox = (iw - dw / scale) * 0.5;
+    double oy = (ih - dh / scale) * 0.35;
+
+    for (int y = 0; y < dh; y++) {
+        double sy = oy + y / scale;
+        int y0 = (int)floor(sy);
+        double fy = sy - y0;
+        if (y0 < 0) { y0 = 0; fy = 0; }
+        if (y0 >= ih - 1) { y0 = ih - 1; fy = 0; }
+        int y1 = (y0 + 1 < ih) ? y0 + 1 : y0;
+        uint32_t *row = (uint32_t *)(dst + y * stride);
+        for (int x = 0; x < dw; x++) {
+            double sx = ox + x / scale;
+            int x0 = (int)floor(sx);
+            double fx = sx - x0;
+            if (x0 < 0) { x0 = 0; fx = 0; }
+            if (x0 >= iw - 1) { x0 = iw - 1; fx = 0; }
+            int x1 = (x0 + 1 < iw) ? x0 + 1 : x0;
+            const unsigned char *p00 = px + (y0 * iw + x0) * 4;
+            const unsigned char *p10 = px + (y0 * iw + x1) * 4;
+            const unsigned char *p01 = px + (y1 * iw + x0) * 4;
+            const unsigned char *p11 = px + (y1 * iw + x1) * 4;
+            unsigned rgb[3];
+            for (int c = 0; c < 3; c++) {
+                double top = p00[c] + (p10[c] - p00[c]) * fx;
+                double bot = p01[c] + (p11[c] - p01[c]) * fx;
+                rgb[c] = (unsigned)(top + (bot - top) * fy + 0.5);
+                if (rgb[c] > 255) rgb[c] = 255;
+            }
+            /* Cairo ARGB32 little-endian: B, G, R, A */
+            row[x] = (0xFFu << 24) | (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
+        }
+    }
+    stbi_image_free(px);
+    cairo_surface_mark_dirty(surf);
+    g_ln_wp_surf = surf;
+    g_ln_wp_scale = sc;
+}
+
+static void ln_set_kbd_interactivity(bool exclusive) {
+    if (!g_layer) return;
+    zwlr_layer_surface_v1_set_keyboard_interactivity(
+        g_layer,
+        exclusive ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+                  : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    if (g_surface) wl_surface_commit(g_surface);
+}
+
+static void ln_open(void) {
+    g_ln_open = true;
+    g_ln_query[0] = 0;
+    g_ln_sel = 0;
+    g_ln_scroll = 0;
+    g_kbd_rep_key = 0;
+    ln_load_entries();
+    ln_ensure_wp(g_output_scale > 0 ? g_output_scale : 1);
+    g_ln_anim_from = g_ln_prog;
+    g_ln_anim_to = 1.0;
+    g_ln_anim_t0 = ln_now_sec();
+    g_ln_animating = true;
+    ln_set_kbd_interactivity(true);
+    g_dirty = true;
+}
+
+static void ln_close(void) {
+    if (!g_ln_open && g_ln_prog <= 0.0) return;
+    g_ln_open = false;
+    g_kbd_rep_key = 0;
+    g_ln_anim_from = g_ln_prog;
+    g_ln_anim_to = 0.0;
+    g_ln_anim_t0 = ln_now_sec();
+    g_ln_animating = true;
+    ln_set_kbd_interactivity(false);
+    g_dirty = true;
+}
+
+static void ln_toggle(void) {
+    if (g_ln_open) ln_close();
+    else ln_open();
+}
+
+static void ln_tick_anim(void) {
+    if (!g_ln_animating) return;
+    double elapsed = ln_now_sec() - g_ln_anim_t0;
+    double p = elapsed / LN_ANIM_SEC;
+    if (p >= 1.0) {
+        g_ln_prog = g_ln_anim_to;
+        g_ln_animating = false;
+        if (!g_ln_open && g_ln_prog <= 0.001) {
+            g_ln_prog = 0.0;
+            ln_free_entries();
+            ln_free_wp();
+        }
+    } else if (p <= 0.0) {
+        g_ln_prog = g_ln_anim_from;
+    } else {
+        g_ln_prog = g_ln_anim_from + (g_ln_anim_to - g_ln_anim_from) * p;
+    }
+    g_dirty = true;
+}
+
+static void ln_launch_selected(void) {
+    char cmd[400] = "";
+    if (g_ln_nfilt > 0 && g_ln_sel >= 0 && g_ln_sel < g_ln_nfilt) {
+        const LnEntry *e = &g_ln_all[g_ln_filt[g_ln_sel]];
+        if (e->terminal)
+            snprintf(cmd, sizeof(cmd), "underterm -e %s", e->exec);
+        else
+            snprintf(cmd, sizeof(cmd), "%s", e->exec);
+    } else if (g_ln_mode == 1 && g_ln_query[0]) {
+        snprintf(cmd, sizeof(cmd), "%s", g_ln_query);
+    }
+    if (cmd[0]) {
+        ln_close();
+        spawn_cmd(cmd);
+    }
+}
+
+static void ln_switch_mode(int mode) {
+    if (g_ln_mode == mode) return;
+    g_ln_mode = mode;
+    g_ln_sel = 0;
+    g_ln_scroll = 0;
+    ln_load_entries();
+    g_dirty = true;
+}
+
+static void ln_move_sel(int delta) {
+    if (g_ln_nfilt <= 0) return;
+    g_ln_sel += delta;
+    if (g_ln_sel < 0) g_ln_sel = g_ln_nfilt - 1;
+    if (g_ln_sel >= g_ln_nfilt) g_ln_sel = 0;
+    if (g_ln_sel < g_ln_scroll) g_ln_scroll = g_ln_sel;
+    if (g_ln_sel >= g_ln_scroll + LN_ROWS) g_ln_scroll = g_ln_sel - LN_ROWS + 1;
+    g_dirty = true;
+}
+
+static void ln_pop_utf8(void) {
+    size_t len = strlen(g_ln_query);
+    if (len == 0) return;
+    len--;
+    while (len > 0 && ((unsigned char)g_ln_query[len] & 0xC0) == 0x80) len--;
+    g_ln_query[len] = 0;
+    g_ln_sel = 0; g_ln_scroll = 0;
+    ln_refilter();
+    g_dirty = true;
+}
+
+static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
+    bool ctrl = g_xkb_state &&
+        xkb_state_mod_name_is_active(g_xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+    if (sym == XKB_KEY_Escape || (ctrl && (sym == XKB_KEY_c || sym == XKB_KEY_C))) {
+        ln_close();
+        return;
+    }
+    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
+        ln_switch_mode(g_ln_mode ? 0 : 1);
+        return;
+    }
+    if (sym == XKB_KEY_Up || (ctrl && (sym == XKB_KEY_p || sym == XKB_KEY_P))) {
+        ln_move_sel(-1);
+        return;
+    }
+    if (sym == XKB_KEY_Down || (ctrl && (sym == XKB_KEY_n || sym == XKB_KEY_N))) {
+        ln_move_sel(1);
+        return;
+    }
+    if (sym == XKB_KEY_Page_Up) { ln_move_sel(-LN_ROWS); return; }
+    if (sym == XKB_KEY_Page_Down) { ln_move_sel(LN_ROWS); return; }
+    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+        ln_launch_selected();
+        return;
+    }
+    if (sym == XKB_KEY_BackSpace) {
+        ln_pop_utf8();
+        return;
+    }
+    if (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U)) {
+        g_ln_query[0] = 0;
+        g_ln_sel = 0; g_ln_scroll = 0;
+        ln_refilter();
+        g_dirty = true;
+        return;
+    }
+    if (!ctrl && utf8 && utf8[0]) {
+        unsigned char c = (unsigned char)utf8[0];
+        if (c >= 0x20 && c != 0x7f) {
+            size_t cur = strlen(g_ln_query);
+            size_t add = strlen(utf8);
+            if (cur + add < sizeof(g_ln_query)) {
+                memcpy(g_ln_query + cur, utf8, add + 1);
+                g_ln_sel = 0; g_ln_scroll = 0;
+                ln_refilter();
+                g_dirty = true;
+            }
+        }
+    }
+}
+
+static void ln_kbd_repeat_tick(void) {
+    if (!g_ln_open || !g_kbd_rep_key || g_kbd_rate <= 0 || !g_xkb_state) return;
+    double now = ln_now_sec();
+    if (now < g_kbd_rep_next) return;
+    g_kbd_rep_next = now + 1.0 / (double)g_kbd_rate;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(g_xkb_state, g_kbd_rep_key);
+    char u8[16] = "";
+    xkb_state_key_get_utf8(g_xkb_state, g_kbd_rep_key, u8, sizeof(u8));
+    ln_handle_keysym(sym, u8);
+}
+
+static void draw_ln_text_l(cairo_t *cr, const char *s, const char *fam, PangoWeight w,
+                           PangoStyle st, double px, double x, double cy, Color c) {
+    PangoLayout *l = make_layout_styled(cr, s, fam, w, st, px, NULL, NULL);
+    draw_layout_left_vcenter(cr, l, x, cy, c);
+    g_object_unref(l);
+}
+
+static void draw_ln_text_c(cairo_t *cr, const char *s, const char *fam, PangoWeight w,
+                           PangoStyle st, double px, double cx, double cy, Color c) {
+    PangoLayout *l = make_layout_styled(cr, s, fam, w, st, px, NULL, NULL);
+    draw_layout_center(cr, l, cx, cy, c);
+    g_object_unref(l);
+}
+
+static void draw_ln_text_r(cairo_t *cr, const char *s, const char *fam, PangoWeight w,
+                           PangoStyle st, double px, double rx, double cy, Color c) {
+    PangoLayout *l = make_layout_styled(cr, s, fam, w, st, px, NULL, NULL);
+    PangoRectangle ink;
+    pango_layout_get_pixel_extents(l, &ink, NULL);
+    set_color(cr, c);
+    cairo_move_to(cr, round(rx - (ink.x + ink.width)), round(cy - (ink.y + ink.height * 0.5)));
+    pango_cairo_show_layout(cr, l);
+    g_object_unref(l);
+}
+
+static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double h, double a) {
+    if (a <= 0.01) return;
+
+    /* Subtle divider between bar header and Split Editorial body */
+    set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
+    cairo_rectangle(cr, x + 14.0, y, w - 28.0, 1.0);
+    cairo_fill(cr);
+
+    double by = y + 2.0;
+    double bh = h - 2.0;
+    double lx = x + 10.0, ly = by + 6.0, lw = LN_LEFT_W, lh = bh - 16.0;
+
+    /* Left wallpaper crop pane */
+    cairo_save(cr);
+    rounded_rect(cr, lx, ly, lw, lh, 7.0);
+    cairo_clip(cr);
+    if (g_ln_wp_surf) {
+        int sw = cairo_image_surface_get_width(g_ln_wp_surf);
+        int sh = cairo_image_surface_get_height(g_ln_wp_surf);
+        cairo_save(cr);
+        cairo_translate(cr, lx, ly);
+        cairo_scale(cr, lw / (double)sw, lh / (double)sh);
+        cairo_set_source_surface(cr, g_ln_wp_surf, 0, 0);
+        cairo_paint_with_alpha(cr, a);
+        cairo_restore(cr);
+    } else {
+        cairo_set_source_rgba(cr, 0.05, 0.05, 0.06, a);
+        cairo_paint(cr);
+    }
+    cairo_pattern_t *pat = cairo_pattern_create_linear(lx, ly, lx, ly + lh);
+    cairo_pattern_add_color_stop_rgba(pat, 0.0, 0, 0, 0, 0.42 * a);
+    cairo_pattern_add_color_stop_rgba(pat, 0.55, 0, 0, 0, 0.16 * a);
+    cairo_pattern_add_color_stop_rgba(pat, 1.0, 0, 0, 0, 0.78 * a);
+    cairo_set_source(cr, pat);
+    cairo_paint(cr);
+    cairo_pattern_destroy(pat);
+    cairo_restore(cr);
+
+    rounded_rect(cr, lx + 0.5, ly + 0.5, lw - 1.0, lh - 1.0, 7.0);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.10 * a);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    /* Mode chips: Apps / Run */
+    bool m0 = (g_ln_mode == 0);
+    if (g_nhits < 64)
+        g_hits[g_nhits++] = (HitBox){ lx + 10.0, ly + 10.0, 44.0, 17.0, HIT_LN_APPS, 0 };
+    if (g_nhits < 64)
+        g_hits[g_nhits++] = (HitBox){ lx + 58.0, ly + 10.0, 38.0, 17.0, HIT_LN_RUN, 0 };
+    if (m0) {
+        rounded_rect(cr, lx + 10.0, ly + 10.0, 44.0, 17.0, 5.0);
+        set_color(cr, with_alpha(g_pal.color0, 0.75 * a));
+        cairo_fill(cr);
+    } else {
+        rounded_rect(cr, lx + 58.0, ly + 10.0, 38.0, 17.0, 5.0);
+        set_color(cr, with_alpha(g_pal.color0, 0.75 * a));
+        cairo_fill(cr);
+    }
+    draw_ln_text_c(cr, "Apps", "JetBrainsMono Nerd Font", m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
+                   PANGO_STYLE_NORMAL, 8.2, lx + 32.0, ly + 18.5, with_alpha(g_pal.fg, (m0 ? 1.0 : 0.52) * a));
+    draw_ln_text_c(cr, "Run", "JetBrainsMono Nerd Font", !m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
+                   PANGO_STYLE_NORMAL, 8.2, lx + 77.0, ly + 18.5, with_alpha(g_pal.fg, (!m0 ? 1.0 : 0.52) * a));
+
+    /* Editorial Noto Serif SemiBold Italic label */
+    time_t now = time(NULL);
+    struct tm *tm = localtime(&now);
+    char meta[32];
+    strftime(meta, sizeof(meta), g_clock_alt ? "%H:%M  \u00b7  LFS" : "%I:%M  \u00b7  LFS", tm);
+    draw_ln_text_l(cr, g_ln_mode == 0 ? "Launcher" : "Command", "Georgia, Noto Serif, serif",
+                   PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 17.5, lx + 12.0, ly + lh - 34.0, with_alpha(g_pal.fg, a));
+    draw_ln_text_l(cr, meta, "JetBrainsMono Nerd Font", PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                   8.3, lx + 12.0, ly + lh - 15.0, with_alpha(g_pal.fg, 0.68 * a));
+
+    /* Right pane: search field + 5 rows + hint footer */
+    double rx = lx + lw + 12.0;
+    double rw = w - (rx - x) - 12.0;
+    rounded_rect(cr, rx, ly, rw, 29.0, 6.0);
+    cairo_set_source_rgba(cr, 0.028, 0.028, 0.032, 0.72 * a);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.11 * a);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    draw_ln_text_l(cr, "\uf002", "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
+                   10.2, rx + 11.0, ly + 14.5, with_alpha(g_pal.fg, 0.60 * a));
+    if (g_ln_query[0]) {
+        int qw = 0;
+        PangoLayout *lq = make_layout_styled(cr, g_ln_query, "JetBrainsMono Nerd Font",
+                                             PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 9.8, &qw, NULL);
+        draw_layout_left_vcenter(cr, lq, rx + 29.0, ly + 14.5, with_alpha(g_pal.fg, a));
+        g_object_unref(lq);
+        set_color(cr, with_alpha(g_pal.fg, 0.80 * a));
+        cairo_rectangle(cr, rx + 31.0 + qw, ly + 8.5, 1.2, 12.0);
+        cairo_fill(cr);
+    } else {
+        set_color(cr, with_alpha(g_pal.fg, 0.65 * a));
+        cairo_rectangle(cr, rx + 29.0, ly + 8.5, 1.2, 12.0);
+        cairo_fill(cr);
+        draw_ln_text_l(cr, g_ln_mode == 0 ? "Type to filter..." : "Run command...",
+                       "JetBrainsMono Nerd Font", PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                       9.6, rx + 33.0, ly + 14.5, with_alpha(g_pal.fg, 0.42 * a));
+    }
+
+    double ry = ly + 40.0;
+    if (g_ln_nfilt == 0) {
+        draw_ln_text_c(cr, g_ln_mode == 1 && g_ln_query[0] ? "Press Enter to run command" : "No matches",
+                       "JetBrainsMono Nerd Font", PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                       9.2, rx + rw * 0.5, ry + 56.0, with_alpha(g_pal.fg, 0.44 * a));
+    } else {
+        for (int r = 0; r < LN_ROWS && (g_ln_scroll + r) < g_ln_nfilt; r++) {
+            int fi = g_ln_scroll + r;
+            const LnEntry *e = &g_ln_all[g_ln_filt[fi]];
+            bool sel = (fi == g_ln_sel);
+            if (g_nhits < 64)
+                g_hits[g_nhits++] = (HitBox){ rx, ry, rw, 29.0, HIT_LN_ROW, fi };
+            if (sel) {
+                rounded_rect(cr, rx, ry, rw, 29.0, 6.0);
+                set_color(cr, with_alpha(g_pal.color12, a));
+                cairo_fill(cr);
+            }
+            Color tc = sel ? with_alpha(g_pal.color0, a) : with_alpha(g_pal.fg, 0.88 * a);
+            Color sc = sel ? with_alpha(g_pal.color0, 0.68 * a) : with_alpha(g_pal.fg, 0.40 * a);
+            draw_ln_text_l(cr, e->icon, "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD,
+                           PANGO_STYLE_NORMAL, 11.0, rx + 11.0, ry + 14.5, tc);
+
+            char dname[32];
+            truncate_utf8_cp(e->name, dname, sizeof(dname), 22, 19);
+            draw_ln_text_l(cr, dname, "JetBrainsMono Nerd Font",
+                           sel ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
+                           PANGO_STYLE_NORMAL, 10.0, rx + 33.0, ry + 14.5, tc);
+            draw_ln_text_r(cr, e->tag, "JetBrainsMono Nerd Font", PANGO_WEIGHT_MEDIUM,
+                           PANGO_STYLE_NORMAL, 8.0, rx + rw - 11.0, ry + 14.5, sc);
+            ry += 31.0;
+        }
+    }
+
+    char count_txt[32];
+    snprintf(count_txt, sizeof(count_txt), "%d / %d  \u00b7  esc tutup", g_ln_nfilt, g_ln_nall);
+    draw_ln_text_l(cr, "\u2191\u2193  \u23ce launch  tab run", "JetBrainsMono Nerd Font",
+                   PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 7.6, rx + 4.0, by + bh - 12.0,
+                   with_alpha(g_pal.fg, 0.36 * a));
+    draw_ln_text_r(cr, count_txt, "JetBrainsMono Nerd Font",
+                   PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 7.6, rx + rw - 4.0, by + bh - 12.0,
+                   with_alpha(g_pal.fg, 0.36 * a));
+}
+
+/* ---- Wayland keyboard listeners ---- */
+
+static void kbd_keymap(void *data, struct wl_keyboard *kbd, uint32_t fmt, int32_t fd, uint32_t size) {
+    (void)data; (void)kbd;
+    if (fmt != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) { close(fd); return; }
+    char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) { close(fd); return; }
+    if (!g_xkb_ctx) g_xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    struct xkb_keymap *km = xkb_keymap_new_from_string(g_xkb_ctx, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    munmap(map, size);
+    close(fd);
+    if (!km) return;
+    if (g_xkb_state) xkb_state_unref(g_xkb_state);
+    if (g_xkb_keymap) xkb_keymap_unref(g_xkb_keymap);
+    g_xkb_keymap = km;
+    g_xkb_state = xkb_state_new(km);
+}
+
+static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) {
+    (void)d; (void)k; (void)s; (void)sf; (void)keys;
+}
+static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) {
+    (void)d; (void)k; (void)s; (void)sf;
+    g_kbd_rep_key = 0;
+}
+static void kbd_key(void *data, struct wl_keyboard *kbd, uint32_t serial, uint32_t time,
+                    uint32_t key, uint32_t state) {
+    (void)data; (void)kbd; (void)serial; (void)time;
+    uint32_t kc = key + 8;
+    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        if (g_kbd_rep_key == kc) g_kbd_rep_key = 0;
+        return;
+    }
+    if (!g_ln_open || !g_xkb_state) return;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(g_xkb_state, kc);
+    char u8[16] = "";
+    xkb_state_key_get_utf8(g_xkb_state, kc, u8, sizeof(u8));
+    ln_handle_keysym(sym, u8);
+    if (g_xkb_keymap && xkb_keymap_key_repeats(g_xkb_keymap, kc) && g_kbd_rate > 0) {
+        g_kbd_rep_key = kc;
+        g_kbd_rep_next = ln_now_sec() + (double)g_kbd_delay / 1000.0;
+    }
+}
+static void kbd_mods(void *data, struct wl_keyboard *kbd, uint32_t serial,
+                     uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
+    (void)data; (void)kbd; (void)serial;
+    if (g_xkb_state) xkb_state_update_mask(g_xkb_state, dep, lat, lock, 0, 0, grp);
+}
+static void kbd_repeat_info(void *data, struct wl_keyboard *kbd, int32_t rate, int32_t delay) {
+    (void)data; (void)kbd;
+    g_kbd_rate = rate;
+    g_kbd_delay = delay;
+}
+
+static const struct wl_keyboard_listener g_kbd_listener = {
+    .keymap = kbd_keymap,
+    .enter = kbd_enter,
+    .leave = kbd_leave,
+    .key = kbd_key,
+    .modifiers = kbd_mods,
+    .repeat_info = kbd_repeat_info,
+};
+
+#endif

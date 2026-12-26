@@ -1,0 +1,20 @@
+#!/bin/sh
+for f in \
+    /sys/devices/system/cpu/cpufreq/boost \
+    /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference \
+    /sys/firmware/acpi/platform_profile \
+    /sys/power/state \
+    /sys/bus/i2c/drivers/i2c_hid_acpi/bind \
+    /sys/bus/i2c/drivers/i2c_hid_acpi/unbind \
+    /sys/class/leds/*kbd_backlight/brightness \
+    /sys/class/backlight/*/brightness \
+    /sys/class/power_supply/BAT*/charge_control_end_threshold \
+    /etc/asus-battery-charge-threshold \
+    /etc/cpu_boost_battery_pref
+do
+    [ -e "$f" ] || continue
+    chgrp video "$f" 2>/dev/null || true
+    chmod g+w "$f" 2>/dev/null || true
+done
+[ -x /usr/local/bin/battery-limit ] && /usr/local/bin/battery-limit restore || true
+[ -x /usr/local/bin/power-state-sync ] && /usr/local/bin/power-state-sync || true
