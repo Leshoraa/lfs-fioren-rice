@@ -129,3 +129,12 @@ sudo ./install.sh /dev/nvme0n1pX --with-doas --with-nix
 - Run `nix` as `fioren`, never via `doas`/`root`, in single-user mode.
 - Build `doas` natively (`--with-doas`); `/nix/store` strips setuid bits.
 - `playerctl`, `cava`, and PipeWire are optional; `fioren-bar` runs cleanly without them.
+
+## Credits
+- **Fioren (`Leshoraa`)** — `lfs-fioren-rice` stack, `fioren-bar` (bar, launcher, OSD/notifications, dynamic palette, wallpaper selector), patcher, and LFS integration (`https://github.com/Leshoraa/lfs-fioren-rice`).
+- **nszmak35** — [`progressive`](https://github.com/nszmak35/progressive) (`85ff702`) wlroots Wayland orbital compositor and [`progressive-dotfiles`](https://github.com/nszmak35/progressive-dotfiles) (`a8fa22e`) reference configuration.
+- **tarilka0gg** — [`underterm`](https://github.com/tarilka0gg/underterm) (`5e32030`) Wayland terminal emulator with live `$UNDERTERM_COLORS` `inotify` reload.
+- **Drew DeVault** — bundled `wlr-layer-shell-unstable-v1.xml` protocol specification.
+- **Sean Barrett** — bundled `stb_image.h` v2.30 single-header image decoder (public domain, `http://nothings.org/stb`).
+- **Google Noto Project** — bundled `NotoSerif-SemiBoldItalic.ttf` (SIL Open Font License 1.1).
+- Palette extraction in `fioren-bar/palette.h` is a standalone C implementation inspired by `wallust` dark salience mode.
