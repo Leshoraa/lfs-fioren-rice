@@ -94,9 +94,14 @@ typedef struct {
     char ln_wallpaper[384];
 
     /* OSD & Notifications */
+    bool dock_mode;
+    bool notify_drain_bar;
+    char notify_app_fallback[32];
+
     bool osd_enabled;
     int osd_w;
     int osd_h;
+    int osd_dock_h;
     int osd_margin_top;
     double osd_hold_sec;
     double osd_fade_sec;
@@ -216,16 +221,21 @@ static void cfg_set_defaults(void) {
     g_cfg.ln_cursor_blink = 0.53;
     g_cfg.ln_wallpaper[0] = 0;
 
+    g_cfg.dock_mode = true;
+    g_cfg.notify_drain_bar = true;
+    snprintf(g_cfg.notify_app_fallback, sizeof(g_cfg.notify_app_fallback), "System");
+
     g_cfg.osd_enabled = true;
-    g_cfg.osd_w = 208;
+    g_cfg.osd_w = 264;
     g_cfg.osd_h = 36;
+    g_cfg.osd_dock_h = 34;
     g_cfg.osd_margin_top = 8;
     g_cfg.osd_hold_sec = 1.45;
     g_cfg.osd_fade_sec = 0.13;
 
     g_cfg.toast_enabled = true;
     g_cfg.toast_max = 4;
-    g_cfg.toast_w = 286;
+    g_cfg.toast_w = 308;
     g_cfg.toast_gap = 8;
     g_cfg.toast_margin_top = 8;
     g_cfg.toast_pad_x = 12.0;
@@ -368,9 +378,13 @@ static void cfg_apply_kv(const char *k, const char *v) {
     else if (!strcmp(k, "ln_wallpaper")) snprintf(g_cfg.ln_wallpaper, sizeof(g_cfg.ln_wallpaper), "%s", v);
 
     /* OSD & Notifications */
+    else if (!strcmp(k, "dock_mode")) g_cfg.dock_mode = cfg_parse_bool(v);
+    else if (!strcmp(k, "notify_drain_bar")) g_cfg.notify_drain_bar = cfg_parse_bool(v);
+    else if (!strcmp(k, "notify_app_fallback") && v[0]) snprintf(g_cfg.notify_app_fallback, sizeof(g_cfg.notify_app_fallback), "%s", v);
     else if (!strcmp(k, "osd_enabled")) g_cfg.osd_enabled = cfg_parse_bool(v);
     else if (!strcmp(k, "osd_w")) g_cfg.osd_w = cfg_clamp_i(atoi(v), 120, 480);
     else if (!strcmp(k, "osd_h")) g_cfg.osd_h = cfg_clamp_i(atoi(v), 24, 96);
+    else if (!strcmp(k, "osd_dock_h")) g_cfg.osd_dock_h = cfg_clamp_i(atoi(v), 24, 72);
     else if (!strcmp(k, "osd_margin_top")) g_cfg.osd_margin_top = cfg_clamp_i(atoi(v), 0, 128);
     else if (!strcmp(k, "osd_hold_sec")) g_cfg.osd_hold_sec = cfg_clamp_d(atof(v), 0.2, 10.0);
     else if (!strcmp(k, "osd_fade_sec")) g_cfg.osd_fade_sec = cfg_clamp_d(atof(v), 0.01, 2.0);

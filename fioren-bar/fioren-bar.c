@@ -30,6 +30,7 @@
 #include "fractional-scale-v1-client-protocol.h"
 
 #define MAX_TAGS 26
+#define MAX_HITS 96
 #define CAVA_BARS 9
 #define MANUAL_PAUSE_FILE "/tmp/waybar_manual_pause"
 
@@ -63,6 +64,7 @@ typedef enum {
     HIT_LN_APPS,
     HIT_LN_RUN,
     HIT_LN_ROW,
+    HIT_TOAST,
 } HitKind;
 
 typedef struct {
@@ -257,6 +259,14 @@ static bool nt_ptr_is_toast(void);
 static void nt_toast_motion(double x, double y);
 static void nt_toast_click_cur(void);
 static void nt_apply_config_geom(void);
+static void nt_remove_toast_at(int idx, uint32_t reason);
+static bool nt_has_critical_toast(void);
+static void nt_dock_measure_rows(cairo_t *cr, int compact_w, int *out_w, int *out_h,
+                                 double *out_osd_h, double card_h[8]);
+static void nt_dock_sync_geom(int compact_w, int target_w, int target_h,
+                              int *out_bar_w, int *out_bar_h, double *out_alpha);
+static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
+                         double osd_h, const double card_h[8]);
 
 /* Progressive IPC */
 static int g_ipc_fd = -1;
@@ -291,7 +301,7 @@ static TempState g_temp;
 static ProfileState g_prof;
 static char g_weather[32] = "";
 static time_t g_weather_next = 0;
-static HitBox g_hits[64];
+static HitBox g_hits[MAX_HITS];
 static int g_nhits = 0;
 
 static void on_sig(int sig) {
@@ -1752,9 +1762,12 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
 
     int compact_w = (int)ceil(g_cfg.pad_l + content_w + g_cfg.pad_r + g_cfg.border_w * 2.0);
     double lt = 0.0;
+    double dock_a = 0.0, dock_osd_h = 0.0;
+    double dock_card_h[8] = {0};
     int bar_w = compact_w;
     int bar_h = g_cfg.bar_height;
     double rad = g_cfg.radius;
+    bool dock_crit = false;
     if (g_ln_prog > 0.001) {
         double p = g_ln_prog > 1.0 ? 1.0 : g_ln_prog;
         lt = 1.0 - pow(1.0 - p, 3.0);
@@ -1762,6 +1775,16 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
         bar_w = (int)ceil(compact_w + (target_w - compact_w) * lt);
         bar_h = (int)ceil(g_cfg.bar_height + (g_cfg.ln_body_h + 2.0) * lt);
         rad = g_cfg.radius + (10.0 - g_cfg.radius) * lt;
+    } else if (g_cfg.dock_mode) {
+        int dw = compact_w, dh = 0;
+        nt_dock_measure_rows(cr, compact_w, &dw, &dh, &dock_osd_h, dock_card_h);
+        nt_dock_sync_geom(compact_w, dw, dh, &bar_w, &bar_h, &dock_a);
+        if (bar_h > g_cfg.bar_height) {
+            double dp = (double)(bar_h - g_cfg.bar_height) / (dh > 0 ? (double)dh : 34.0);
+            if (dp > 1.0) dp = 1.0;
+            rad = g_cfg.radius + (8.0 - g_cfg.radius) * dp;
+            dock_crit = nt_has_critical_toast();
+        }
     }
 
     if (out_w) *out_w = bar_w;
@@ -1771,14 +1794,7 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
         double ins = g_cfg.border_w * 0.5;
         rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
         set_color(cr, g_pal.bg);
-        cairo_fill_preserve(cr);
-        if (g_cfg.border_w > 0.01) {
-            set_color(cr, g_pal.border);
-            cairo_set_line_width(cr, g_cfg.border_w);
-            cairo_stroke(cr);
-        } else {
-            cairo_new_path(cr);
-        }
+        cairo_fill(cr);
 
         double hdr_h = g_cfg.bar_height;
         double x = (bar_w - compact_w) * 0.5 + g_cfg.border_w + g_cfg.pad_l;
@@ -1954,6 +1970,20 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             cairo_clip(cr);
             draw_launcher_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, g_cfg.ln_body_h, ba);
             cairo_restore(cr);
+        } else if (g_cfg.dock_mode && dock_a > 0.01) {
+            cairo_save(cr);
+            rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
+            cairo_clip(cr);
+            nt_dock_draw(cr, g_cfg.border_w * 0.5, g_cfg.bar_height, bar_w - g_cfg.border_w,
+                         dock_a, dock_osd_h, dock_card_h);
+            cairo_restore(cr);
+        }
+        /* Stroke outer border last so bottom drain bars never clip the frame. */
+        if (g_cfg.border_w > 0.01) {
+            rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
+            set_color(cr, dock_crit ? g_pal.color12 : g_pal.border);
+            cairo_set_line_width(cr, g_cfg.border_w);
+            cairo_stroke(cr);
         }
     }
 
@@ -2010,7 +2040,7 @@ static void render(void) {
         g_cur_w = bar_w;
         g_cur_h = bar_h;
         zwlr_layer_surface_v1_set_size(g_layer, (uint32_t)bar_w, (uint32_t)bar_h);
-        if (!g_ln_open && g_ln_prog <= 0.001 && g_excl_h != g_cfg.bar_height) {
+        if (!g_ln_open && g_ln_prog <= 0.001 && !g_cfg.dock_mode && g_excl_h != g_cfg.bar_height) {
             g_excl_h = g_cfg.bar_height;
             zwlr_layer_surface_v1_set_exclusive_zone(g_layer, g_cfg.bar_height);
         }
@@ -2143,6 +2173,8 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
         } else if (h->kind == HIT_LN_ROW) {
             g_ln_sel = h->arg;
             ln_launch_selected();
+        } else if (h->kind == HIT_TOAST) {
+            nt_remove_toast_at(h->arg, 2);
         }
     } else if (button == BTN_MIDDLE && (h->kind == HIT_MEDIA || h->kind == HIT_SOUND)) {
         if (g_media.active)
