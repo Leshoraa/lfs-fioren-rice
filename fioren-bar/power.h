@@ -4,8 +4,9 @@
 #define PWR_PANEL_W 396.0
 #define PWR_PANEL_H 124.0
 
-static int g_pwr_sel = 0;      /* 0=Suspend, 1=Logout, 2=Reboot, 3=Poweroff */
-static int g_pwr_confirm = -1; /* -1=menu, 1..3=awaiting confirmation */
+static int g_pwr_sel = 0;         /* 0=Suspend, 1=Logout, 2=Reboot, 3=Poweroff */
+static int g_pwr_confirm = -1;    /* -1=menu, 1..3=awaiting confirmation */
+static int g_pwr_confirm_sel = 1; /* 0=Cancel, 1=Confirm action */
 
 static const char *const PWR_ICOS[4]  = { "\uf186", "\uf08b", "\uf021", "\uf011" };
 static const char *const PWR_NAMES[4] = { "Suspend", "Logout", "Reboot", "Poweroff" };
@@ -19,6 +20,7 @@ static const char *const PWR_PROMPTS[4] = {
 
 static void pwr_on_open(void) {
     g_pwr_confirm = -1;
+    g_pwr_confirm_sel = 1;
     if (g_pwr_sel < 0 || g_pwr_sel > 3) g_pwr_sel = 0;
 }
 
@@ -59,14 +61,22 @@ static void pwr_activate(int idx) {
         pwr_exec(0);
     } else {
         g_pwr_confirm = idx;
+        g_pwr_confirm_sel = 1;
         g_dirty = true;
     }
 }
 
 static void pwr_handle_keysym(xkb_keysym_t sym) {
     if (g_pwr_confirm >= 0) {
-        if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter ||
-            sym == XKB_KEY_y || sym == XKB_KEY_Y) {
+        if (sym == XKB_KEY_Left || sym == XKB_KEY_Right ||
+            sym == XKB_KEY_h || sym == XKB_KEY_l ||
+            sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
+            g_pwr_confirm_sel = !g_pwr_confirm_sel;
+            g_dirty = true;
+        } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) {
+            if (g_pwr_confirm_sel == 1) pwr_exec(g_pwr_confirm);
+            else { g_pwr_confirm = -1; g_dirty = true; }
+        } else if (sym == XKB_KEY_y || sym == XKB_KEY_Y) {
             pwr_exec(g_pwr_confirm);
         } else if (sym == XKB_KEY_n || sym == XKB_KEY_N ||
                    sym == XKB_KEY_BackSpace) {
@@ -219,19 +229,28 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
         double bw = 74.0, bh = 22.0, by = cy0 + 22.0;
         double bx2 = x + w - 16.0 - 12.0 - bw;
         double bx1 = bx2 - 8.0 - 62.0;
+        bool cancel_act = (g_pwr_confirm_sel == 0);
+        bool ok_act = !cancel_act;
 
-        rounded_rect(cr, bx1, by, 62.0, bh, 5.5);
-        set_color(cr, with_alpha(g_pal.fg, 0.22 * a));
-        cairo_set_line_width(cr, 0.9);
-        cairo_stroke(cr);
-        draw_ln_text_c(cr, "Cancel", g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                       7.6, bx1 + 31.0, by + bh * 0.5, with_alpha(g_pal.fg, 0.78 * a));
+        if (cancel_act) {
+            rounded_rect(cr, bx1, by, 62.0, bh, 5.5);
+            set_color(cr, with_alpha(acc, a));
+            cairo_fill(cr);
+        }
+        draw_ln_text_c(cr, "Cancel", g_cfg.font_main,
+                       cancel_act ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                       7.6, bx1 + 31.0, by + bh * 0.5,
+                       cancel_act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.58 * a));
 
-        rounded_rect(cr, bx2, by, bw, bh, 5.5);
-        set_color(cr, with_alpha(acc, a));
-        cairo_fill(cr);
-        draw_ln_text_c(cr, PWR_NAMES[idx], g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                       7.6, bx2 + bw * 0.5, by + bh * 0.5, with_alpha(on_acc, a));
+        if (ok_act) {
+            rounded_rect(cr, bx2, by, bw, bh, 5.5);
+            set_color(cr, with_alpha(acc, a));
+            cairo_fill(cr);
+        }
+        draw_ln_text_c(cr, PWR_NAMES[idx], g_cfg.font_main,
+                       ok_act ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                       7.6, bx2 + bw * 0.5, by + bh * 0.5,
+                       ok_act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.58 * a));
 
         if (a > 0.5) {
             if (g_nhits < MAX_HITS)
@@ -241,7 +260,7 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
         }
 
         double fy = y + h - 13.5;
-        draw_ln_text_l(cr, "enter / y confirm   n cancel", g_cfg.font_main, PANGO_WEIGHT_NORMAL,
+        draw_ln_text_l(cr, "\xe2\x86\x90 \xe2\x86\x92 switch   enter select   y/n", g_cfg.font_main, PANGO_WEIGHT_NORMAL,
                        PANGO_STYLE_NORMAL, 6.6, px, fy, with_alpha(g_pal.fg, 0.36 * a));
         draw_pwr_txt_r(cr, "esc back", g_cfg.font_main, PANGO_WEIGHT_NORMAL, 6.6,
                        x + w - 16.0, fy, with_alpha(g_pal.fg, 0.36 * a));
