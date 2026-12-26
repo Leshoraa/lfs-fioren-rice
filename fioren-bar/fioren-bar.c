@@ -75,6 +75,21 @@ typedef enum {
     HIT_CLIP_FILTER,
     HIT_CLIP_COPY,
     HIT_CLIP_BACK,
+    HIT_CC_WIFI,
+    HIT_CC_BT,
+    HIT_CC_DND,
+    HIT_CC_BOOST,
+    HIT_CC_MODE3D,
+    HIT_CC_PROFILE,
+    HIT_CC_SLIDER,
+    HIT_CC_MEDIA_PREV,
+    HIT_CC_MEDIA_TOGGLE,
+    HIT_CC_MEDIA_NEXT,
+    HIT_CC_NT_CLEAR,
+    HIT_CC_NT_CLEAR_APP,
+    HIT_CC_NT_GROUP,
+    HIT_CC_NT_COLLAPSE,
+    HIT_CC_NT_DEL,
     HIT_TOAST,
 } HitKind;
 
@@ -157,6 +172,8 @@ static volatile sig_atomic_t g_reload = 0;
 static volatile sig_atomic_t g_toggle_launcher = 0;
 static volatile sig_atomic_t g_toggle_walls = 0;
 static volatile sig_atomic_t g_toggle_clip = 0;
+static volatile sig_atomic_t g_toggle_control = 0;
+static bool g_cc_3d_mode = true;
 static char g_ipc_wp_path[384] = "";
 static bool g_wp_restored_once = false;
 
@@ -337,6 +354,8 @@ static void on_sig(int sig) {
         g_toggle_walls = 1;
     else if (sig == SIGRTMIN + 2)
         g_toggle_clip = 1;
+    else if (sig == SIGRTMIN + 3)
+        g_toggle_control = 1;
     else
         g_running = 0;
 }
@@ -627,6 +646,12 @@ static void cycle_profile(void) {
         epp = "power";
     }
     apply_profile_values(acpi, epp, true);
+}
+
+static void set_profile_mode(int idx) {
+    if (idx <= 0) apply_profile_values("quiet", "power", true);
+    else if (idx == 1) apply_profile_values("balanced", "balance_performance", true);
+    else apply_profile_values("performance", "performance", true);
 }
 
 static void read_weather_cache(void) {
@@ -1088,6 +1113,71 @@ static void adjust_backlight(int delta_pct) {
     }
 }
 
+static void set_sound_vol_pct(int pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (alsa_open()) {
+        long vmin = 0, vmax = 100;
+        snd_mixer_selem_get_playback_volume_range(g_alsa_elem, &vmin, &vmax);
+        if (vmax > vmin) {
+            long nv = vmin + (long)llround((double)(vmax - vmin) * (double)pct / 100.0);
+            snd_mixer_selem_set_playback_volume_all(g_alsa_elem, nv);
+            if (pct > 0 && snd_mixer_selem_has_playback_switch(g_alsa_elem)) {
+                snd_mixer_selem_set_playback_switch_all(g_alsa_elem, 1);
+                alsa_unmute_sub(g_alsa_mx, "Speaker");
+                alsa_unmute_sub(g_alsa_mx, "Headphone");
+            }
+        }
+        alsa_read_state();
+        g_dirty = true;
+    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
+        char cmd[96];
+        snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%", pct);
+        spawn_cmd(cmd);
+    }
+}
+
+static void set_mic_vol_pct(int pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (alsa_open() && g_alsa_cap_elem && snd_mixer_selem_has_capture_volume(g_alsa_cap_elem)) {
+        long vmin = 0, vmax = 100;
+        snd_mixer_selem_get_capture_volume_range(g_alsa_cap_elem, &vmin, &vmax);
+        if (vmax > vmin) {
+            long nv = vmin + (long)llround((double)(vmax - vmin) * (double)pct / 100.0);
+            snd_mixer_selem_set_capture_volume_all(g_alsa_cap_elem, nv);
+            if (pct > 0 && snd_mixer_selem_has_capture_switch(g_alsa_cap_elem))
+                snd_mixer_selem_set_capture_switch_all(g_alsa_cap_elem, 1);
+        }
+        alsa_read_state();
+        g_dirty = true;
+    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
+        char cmd[96];
+        snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SOURCE@ %d%%", pct);
+        spawn_cmd(cmd);
+    }
+}
+
+static void set_backlight_pct(int pct) {
+    if (!g_bl.present) return;
+    if (pct < 1) pct = 1;
+    if (pct > 100) pct = 100;
+    long mx = g_bl.max_raw;
+    if (mx <= 0) return;
+    long nv = (long)llround((double)mx * (double)pct / 100.0);
+    if (nv < 1) nv = 1;
+    if (nv > mx) nv = mx;
+    char bp[384];
+    snprintf(bp, sizeof(bp), "%s/brightness", g_bl.dir);
+    FILE *f = fopen(bp, "w");
+    if (f) {
+        fprintf(f, "%ld\n", nv);
+        fclose(f);
+        g_bl.pct = (int)lround((double)nv * 100.0 / (double)mx);
+        g_dirty = true;
+    }
+}
+
 /* ---- MPRIS media (playerctl -F) & on-demand cava visualizer ---- */
 
 static void truncate_utf8_cp(const char *src, char *dst, size_t dst_cap, int max_cp, int keep_cp) {
@@ -1536,7 +1626,7 @@ static void ipc_connect_watch(void) {
         g_ipc_retry_at = time(NULL) + 2;
         return;
     }
-    const char *req = "watch tag rootimage\n";
+    const char *req = "watch tag rootimage mode\n";
     if (write(fd, req, strlen(req)) < 0) {
         close(fd);
         g_ipc_retry_at = time(NULL) + 2;
@@ -1560,6 +1650,17 @@ static void ipc_handle_line(const char *line) {
     char ev[32];
     if (!pipc_json_get(line, "event", ev, sizeof(ev)))
         return;
+    if (!strcmp(ev, "mode")) {
+        char mv[32];
+        if (pipc_json_get(line, "mode", mv, sizeof(mv))) {
+            bool is3d = (strstr(mv, "orb") != NULL || strstr(mv, "3d") != NULL);
+            if (is3d != g_cc_3d_mode) {
+                g_cc_3d_mode = is3d;
+                g_dirty = true;
+            }
+        }
+        return;
+    }
     if (!strcmp(ev, "rootimage")) {
         char wp[384];
         if (pipc_json_get(line, "path", wp, sizeof(wp)) && wp[0] && strcmp(wp, g_ipc_wp_path) != 0) {
@@ -1692,6 +1793,15 @@ static void ln_close(void);
 static void nt_wake_main(void);
 static void ipc_send_cmd(const char *cmd);
 static void pal_refresh(void);
+#define CC_PANEL_W 620.0
+#define CC_PANEL_H 318.0
+static void draw_control_body(cairo_t *cr, double x, double y, double w, double h, double a);
+static void cc_apply_slider_x(int which, double ptr_x);
+static void cc_expand_group(int gidx);
+static bool cc_is_notif_col(double x);
+static void nt_hist_remove_id(uint32_t id);
+static void nt_hist_clear_app(const char *app);
+static void nt_hist_clear_all(void);
 #include "launcher.h"
 #include "palette.h"
 #include "wallpaper.h"
@@ -1938,8 +2048,8 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     if (g_ln_prog > 0.001) {
         double p = g_ln_prog > 1.0 ? 1.0 : g_ln_prog;
         lt = 1.0 - pow(1.0 - p, 3.0);
-        double panel_w = (g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width);
-        double panel_h = (g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h);
+        double panel_w = (g_ln_mode == 4) ? CC_PANEL_W : ((g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width));
+        double panel_h = (g_ln_mode == 4) ? CC_PANEL_H : ((g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h));
         double target_w = fmax((double)compact_w, panel_w);
         bar_w = (int)ceil(compact_w + (target_w - compact_w) * lt);
         bar_h = (int)ceil(g_cfg.bar_height + (panel_h + 2.0) * lt);
@@ -2154,13 +2264,15 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             double ba = (lt - 0.18) / 0.82;
             if (ba < 0.0) ba = 0.0;
             if (ba > 1.0) ba = 1.0;
-            double panel_w = (g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width);
-            double panel_h = (g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h);
+            double panel_w = (g_ln_mode == 4) ? CC_PANEL_W : ((g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width));
+            double panel_h = (g_ln_mode == 4) ? CC_PANEL_H : ((g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h));
             double lw_full = fmax((double)compact_w, panel_w);
             cairo_save(cr);
             rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
             cairo_clip(cr);
-            if (g_ln_mode == 3)
+            if (g_ln_mode == 4)
+                draw_control_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
+            else if (g_ln_mode == 3)
                 draw_clip_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
             else if (g_ln_mode == 2)
                 draw_walls_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
@@ -2318,6 +2430,10 @@ static void ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
     if (nt_is_toast_surface(surface)) return;
     g_ptr_x = x;
     g_ptr_y = y;
+    if (g_ln_open && g_ln_mode == 4 && g_cc_drag_slider >= 0) {
+        cc_apply_slider_x(g_cc_drag_slider, x);
+        return;
+    }
     update_hover();
 }
 
@@ -2339,13 +2455,20 @@ static void ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, wl_fix
     }
     g_ptr_x = x;
     g_ptr_y = y;
+    if (g_ln_open && g_ln_mode == 4 && g_cc_drag_slider >= 0) {
+        cc_apply_slider_x(g_cc_drag_slider, x);
+        return;
+    }
     update_hover();
 }
 
 static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint32_t time,
                        uint32_t button, uint32_t state) {
     (void)data; (void)ptr; (void)serial; (void)time;
-    if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
+    if (state != WL_POINTER_BUTTON_STATE_PRESSED) {
+        if (button == BTN_LEFT) g_cc_drag_slider = -1;
+        return;
+    }
     if (nt_ptr_is_toast()) {
         if (button == BTN_LEFT) nt_toast_click_cur();
         return;
@@ -2408,6 +2531,44 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
         } else if (h->kind == HIT_CLIP_CARD) {
             if (h->arg == g_clip_sel) clip_open_preview();
             else { g_clip_sel = h->arg; g_dirty = true; }
+        } else if (h->kind == HIT_CC_WIFI) {
+            ln_close();
+            spawn_cmd("underterm -e doas wifi-tui");
+        } else if (h->kind == HIT_CC_BT) {
+            cc_toggle_bt();
+        } else if (h->kind == HIT_CC_DND) {
+            nt_toggle_dnd();
+        } else if (h->kind == HIT_CC_BOOST) {
+            cc_toggle_boost();
+        } else if (h->kind == HIT_CC_MODE3D) {
+            cc_toggle_mode_3d();
+        } else if (h->kind == HIT_CC_PROFILE) {
+            set_profile_mode(h->arg);
+        } else if (h->kind == HIT_CC_SLIDER) {
+            g_cc_drag_slider = h->arg;
+            cc_apply_slider_x(h->arg, g_ptr_x);
+        } else if (h->kind == HIT_CC_MEDIA_PREV) {
+            spawn_cmd("playerctl previous");
+        } else if (h->kind == HIT_CC_MEDIA_TOGGLE) {
+            toggle_media_playpause();
+        } else if (h->kind == HIT_CC_MEDIA_NEXT) {
+            spawn_cmd("playerctl next");
+        } else if (h->kind == HIT_CC_NT_CLEAR) {
+            g_cc_expanded_app[0] = 0;
+            g_cc_scroll = 0;
+            nt_hist_clear_all();
+        } else if (h->kind == HIT_CC_NT_CLEAR_APP) {
+            if (g_cc_expanded_app[0]) nt_hist_clear_app(g_cc_expanded_app);
+            g_cc_expanded_app[0] = 0;
+            g_cc_scroll = 0;
+        } else if (h->kind == HIT_CC_NT_COLLAPSE) {
+            g_cc_expanded_app[0] = 0;
+            g_cc_scroll = 0;
+            g_dirty = true;
+        } else if (h->kind == HIT_CC_NT_GROUP) {
+            cc_expand_group(h->arg);
+        } else if (h->kind == HIT_CC_NT_DEL) {
+            nt_hist_remove_id((uint32_t)h->arg);
         } else if (h->kind == HIT_TOAST) {
             nt_remove_toast_at(h->arg, 2);
         }
@@ -2424,6 +2585,19 @@ static void ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t
     double v = wl_fixed_to_double(value);
     if (v == 0.0) return;
     if (g_ln_open && g_ptr_y > g_cfg.bar_height) {
+        if (g_ln_mode == 4 && axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+            HitBox *hc = find_hit(g_ptr_x, g_ptr_y);
+            if (hc && hc->kind == HIT_CC_SLIDER) {
+                if (hc->arg == 0) adjust_sound_vol(v < 0 ? g_cfg.vol_step_pct : -g_cfg.vol_step_pct);
+                else if (hc->arg == 1) adjust_mic_vol(v < 0 ? g_cfg.vol_step_pct : -g_cfg.vol_step_pct);
+                else if (hc->arg == 2) adjust_backlight(v < 0 ? g_cfg.bl_step_pct : -g_cfg.bl_step_pct);
+            } else if (cc_is_notif_col(g_ptr_x)) {
+                g_cc_scroll += (v > 0 ? 1 : -1);
+                if (g_cc_scroll < 0) g_cc_scroll = 0;
+                g_dirty = true;
+            }
+            return;
+        }
         if (g_ln_mode == 3 && axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
             g_scroll_acc_clip += v;
             double thr = g_cfg.scroll_threshold > 1.0 ? g_cfg.scroll_threshold : 8.0;
@@ -2574,6 +2748,7 @@ static const struct wp_fractional_scale_v1_listener g_frac_listener = {
 };
 
 #include "notify.h"
+#include "control.h"
 
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
                        const char *iface, uint32_t ver) {
@@ -2613,6 +2788,7 @@ int main(void) {
     signal(SIGUSR2, on_sig);
     signal(SIGRTMIN + 1, on_sig);
     signal(SIGRTMIN + 2, on_sig);
+    signal(SIGRTMIN + 3, on_sig);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, on_sigchld);
 
@@ -2713,6 +2889,10 @@ int main(void) {
         if (g_toggle_clip) {
             g_toggle_clip = 0;
             ln_toggle_clip();
+        }
+        if (g_toggle_control) {
+            g_toggle_control = 0;
+            ln_toggle_control();
         }
         ln_tick_anim();
         if (anim_tick(&g_wp_scroll)) g_dirty = true;

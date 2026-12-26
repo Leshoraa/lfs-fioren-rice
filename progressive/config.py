@@ -240,6 +240,7 @@ keys = [
     ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],
     ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],
     ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],
+    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],
     ["MODKEY", "q", "killclient", None],
     ["MODKEY|SHIFT", "q", "quit", None],
     ["MODKEY", "f", "togglefullscreen", None],

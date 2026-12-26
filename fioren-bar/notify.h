@@ -58,9 +58,90 @@ typedef struct {
     int timeout_ms;
 } PendingToast;
 
+#define NT_HIST_MAX 48
+
+typedef struct {
+    uint32_t id;
+    char app[48];
+    char summary[128];
+    char body[384];
+    int urgency;
+    int64_t ts;
+} NotifHistItem;
+
 static OsdState g_osd = {0};
 static ToastItem g_toasts[TOAST_MAX_CAP];
 static int g_ntoasts = 0;
+static NotifHistItem g_nt_hist[NT_HIST_MAX];
+static int g_nt_nhist = 0;
+static bool g_nt_dnd = false;
+
+static void nt_hist_push(const PendingToast *pt) {
+    int64_t now_ts = (int64_t)time(NULL);
+    int idx = -1;
+    if (pt->replaces_id > 0) {
+        for (int i = 0; i < g_nt_nhist; i++) {
+            if (g_nt_hist[i].id == pt->replaces_id) { idx = i; break; }
+        }
+    }
+    if (idx < 0) {
+        if (g_nt_nhist < NT_HIST_MAX) {
+            for (int i = g_nt_nhist; i > 0; i--) g_nt_hist[i] = g_nt_hist[i - 1];
+            g_nt_nhist++;
+        } else {
+            for (int i = NT_HIST_MAX - 1; i > 0; i--) g_nt_hist[i] = g_nt_hist[i - 1];
+        }
+        idx = 0;
+    } else if (idx > 0) {
+        NotifHistItem tmp = g_nt_hist[idx];
+        for (int i = idx; i > 0; i--) g_nt_hist[i] = g_nt_hist[i - 1];
+        g_nt_hist[0] = tmp;
+        idx = 0;
+    }
+    g_nt_hist[idx].id = pt->id;
+    snprintf(g_nt_hist[idx].app, sizeof(g_nt_hist[idx].app), "%s", pt->app);
+    snprintf(g_nt_hist[idx].summary, sizeof(g_nt_hist[idx].summary), "%s", pt->summary);
+    snprintf(g_nt_hist[idx].body, sizeof(g_nt_hist[idx].body), "%s", pt->body);
+    g_nt_hist[idx].urgency = pt->urgency;
+    g_nt_hist[idx].ts = now_ts;
+}
+
+static void nt_hist_remove_id(uint32_t id) {
+    for (int i = 0; i < g_nt_nhist; i++) {
+        if (g_nt_hist[i].id == id) {
+            for (int j = i; j + 1 < g_nt_nhist; j++) g_nt_hist[j] = g_nt_hist[j + 1];
+            g_nt_nhist--;
+            g_dirty = true;
+            return;
+        }
+    }
+}
+
+static void nt_hist_clear_app(const char *app) {
+    int w = 0;
+    for (int i = 0; i < g_nt_nhist; i++) {
+        if (strcasecmp(g_nt_hist[i].app, app) != 0)
+            g_nt_hist[w++] = g_nt_hist[i];
+    }
+    g_nt_nhist = w;
+    g_dirty = true;
+}
+
+static void nt_remove_toast_at(int idx, uint32_t reason);
+
+static void nt_hist_clear_all(void) {
+    g_nt_nhist = 0;
+    while (g_ntoasts > 0) nt_remove_toast_at(0, 2);
+    g_dirty = true;
+}
+
+static void nt_toggle_dnd(void) {
+    g_nt_dnd = !g_nt_dnd;
+    if (g_nt_dnd) {
+        while (g_ntoasts > 0) nt_remove_toast_at(0, 2);
+    }
+    g_dirty = true;
+}
 
 /* Bar-docked morph animation state (dock_mode = true) */
 static AnimScalar g_dock_prog = {0};
@@ -881,8 +962,10 @@ static void nt_drain_queue(void) {
         pthread_mutex_unlock(&g_nt_lock);
 
         if (has_pt) {
-            if (!g_cfg.toast_enabled) {
-                nt_emit_closed(pt.id, 3);
+            nt_hist_push(&pt);
+            g_dirty = true;
+            if (!g_cfg.toast_enabled || g_nt_dnd) {
+                if (!g_cfg.toast_enabled) nt_emit_closed(pt.id, 3);
                 continue;
             }
             int slot = -1;

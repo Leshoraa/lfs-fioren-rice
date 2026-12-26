@@ -26,6 +26,11 @@ Triggered via `Super+V` (`pkill -RTMIN+2 -x fioren-bar`) or the `Clip` chip. Use
 
 ![Clipboard History](assets/05-clipboard.png)
 
+### Control Center & Notifications (`control.h`)
+Triggered exclusively via `Super+N` (`pkill -RTMIN+3 -x fioren-bar`, no tab inside `Apps | Run | Walls | Clip`). Deep `#0B0B0C` outline-only layout (`620x318 px`): `2D`/`3D` mode pill, `Wi-Fi` / `Bluetooth` / `DND` / `CPU Boost` quick tiles, `Quiet | Balanced | Perf` profile bar, live `Hairline Diamond` sliders (click/drag/scroll for Volume, Microphone, Brightness), media controls, and per-app grouped notification stacks with click-to-expand, individual dismiss, app-group clear, and flat `Clear All`.
+
+![Control Center](assets/06-control.png)
+
 ### Bar-Docked OSD & Notifications (`notify.h`)
 `dock_mode = true` renders volume/mute, brightness, and power profile sliders plus `org.freedesktop.Notifications` toasts inside the bar capsule with timeout drain bars and left-click dismissal. Setting `dock_mode = false` switches to detached overlay surfaces without rebuilding.
 
@@ -45,7 +50,7 @@ Pure C client over `wlr-layer-shell`, `viewporter`, `fractional-scale-v1`, Cairo
 | Backlight & Profile | Cached `max_brightness` + `/sys/firmware/acpi/platform_profile` | 80 ms sysfs poll; profile persisted in `/etc/fioren-power-profile` |
 | Network, Battery, Temp, Weather | `/proc/net/{wireless,dev}`, `/sys/class/power_supply`, `hwmon`, async Open-Meteo | 2 s poll (30 min weather cache) |
 | Media & Visualizer | `playerctl -F` pipe; on-demand `cava` child | `cava` runs only while `Playing`, killed on pause/stop |
-| OSD & Notifications | Worker-thread `org.freedesktop.Notifications` GDBus + self-pipe | Zero extra daemons; critical urgency switches border to `#959798` |
+| OSD, Notifications & Control Center | Worker-thread `org.freedesktop.Notifications` GDBus + `control.h` (`Super+N`) | Zero extra daemons; DND silences popups while logging history; per-app grouped stacks expand inline |
 | Launcher, Walls & Clip | Built-in `Apps` (`.desktop` + Nix), `Run` (`$PATH`), `Walls` (`wall_dir`), and `Clip` (`ext-data-control-v1`) | Background threads, `/tmp/fioren-wall-thumbs/` & `/tmp/fioren-clip/` caches, surfaces freed on close |
 
 ### Progressive Patcher (`progressive/patch-progressive.py`)
@@ -61,6 +66,7 @@ Idempotent patcher targeting upstream Progressive (`85ff702`).
 | `Super+D` | Toggle C2 launcher (`pkill -USR1 -x fioren-bar`) |
 | `Super+Alt+W` | Toggle `Walls` filmstrip selector (`pkill -RTMIN+1 -x fioren-bar`) |
 | `Super+V` | Toggle `Clip` clipboard history gallery (`pkill -RTMIN+2 -x fioren-bar`) |
+| `Super+N` | Toggle Control Center & grouped notifications (`pkill -RTMIN+3 -x fioren-bar`) |
 | `Super+Return` | Fit camera to selected window (`world_fly_to_window`) |
 | `Super+Arrows` | Focus neighbor window by screen direction |
 | `Super+Shift+Arrows` | Resize focused window (`±50 px`) |
@@ -90,6 +96,7 @@ assets/
   03-notify.png                    Bar-docked OSD and toast states
   04-walls.png                     Walls filmstrip and dynamic palette states
   05-clipboard.png                 Clipboard gallery (3x2) and full preview states
+  06-control.png                   Control Center and grouped notification stacks
 bin/
   start-progressive                Wayland + PipeWire session wrapper
   wifi-tui                         curses WiFi manager
@@ -101,7 +108,7 @@ etc/
   nix/nix.conf
   profile.d/{nix,wayland-apps}.sh
   udev/rules.d/{50-amd-epp,90-backlight}.rules
-fioren-bar/                        C source (config.h, launcher.h, notify.h, palette.h, wallpaper.h, clipboard.h, Makefile)
+fioren-bar/                        C source (config.h, launcher.h, notify.h, control.h, palette.h, wallpaper.h, clipboard.h, Makefile)
 fonts/NotoSerif-SemiBoldItalic.ttf
 progressive/
   config.py                        Exact patched Progressive configuration

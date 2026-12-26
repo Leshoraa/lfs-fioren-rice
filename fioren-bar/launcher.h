@@ -354,11 +354,23 @@ static void clip_move_sel(int delta);
 static void clip_scroll_rows(int dro);
 static bool g_clip_preview = false;
 
+static void cc_on_open(void);
+static void cc_toggle_bt(void);
+static void cc_toggle_boost(void);
+static void cc_toggle_mode_3d(void);
+static void nt_toggle_dnd(void);
+static void toggle_sound_mute(void);
+static char g_cc_expanded_app[48];
+static int g_cc_scroll;
+static int g_cc_drag_slider;
+static int g_cc_ngroups;
+
 static void ln_load_entries(void) {
     if (g_ln_mode == 0) ln_scan_apps();
     else if (g_ln_mode == 1) ln_scan_run();
     else if (g_ln_mode == 2) { wp_scan_and_start(); return; }
-    else { clip_on_open(); return; }
+    else if (g_ln_mode == 3) { clip_on_open(); return; }
+    else { cc_on_open(); return; }
     ln_refilter();
 }
 
@@ -533,7 +545,7 @@ static void ln_open(void) {
     ln_reset_cursor();
     g_kbd_rep_key = 0;
     ln_load_entries();
-    if (g_ln_mode != 2 && g_ln_mode != 3) {
+    if (g_ln_mode < 2) {
         double sc = g_cfg.force_scale > 0.25 ? g_cfg.force_scale
                   : (g_frac_scale > 0.0 ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
         ln_ensure_wp(sc);
@@ -582,6 +594,12 @@ static void ln_toggle_clip(void) {
     if (g_ln_open && g_ln_mode == 3) ln_close();
     else if (g_ln_open) ln_switch_mode(3);
     else ln_open_mode(3);
+}
+
+static void ln_toggle_control(void) {
+    if (g_ln_open && g_ln_mode == 4) ln_close();
+    else if (g_ln_open) ln_switch_mode(4);
+    else ln_open_mode(4);
 }
 
 static void ln_tick_anim(void) {
@@ -678,12 +696,30 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
     bool shift = g_xkb_state &&
         xkb_state_mod_name_is_active(g_xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
     if (sym == XKB_KEY_Escape || (ctrl && (sym == XKB_KEY_c || sym == XKB_KEY_C))) {
+        if (g_ln_mode == 4 && g_cc_expanded_app[0]) {
+            g_cc_expanded_app[0] = 0;
+            g_cc_scroll = 0;
+            g_dirty = true;
+            return;
+        }
         if (g_ln_mode == 3 && g_clip_preview) {
             clip_free_preview();
             g_dirty = true;
             return;
         }
         ln_close();
+        return;
+    }
+    if (g_ln_mode == 4) {
+        if (sym == XKB_KEY_d || sym == XKB_KEY_D) nt_toggle_dnd();
+        else if (sym == XKB_KEY_m || sym == XKB_KEY_M) toggle_sound_mute();
+        else if (sym == XKB_KEY_b || sym == XKB_KEY_B) cc_toggle_boost();
+        else if (sym == XKB_KEY_Up || sym == XKB_KEY_k) {
+            if (g_cc_scroll > 0) { g_cc_scroll--; g_dirty = true; }
+        } else if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {
+            g_cc_scroll++;
+            g_dirty = true;
+        }
         return;
     }
     if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
