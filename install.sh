@@ -1,36 +1,59 @@
 #!/usr/bin/env bash
-# Installer reproducible LFS Fioren Rice (zero dotfiles di /home/fioren)
-# Pakai:
-#   sudo ./install.sh /dev/sda3
-#   sudo ./install.sh /dev/nvme0n1pX --with-doas --with-nix --all-walls
+# End-to-end installer for lfs-fioren-rice (zero dotfiles under /home/<user>).
+# Usage:
+#   sudo ./install.sh /dev/sdXN [flags]
+# Flags:
+#   --with-doas          Build and install OpenDoas v6.8.2 (shadow + timestamp, no PAM)
+#   --with-nix           Install Nix 2.36.1 single-user + tuned /etc/nix/nix.conf
+#   --skip-progressive   Skip cloning/patching/building nszmak35/progressive
+#   --skip-underterm     Skip cloning/building tarilka0gg/underterm
+#   --user <name>        Target LFS username for Nix ownership (default: fioren)
+#   --all-walls          Accepted as no-op (all bundled wallpapers always install)
 set -euo pipefail
 
+PROGRESSIVE_REPO="https://github.com/nszmak35/progressive.git"
+PROGRESSIVE_REF="85ff702"
+UNDERTERM_REPO="https://github.com/tarilka0gg/underterm.git"
+UNDERTERM_REF="5e32030"
+
 if [ "$(id -u)" -ne 0 ]; then
-    echo "Jalankan dengan sudo: sudo $0 <dev-root-lfs> [--with-doas] [--with-nix] [--all-walls]" >&2
+    echo "Run as root: sudo $0 <dev-root-lfs> [flags]" >&2
     exit 1
 fi
 
 DEV="${1:-}"
 if [ -z "$DEV" ] || [ ! -b "$DEV" ]; then
-    echo "Pakai: sudo $0 /dev/sdXN [--with-doas] [--with-nix] [--all-walls]" >&2
+    echo "Usage: sudo $0 /dev/sdXN [--with-doas] [--with-nix] [--skip-progressive] [--skip-underterm] [--user <name>]" >&2
     exit 1
 fi
 shift
 
 WITH_DOAS=0
 WITH_NIX=0
-ALL_WALLS=0
-for arg in "$@"; do
-    case "$arg" in
-        --with-doas) WITH_DOAS=1 ;;
-        --with-nix)  WITH_NIX=1 ;;
-        --all-walls) ALL_WALLS=1 ;;
-        *) echo "Flag tidak dikenal: $arg" >&2; exit 1 ;;
+SKIP_PG=0
+SKIP_UT=0
+TARGET_USER="fioren"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --with-doas)        WITH_DOAS=1 ;;
+        --with-nix)         WITH_NIX=1 ;;
+        --skip-progressive) SKIP_PG=1 ;;
+        --skip-underterm)   SKIP_UT=1 ;;
+        --all-walls)        ;;
+        --user)
+            shift
+            TARGET_USER="${1:-}"
+            [ -n "$TARGET_USER" ] || { echo "ERROR: --user requires a username" >&2; exit 1; }
+            ;;
+        *) echo "Unknown flag: $1" >&2; exit 1 ;;
     esac
+    shift
 done
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
 TARGET="/mnt/lfs-install"
+PG_WORK="$TARGET/tmp/progressive-build"
+UT_WORK="$TARGET/tmp/underterm-build"
 BAR_WORK="$TARGET/tmp/fioren-bar-build"
 DOAS_WORK="$TARGET/tmp/opendoas-build"
 NIX_WORK="$TARGET/tmp/nix-install"
@@ -46,7 +69,7 @@ cleanup() {
         fi
         rm -f "$RES_BAK"
     fi
-    rm -rf "$BAR_WORK" "$DOAS_WORK" "$NIX_WORK"
+    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$DOAS_WORK" "$NIX_WORK"
     for d in dev/pts dev sys proc; do
         mountpoint -q "$TARGET/$d" && umount "$TARGET/$d"
     done
@@ -58,6 +81,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if mountpoint -q "$TARGET"; then
+    echo "ERROR: $TARGET is already mounted." >&2
+    exit 1
+fi
+
+for hcmd in python3; do
+    command -v "$hcmd" >/dev/null 2>&1 || { echo "ERROR: host missing $hcmd" >&2; exit 1; }
+done
+if [ "$SKIP_PG" -eq 0 ] || [ "$SKIP_UT" -eq 0 ]; then
+    command -v git >/dev/null 2>&1 || { echo "ERROR: host missing git (needed to fetch progressive/underterm)" >&2; exit 1; }
+fi
+if [ "$WITH_DOAS" -eq 1 ] || [ "$WITH_NIX" -eq 1 ]; then
+    command -v curl >/dev/null 2>&1 || { echo "ERROR: host missing curl (needed for --with-doas/--with-nix)" >&2; exit 1; }
+fi
+
 mkdir -p "$TARGET"
 mount "$DEV" "$TARGET"
 DID_MOUNT=1
@@ -67,27 +105,75 @@ mount --bind /sys "$TARGET/sys"
 mount --bind /dev "$TARGET/dev"
 mount --bind /dev/pts "$TARGET/dev/pts"
 
-# 1. File system-wide /etc & /usr/local (tanpa dotfiles di /home/fioren)
-echo "=== [1/6] Memasang config global /etc & helper /usr/local ==="
+# 1. Pre-flight check inside LFS chroot
+echo "=== [1/8] Checking LFS prerequisites ==="
+SKIP_PG="$SKIP_PG" SKIP_UT="$SKIP_UT" chroot "$TARGET" /bin/sh -eu -c '
+missing=""
+req_bins="cc make pkg-config wayland-scanner"
+[ "${SKIP_PG:-0}" -eq 0 ] && req_bins="$req_bins python3"
+[ "${SKIP_UT:-0}" -eq 0 ] && req_bins="$req_bins python3 tic"
+for b in $req_bins; do
+    command -v "$b" >/dev/null 2>&1 || missing="$missing bin:$b"
+done
+
+req_pkgs="wayland-client cairo pangocairo pango gobject-2.0 gio-2.0 alsa xkbcommon"
+[ "${SKIP_PG:-0}" -eq 0 ] && req_pkgs="$req_pkgs wlroots-0.20 scenefx-0.5 wayland-server libinput pixman-1 libdrm"
+[ "${SKIP_UT:-0}" -eq 0 ] && req_pkgs="$req_pkgs wayland-cursor pixman-1 fontconfig freetype2 harfbuzz libpng zlib"
+for p in $req_pkgs; do
+    pkg-config --exists "$p" 2>/dev/null || missing="$missing pkg:$p"
+done
+
+if [ -n "$missing" ]; then
+    echo "ERROR: missing required LFS packages:$missing" >&2
+    echo "Install them inside LFS (or see README.md Prerequisites) and re-run." >&2
+    exit 1
+fi
+
+opt_miss=""
+for o in seatd dbus-run-session playerctl cava pipewire wireplumber pipewire-pulse notify-send iw wpa_supplicant dhcpcd; do
+    command -v "$o" >/dev/null 2>&1 || opt_miss="$opt_miss $o"
+done
+[ -n "$opt_miss" ] && echo "WARN: optional runtime tools not found:$opt_miss"
+echo "PREREQ_OK"
+'
+
+# 2. System-wide /etc & /usr/local (zero dotfiles under /home/<user>)
+echo "=== [2/8] Installing /etc configs & /usr/local helpers ==="
 install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d" \
-    "$TARGET/etc/udev/rules.d" "$TARGET/etc/fioren-bar" "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" \
-    "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" "$TARGET/usr/src/fioren-bar"
+    "$TARGET/etc/udev/rules.d" "$TARGET/etc/fioren-bar" "$TARGET/etc/progressive" \
+    "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" \
+    "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
+    "$TARGET/usr/src/fioren-bar"
 
-install -m 644 "$REPO/etc/fioren-bar/config.conf"     "$TARGET/etc/fioren-bar/config.conf"
-
-install -m 644 "$REPO/etc/profile.d/wayland-apps.sh" "$TARGET/etc/profile.d/wayland-apps.sh"
-install -m 644 "$REPO/etc/profile.d/nix.sh"          "$TARGET/etc/profile.d/nix.sh"
-install -m 644 "$REPO/etc/nix/nix.conf"              "$TARGET/etc/nix/nix.conf"
+install -m 644 "$REPO/etc/fioren-bar/config.conf"       "$TARGET/etc/fioren-bar/config.conf"
+install -m 644 "$REPO/etc/profile.d/wayland-apps.sh"    "$TARGET/etc/profile.d/wayland-apps.sh"
+install -m 644 "$REPO/etc/profile.d/nix.sh"             "$TARGET/etc/profile.d/nix.sh"
+install -m 644 "$REPO/etc/nix/nix.conf"                 "$TARGET/etc/nix/nix.conf"
 install -m 755 "$REPO/etc/local.d/vivobook-sysfs.start" "$TARGET/etc/local.d/vivobook-sysfs.start"
 install -m 644 "$REPO/etc/udev/rules.d/50-amd-epp.rules"   "$TARGET/etc/udev/rules.d/50-amd-epp.rules"
 install -m 644 "$REPO/etc/udev/rules.d/90-backlight.rules" "$TARGET/etc/udev/rules.d/90-backlight.rules"
+
+if [ ! -e "$TARGET/etc/fioren-power-profile" ]; then
+    echo "balanced" > "$TARGET/etc/fioren-power-profile"
+fi
+if [ ! -e "$TARGET/etc/fioren-wallpaper" ]; then
+    echo "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg" > "$TARGET/etc/fioren-wallpaper"
+fi
+for sf in /etc/fioren-power-profile /etc/fioren-wallpaper; do
+    chroot "$TARGET" chgrp video "$sf" 2>/dev/null || true
+    chmod 664 "$TARGET$sf"
+done
+
+if [ -e "$TARGET/etc/init.d/local" ] && [ -d "$TARGET/etc/runlevels/default" ] && [ ! -e "$TARGET/etc/runlevels/default/local" ]; then
+    ln -s /etc/init.d/local "$TARGET/etc/runlevels/default/local"
+fi
 
 install -m 755 "$REPO/bin/start-progressive" "$TARGET/usr/local/bin/start-progressive"
 install -m 755 "$REPO/bin/wl-run"            "$TARGET/usr/local/bin/wl-run"
 install -m 755 "$REPO/bin/wifi-tui"          "$TARGET/usr/local/sbin/wifi-tui"
 
-# 2. Font & wallpaper
-echo "=== [2/6] Memasang font & wallpaper ==="
+# 3. Fonts & wallpapers
+echo "=== [3/8] Installing font & wallpapers ==="
 install -m 644 "$REPO/fonts/NotoSerif-SemiBoldItalic.ttf" "$TARGET/usr/share/fonts/noto/NotoSerif-SemiBoldItalic.ttf"
 cp -a "$REPO/wallpapers"/. "$TARGET/usr/share/wallpapers/Walls/"
 chown -R root:root "$TARGET/usr/share/wallpapers"
@@ -95,20 +181,55 @@ find "$TARGET/usr/share/wallpapers" -type d -exec chmod 755 {} +
 find "$TARGET/usr/share/wallpapers" -type f -exec chmod 644 {} +
 chroot "$TARGET" /bin/sh -c 'command -v fc-cache >/dev/null && fc-cache -f || true'
 
-# 3. Config Progressive (pakai snapshot exact progressive/config.py bila ada)
-echo "=== [3/6] Menerapkan config Progressive ==="
-if [ -f "$REPO/progressive/config.py" ]; then
-    install -d -m 755 "$TARGET/etc/progressive"
-    install -m 644 "$REPO/progressive/config.py" "$TARGET/etc/progressive/config.py"
-    echo "Dipasang dari snapshot exact: progressive/config.py"
-elif [ -f "$TARGET/etc/progressive/config.py" ]; then
-    python3 "$REPO/progressive/patch-config.py" "$TARGET/etc/progressive/config.py"
+# 4. Progressive (nszmak35/progressive @ 85ff702, patched without XWayland)
+if [ "$SKIP_PG" -eq 0 ]; then
+    echo "=== [4/8] Fetching, patching & building Progressive ($PROGRESSIVE_REF) ==="
+    rm -rf "$PG_WORK" "$TARGET/usr/src/progressive"
+    git clone "$PROGRESSIVE_REPO" "$PG_WORK"
+    git -C "$PG_WORK" checkout --detach "$PROGRESSIVE_REF"
+    rm -rf "$PG_WORK/.git"
+    python3 "$REPO/progressive/patch-progressive.py" "$PG_WORK"
+    cp -a "$PG_WORK" "$TARGET/usr/src/progressive"
+    chown -R root:root "$TARGET/usr/src/progressive"
+    chroot "$TARGET" /bin/bash -c '
+    set -euo pipefail
+    cd /tmp/progressive-build
+    make clean && make PREFIX=/usr SYSCONFDIR=/etc XWAYLAND= XLIBS=
+    make PREFIX=/usr SYSCONFDIR=/etc XWAYLAND= XLIBS= install
+    ldd /usr/bin/progressive | grep "not found" || echo "PG_LDD_OK"
+    '
 else
-    echo "WARN: /etc/progressive/config.py belum ada — install Progressive dulu lalu jalankan ulang."
+    echo "=== [4/8] Skipping Progressive build (--skip-progressive) ==="
 fi
 
-# 4. Build & install fioren-bar (+ C2 morph launcher + media/cava)
-echo "=== [4/6] Compile & pasang fioren-bar ==="
+if [ -f "$REPO/progressive/config.py" ]; then
+    install -m 644 "$REPO/progressive/config.py" "$TARGET/etc/progressive/config.py"
+elif [ -f "$TARGET/etc/progressive/config.py" ]; then
+    python3 "$REPO/progressive/patch-config.py" "$TARGET/etc/progressive/config.py"
+fi
+
+# 5. underterm (tarilka0gg/underterm @ 5e32030, Wayland-only)
+if [ "$SKIP_UT" -eq 0 ]; then
+    echo "=== [5/8] Fetching & building underterm ($UNDERTERM_REF, Wayland) ==="
+    rm -rf "$UT_WORK" "$TARGET/usr/src/underterm"
+    git clone "$UNDERTERM_REPO" "$UT_WORK"
+    git -C "$UT_WORK" checkout --detach "$UNDERTERM_REF"
+    rm -rf "$UT_WORK/.git"
+    cp -a "$UT_WORK" "$TARGET/usr/src/underterm"
+    chown -R root:root "$TARGET/usr/src/underterm"
+    chroot "$TARGET" /bin/bash -c '
+    set -euo pipefail
+    cd /tmp/underterm-build
+    make clean && make PREFIX=/usr wayland
+    make PREFIX=/usr install
+    ldd /usr/bin/underterm | grep "not found" || echo "UT_LDD_OK"
+    '
+else
+    echo "=== [5/8] Skipping underterm build (--skip-underterm) ==="
+fi
+
+# 6. fioren-bar (bar + C2 launcher + OSD/notifications + palette + Walls + Clip)
+echo "=== [6/8] Building & installing fioren-bar ==="
 rm -rf "$BAR_WORK"
 mkdir -p "$BAR_WORK"
 cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$BAR_WORK/"
@@ -122,9 +243,9 @@ strip --strip-unneeded /usr/bin/fioren-bar 2>/dev/null || true
 ldd /usr/bin/fioren-bar | grep "not found" || echo "BAR_LDD_OK"
 '
 
-# 5. Opsional: OpenDoas v6.8.2 (tanpa PAM)
+# 7. Optional: OpenDoas v6.8.2 (no PAM)
 if [ "$WITH_DOAS" -eq 1 ]; then
-    echo "=== [5/6] Compile & pasang OpenDoas v6.8.2 ==="
+    echo "=== [7/8] Building & installing OpenDoas v6.8.2 ==="
     rm -rf "$DOAS_WORK"
     mkdir -p "$DOAS_WORK"
     curl -fL "https://github.com/Duncaen/OpenDoas/releases/download/v6.8.2/opendoas-6.8.2.tar.xz" -o "$DOAS_WORK/opendoas.tar.xz"
@@ -141,12 +262,18 @@ if [ "$WITH_DOAS" -eq 1 ]; then
     install -o root -g root -m 0400 "$REPO/etc/doas.conf" "$TARGET/etc/doas.conf"
     chroot "$TARGET" /bin/sh -c 'doas -C /etc/doas.conf && echo "DOAS_OK"'
 else
-    echo "=== [5/6] Skip OpenDoas (tambah --with-doas untuk install) ==="
+    echo "=== [7/8] Skipping OpenDoas (pass --with-doas to install) ==="
 fi
 
-# 6. Opsional: Nix 2.36.1 single-user
+# 8. Optional: Nix 2.36.1 single-user
 if [ "$WITH_NIX" -eq 1 ]; then
-    echo "=== [6/6] Memasang Nix 2.36.1 (single-user) ==="
+    echo "=== [8/8] Installing Nix 2.36.1 (single-user for $TARGET_USER) ==="
+    if ! chroot "$TARGET" id "$TARGET_USER" >/dev/null 2>&1; then
+        echo "ERROR: user '$TARGET_USER' does not exist in $DEV (pass --user <name>)." >&2
+        exit 1
+    fi
+    T_UID="$(chroot "$TARGET" id -u "$TARGET_USER")"
+    T_GID="$(chroot "$TARGET" id -g "$TARGET_USER")"
     if [ -e "$TARGET/etc/resolv.conf" ] || [ -L "$TARGET/etc/resolv.conf" ]; then
         RES_BAK="$(mktemp)"
         cp -a "$TARGET/etc/resolv.conf" "$RES_BAK"
@@ -163,9 +290,9 @@ if [ "$WITH_NIX" -eq 1 ]; then
     tar -xJf "$NIX_WORK/nix.tar.xz" -C "$NIX_WORK/unpack"
     chmod -R a+rX "$NIX_WORK"
     mkdir -p "$TARGET/nix"
-    chown -R 1000:1000 "$TARGET/nix"
+    chown -R "$T_UID:$T_GID" "$TARGET/nix"
 
-    chroot "$TARGET" su - fioren -c '
+    TARGET_USER="$TARGET_USER" chroot "$TARGET" su - "$TARGET_USER" -c '
     set -eu
     export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
     export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
@@ -174,10 +301,10 @@ if [ "$WITH_NIX" -eq 1 ]; then
     if grep -q -- "--no-channel-add" "$INST"; then EXTRA="--no-channel-add"; fi
     sh "$INST" --no-daemon --no-modify-profile $EXTRA
     '
-    # Timpa ulang config Nix hasil tuning agar tidak tertimpa installer
     install -m 644 "$REPO/etc/nix/nix.conf" "$TARGET/etc/nix/nix.conf"
 else
-    echo "=== [6/6] Skip Nix (tambah --with-nix untuk install) ==="
+    echo "=== [8/8] Skipping Nix (pass --with-nix to install) ==="
 fi
 
-echo "=== SELESAI terpasang ke $DEV ==="
+chroot "$TARGET" /bin/sh -c 'command -v ldconfig >/dev/null && ldconfig || true'
+echo "=== DONE: installed to $DEV ==="

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Idempotent patcher for /etc/progressive/config.py matching Fioren's LFS setup."""
+"""Idempotent patcher for an existing /etc/progressive/config.py."""
+import re
 import sys
 
 path = sys.argv[1]
@@ -21,8 +22,16 @@ for old, new in repls:
         s = s.replace(old, new, 1)
         changed += 1
 
+anchor = '    ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],\n'
+for sig, line in [
+    ("RTMIN+1", '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'),
+    ("RTMIN+2", '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'),
+]:
+    if sig not in s and anchor in s:
+        s = s.replace(anchor, anchor + line, 1)
+        changed += 1
+
 if 'autostart = [' in s and '"fioren-bar"' not in s:
-    import re
     s2, n = re.subn(
         r'autostart\s*=\s*\[[^\]]*\]',
         'autostart = [\n    "fioren-bar",\n]',
@@ -37,4 +46,4 @@ elif 'autostart =' not in s:
     changed += 1
 
 open(path, "w", encoding="utf-8").write(s)
-print(f"patch-config.py: {changed} perubahan diterapkan ke {path}")
+print(f"patch-config.py: {changed} changes applied to {path}")

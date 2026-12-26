@@ -104,12 +104,22 @@ etc/
 fioren-bar/                        C source (config.h, launcher.h, notify.h, palette.h, wallpaper.h, clipboard.h, Makefile)
 fonts/NotoSerif-SemiBoldItalic.ttf
 progressive/
+  config.py                        Exact patched Progressive configuration
   patch-config.py                  Idempotent /etc/progressive/config.py patcher
   patch-progressive.py             Upstream Progressive (85ff702) source patcher
 wallpapers/                        11 bundled wallpapers (44 MB)
-install.sh                         Chroot installer
+install.sh                         Self-contained chroot installer
 snapshot-from-ssd.sh               Read-only pull of live configs from SSD
 ```
+
+## Prerequisites (LFS 13.0-openrc)
+
+`install.sh` verifies these inside the target LFS root before building anything:
+
+- **Host**: `git`, `python3` (plus `curl` when using `--with-doas` / `--with-nix`).
+- **LFS build/dev**: `cc`, `make`, `pkg-config`, `wayland-scanner`, `python3`, `tic` (`ncurses`), `wlroots-0.20`, `scenefx-0.5`, `wayland-server`, `wayland-client`, `wayland-cursor`, `xkbcommon`, `libinput`, `pixman-1`, `libdrm`, `cairo`, `pangocairo`, `pango`, `gobject-2.0`, `gio-2.0`, `alsa`, `fontconfig`, `freetype2`, `harfbuzz`, `libpng`, `zlib`.
+- **Runtime**: `seatd`, `dbus-run-session` (`dbus`), and JetBrainsMono Nerd Font (for crisp icons).
+- **Optional runtime**: `playerctl`, `cava`, `pipewire`, `wireplumber`, `pipewire-pulse`, `notify-send`, `iw`, `wpa_supplicant`, `dhcpcd`.
 
 ## Usage
 
@@ -119,11 +129,16 @@ Snapshot live `/etc/progressive/config.py` and `/etc/fioren-bar/config.conf` fro
 sudo ./snapshot-from-ssd.sh /dev/sda3
 ```
 
-Install onto a prepared LFS `13.0-openrc` root (with `seatd`, `underterm`, and `progressive` already present):
+Full end-to-end install onto a prepared LFS `13.0-openrc` root (automatically fetches, patches, builds, and installs pinned `progressive` `85ff702`, Wayland-only `underterm` `5e32030`, `fioren-bar`, fonts, wallpapers, and configs):
 
 ```bash
 sudo ./install.sh /dev/nvme0n1pX --with-doas --with-nix
 ```
+
+Useful flags:
+- `--user <name>`: target LFS username for Nix ownership (default `fioren`).
+- `--skip-progressive`: reuse an already-installed `/usr/bin/progressive`.
+- `--skip-underterm`: reuse an already-installed `/usr/bin/underterm`.
 
 ### Native Editing Inside LFS
 - Bar, OSD, notifications, launcher: edit `/etc/fioren-bar/config.conf` (auto-reloads within 500 ms).
