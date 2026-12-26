@@ -98,6 +98,8 @@ typedef struct {
     double ln_cursor_blink;
     char ln_wallpaper[384];
     char wall_dir[384];
+    char clip_dir[384];
+    int clip_max_items;
 
     /* OSD & Notifications */
     bool dock_mode;
@@ -232,6 +234,8 @@ static void cfg_set_defaults(void) {
     g_cfg.ln_cursor_blink = 0.53;
     g_cfg.ln_wallpaper[0] = 0;
     snprintf(g_cfg.wall_dir, sizeof(g_cfg.wall_dir), "/usr/share/wallpapers/Walls");
+    snprintf(g_cfg.clip_dir, sizeof(g_cfg.clip_dir), "/tmp/fioren-clip");
+    g_cfg.clip_max_items = 64;
 
     g_cfg.dock_mode = true;
     g_cfg.notify_drain_bar = true;
@@ -393,6 +397,8 @@ static void cfg_apply_kv(const char *k, const char *v) {
     else if (!strcmp(k, "ln_cursor_blink")) g_cfg.ln_cursor_blink = cfg_clamp_d(atof(v), 0.1, 2.0);
     else if (!strcmp(k, "ln_wallpaper")) snprintf(g_cfg.ln_wallpaper, sizeof(g_cfg.ln_wallpaper), "%s", v);
     else if (!strcmp(k, "wall_dir") && v[0]) snprintf(g_cfg.wall_dir, sizeof(g_cfg.wall_dir), "%s", v);
+    else if (!strcmp(k, "clip_dir") && v[0]) snprintf(g_cfg.clip_dir, sizeof(g_cfg.clip_dir), "%s", v);
+    else if (!strcmp(k, "clip_max_items")) g_cfg.clip_max_items = cfg_clamp_i(atoi(v), 8, 128);
 
     /* OSD & Notifications */
     else if (!strcmp(k, "dock_mode")) g_cfg.dock_mode = cfg_parse_bool(v);

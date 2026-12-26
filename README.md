@@ -21,6 +21,11 @@ Triggered via `Super+Alt+W` (`pkill -RTMIN+1 -x fioren-bar`) or the `Walls` chip
 
 ![Wallpaper Selector](assets/04-walls.png)
 
+### Clipboard History (`clipboard.h`)
+Triggered via `Super+V` (`pkill -RTMIN+2 -x fioren-bar`) or the `Clip` chip. Uses `ext-data-control-v1` over the existing Wayland connection (zero extra daemons), storing entries and thumbnails under `/tmp/fioren-clip/` (`0700`). Supports text/code/URL and PNG/JPEG/BMP images, `3x2` gallery cards (`210x126 px`), `Space` in-place full preview (aspect-fit checkerboard matte or scrollable text), pinning (`Ctrl+P` / `p` in preview), per-item removal (`Del` / `×`), and flat `Clear All` (`Shift+Clear` or `Ctrl+Shift+X` wipes pinned entries too).
+
+![Clipboard History](assets/05-clipboard.png)
+
 ### Bar-Docked OSD & Notifications (`notify.h`)
 `dock_mode = true` renders volume/mute, brightness, and power profile sliders plus `org.freedesktop.Notifications` toasts inside the bar capsule with timeout drain bars and left-click dismissal. Setting `dock_mode = false` switches to detached overlay surfaces without rebuilding.
 
@@ -33,7 +38,7 @@ Pure C client over `wlr-layer-shell`, `viewporter`, `fractional-scale-v1`, Cairo
 
 | Subsystem | Mechanism | Latency / Behavior |
 |---|---|---|
-| Config | `/etc/fioren-bar/config.conf` (optional `~/.config/fioren-bar/config.conf` override) | 103 keys; `stat()` mtime hot-reload every 500 ms or immediate on `SIGUSR2` |
+| Config | `/etc/fioren-bar/config.conf` (optional `~/.config/fioren-bar/config.conf` override) | 105 keys; `stat()` mtime hot-reload every 500 ms or immediate on `SIGUSR2` |
 | Dynamic Palette | Built-in `palette.h` (salience dark extraction via `stb_image.h`) | Watches active wallpaper (IPC `rootimage`, `/etc/fioren-wallpaper`, or `/etc/progressive/config.py`); updates bar + exports `/tmp/fioren-theme/colors` (`$UNDERTERM_COLORS` live `inotify` reload) and `colors-waybar.css` |
 | Workspaces | Progressive PIPC/1 `watch tag` socket | Event-driven, alphabetical `A..E+`, click/scroll to switch |
 | Audio | Persistent `snd_mixer_t` via `snd_mixer_poll_descriptors()` | `< 1 ms`; `Master` + `Capture` hover drawer (`vol` / `mic`), click to mute, scroll ±5%, skips `acp`/HDMI |
@@ -41,7 +46,7 @@ Pure C client over `wlr-layer-shell`, `viewporter`, `fractional-scale-v1`, Cairo
 | Network, Battery, Temp, Weather | `/proc/net/{wireless,dev}`, `/sys/class/power_supply`, `hwmon`, async Open-Meteo | 2 s poll (30 min weather cache) |
 | Media & Visualizer | `playerctl -F` pipe; on-demand `cava` child | `cava` runs only while `Playing`, killed on pause/stop |
 | OSD & Notifications | Worker-thread `org.freedesktop.Notifications` GDBus + self-pipe | Zero extra daemons; critical urgency switches border to `#959798` |
-| Launcher & Walls | Built-in `Apps` (`.desktop` + Nix), `Run` (`$PATH`), and `Walls` (`wall_dir`) modes | Background `pthread` thumbnails (`180x108`), `/tmp/fioren-wall-thumbs/` cache, freed on close |
+| Launcher, Walls & Clip | Built-in `Apps` (`.desktop` + Nix), `Run` (`$PATH`), `Walls` (`wall_dir`), and `Clip` (`ext-data-control-v1`) | Background threads, `/tmp/fioren-wall-thumbs/` & `/tmp/fioren-clip/` caches, surfaces freed on close |
 
 ### Progressive Patcher (`progressive/patch-progressive.py`)
 Idempotent patcher targeting upstream Progressive (`85ff702`).
@@ -55,6 +60,7 @@ Idempotent patcher targeting upstream Progressive (`85ff702`).
 | `Super+T` | Spawn `underterm` |
 | `Super+D` | Toggle C2 launcher (`pkill -USR1 -x fioren-bar`) |
 | `Super+Alt+W` | Toggle `Walls` filmstrip selector (`pkill -RTMIN+1 -x fioren-bar`) |
+| `Super+V` | Toggle `Clip` clipboard history gallery (`pkill -RTMIN+2 -x fioren-bar`) |
 | `Super+Return` | Fit camera to selected window (`world_fly_to_window`) |
 | `Super+Arrows` | Focus neighbor window by screen direction |
 | `Super+Shift+Arrows` | Resize focused window (`±50 px`) |
@@ -83,18 +89,19 @@ assets/
   02-launcher.png                  C2 morph launcher states
   03-notify.png                    Bar-docked OSD and toast states
   04-walls.png                     Walls filmstrip and dynamic palette states
+  05-clipboard.png                 Clipboard gallery (3x2) and full preview states
 bin/
   start-progressive                Wayland + PipeWire session wrapper
   wifi-tui                         curses WiFi manager
   wl-run                           Wayland --no-sandbox launcher helper
 etc/
   doas.conf
-  fioren-bar/config.conf           Runtime config (103 keys, hot-reloaded)
+  fioren-bar/config.conf           Runtime config (105 keys, hot-reloaded)
   local.d/vivobook-sysfs.start     Boot sysfs permissions, profile and wallpaper state
   nix/nix.conf
   profile.d/{nix,wayland-apps}.sh
   udev/rules.d/{50-amd-epp,90-backlight}.rules
-fioren-bar/                        C source (config.h, launcher.h, notify.h, palette.h, wallpaper.h, Makefile)
+fioren-bar/                        C source (config.h, launcher.h, notify.h, palette.h, wallpaper.h, clipboard.h, Makefile)
 fonts/NotoSerif-SemiBoldItalic.ttf
 progressive/
   patch-config.py                  Idempotent /etc/progressive/config.py patcher
@@ -135,6 +142,7 @@ sudo ./install.sh /dev/nvme0n1pX --with-doas --with-nix
 - **nszmak35** — [`progressive`](https://github.com/nszmak35/progressive) (`85ff702`) wlroots Wayland orbital compositor and [`progressive-dotfiles`](https://github.com/nszmak35/progressive-dotfiles) (`a8fa22e`) reference configuration.
 - **tarilka0gg** — [`underterm`](https://github.com/tarilka0gg/underterm) (`5e32030`) Wayland terminal emulator with live `$UNDERTERM_COLORS` `inotify` reload.
 - **Drew DeVault** — bundled `wlr-layer-shell-unstable-v1.xml` protocol specification.
+- **wayland-protocols** — bundled `ext-data-control-v1.xml` staging protocol specification.
 - **Sean Barrett** — bundled `stb_image.h` v2.30 single-header image decoder (public domain, `http://nothings.org/stb`).
 - **Google Noto Project** — bundled `NotoSerif-SemiBoldItalic.ttf` (SIL Open Font License 1.1).
 - Palette extraction in `fioren-bar/palette.h` is a standalone C implementation inspired by `wallust` dark salience mode.

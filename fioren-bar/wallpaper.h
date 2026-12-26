@@ -389,7 +389,7 @@ static void draw_walls_body(cairo_t *cr, double x, double y, double w, double h,
     cairo_rectangle(cr, x + 14.0, y, w - 28.0, 1.0);
     cairo_fill(cr);
 
-    /* Mode chips: Apps / Run / Walls */
+    /* Mode chips: Apps / Run / Walls / Clip */
     double cx0 = x + 14.0, cy_top = y + 18.0;
     if (g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ cx0, cy_top - 8.5, 42.0, 17.0, HIT_LN_APPS, 0 };
@@ -397,6 +397,8 @@ static void draw_walls_body(cairo_t *cr, double x, double y, double w, double h,
         g_hits[g_nhits++] = (HitBox){ cx0 + 46.0, cy_top - 8.5, 36.0, 17.0, HIT_LN_RUN, 0 };
     if (g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ cx0 + 86.0, cy_top - 8.5, 48.0, 17.0, HIT_LN_WALLS, 0 };
+    if (g_nhits < MAX_HITS)
+        g_hits[g_nhits++] = (HitBox){ cx0 + 138.0, cy_top - 8.5, 40.0, 17.0, HIT_LN_CLIP, 0 };
 
     rounded_rect(cr, cx0 + 86.0, cy_top - 8.5, 48.0, 17.0, 5.0);
     set_color(cr, with_alpha(g_pal.color12, a));
@@ -407,6 +409,8 @@ static void draw_walls_body(cairo_t *cr, double x, double y, double w, double h,
                    8.2, cx0 + 64.0, cy_top, with_alpha(g_pal.fg, 0.52 * a));
     draw_ln_text_c(cr, "Walls", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
                    8.2, cx0 + 110.0, cy_top, with_alpha(g_pal.color0, a));
+    draw_ln_text_c(cr, "Clip", g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                   8.2, cx0 + 158.0, cy_top, with_alpha(g_pal.fg, 0.52 * a));
 
     if (g_wp_count == 0) {
         draw_ln_text_c(cr, "No wallpapers found", g_cfg.font_main, PANGO_WEIGHT_MEDIUM,

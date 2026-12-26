@@ -341,10 +341,24 @@ static void wp_move_sel(int delta);
 static void wp_set_sel(int idx);
 static void wp_apply_selected(void);
 
+static void clip_on_open(void);
+static void clip_free_surfaces(void);
+static void clip_free_preview(void);
+static void clip_refilter(void);
+static void clip_copy_selected(void);
+static void clip_toggle_pin_selected(void);
+static void clip_remove_selected(void);
+static void clip_clear(bool include_pinned);
+static void clip_open_preview(void);
+static void clip_move_sel(int delta);
+static void clip_scroll_rows(int dro);
+static bool g_clip_preview = false;
+
 static void ln_load_entries(void) {
     if (g_ln_mode == 0) ln_scan_apps();
     else if (g_ln_mode == 1) ln_scan_run();
-    else { wp_scan_and_start(); return; }
+    else if (g_ln_mode == 2) { wp_scan_and_start(); return; }
+    else { clip_on_open(); return; }
     ln_refilter();
 }
 
@@ -519,7 +533,7 @@ static void ln_open(void) {
     ln_reset_cursor();
     g_kbd_rep_key = 0;
     ln_load_entries();
-    if (g_ln_mode != 2) {
+    if (g_ln_mode != 2 && g_ln_mode != 3) {
         double sc = g_cfg.force_scale > 0.25 ? g_cfg.force_scale
                   : (g_frac_scale > 0.0 ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
         ln_ensure_wp(sc);
@@ -553,8 +567,8 @@ static void ln_open_mode(int mode) {
 }
 
 static void ln_toggle(void) {
-    if (g_ln_open && g_ln_mode != 2) ln_close();
-    else if (g_ln_open && g_ln_mode == 2) ln_switch_mode(0);
+    if (g_ln_open && g_ln_mode < 2) ln_close();
+    else if (g_ln_open) ln_switch_mode(0);
     else ln_open_mode(0);
 }
 
@@ -562,6 +576,12 @@ static void ln_toggle_walls(void) {
     if (g_ln_open && g_ln_mode == 2) ln_close();
     else if (g_ln_open) ln_switch_mode(2);
     else ln_open_mode(2);
+}
+
+static void ln_toggle_clip(void) {
+    if (g_ln_open && g_ln_mode == 3) ln_close();
+    else if (g_ln_open) ln_switch_mode(3);
+    else ln_open_mode(3);
 }
 
 static void ln_tick_anim(void) {
@@ -576,6 +596,7 @@ static void ln_tick_anim(void) {
                 ln_free_entries();
                 ln_free_wp();
                 wp_free_all();
+                clip_free_surfaces();
             }
         } else if (p <= 0.0) {
             g_ln_prog = g_ln_anim_from;
@@ -626,6 +647,8 @@ static void ln_switch_mode(int mode) {
     g_ln_sel_slot = g_ln_sel_from = g_ln_sel_to = 0.0;
     g_ln_sel_anim = false;
     if (mode != 2) wp_free_all();
+    if (mode != 3) clip_free_surfaces();
+    g_ln_query[0] = 0;
     ln_load_entries();
     g_dirty = true;
 }
@@ -652,12 +675,94 @@ static void ln_pop_utf8(void) {
 static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
     bool ctrl = g_xkb_state &&
         xkb_state_mod_name_is_active(g_xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+    bool shift = g_xkb_state &&
+        xkb_state_mod_name_is_active(g_xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
     if (sym == XKB_KEY_Escape || (ctrl && (sym == XKB_KEY_c || sym == XKB_KEY_C))) {
+        if (g_ln_mode == 3 && g_clip_preview) {
+            clip_free_preview();
+            g_dirty = true;
+            return;
+        }
         ln_close();
         return;
     }
     if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
-        ln_switch_mode((g_ln_mode + 1) % 3);
+        if (g_ln_mode == 3 && g_clip_preview) clip_free_preview();
+        ln_switch_mode((g_ln_mode + 1) % 4);
+        return;
+    }
+    if (g_ln_mode == 3) {
+        if (g_clip_preview) {
+            if (sym == XKB_KEY_space || sym == XKB_KEY_BackSpace) {
+                clip_free_preview();
+                g_dirty = true;
+            } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+                clip_copy_selected();
+            } else if (sym == XKB_KEY_p || sym == XKB_KEY_P) {
+                clip_toggle_pin_selected();
+            } else if (sym == XKB_KEY_Delete) {
+                clip_remove_selected();
+            } else if (sym == XKB_KEY_Up || sym == XKB_KEY_k) {
+                clip_scroll_rows(-1);
+            } else if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {
+                clip_scroll_rows(1);
+            } else if (sym == XKB_KEY_Left || sym == XKB_KEY_h) {
+                clip_move_sel(-1);
+                clip_open_preview();
+            } else if (sym == XKB_KEY_Right || sym == XKB_KEY_l) {
+                clip_move_sel(1);
+                clip_open_preview();
+            }
+            return;
+        }
+        if (ctrl && shift && (sym == XKB_KEY_x || sym == XKB_KEY_X)) {
+            clip_clear(true);
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_p || sym == XKB_KEY_P)) {
+            clip_toggle_pin_selected();
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U)) {
+            g_ln_query[0] = 0;
+            ln_reset_cursor();
+            clip_refilter();
+            g_dirty = true;
+            return;
+        }
+        if (sym == XKB_KEY_Left) { clip_move_sel(-1); return; }
+        if (sym == XKB_KEY_Right) { clip_move_sel(1); return; }
+        if (sym == XKB_KEY_Up) { clip_move_sel(-3); return; }
+        if (sym == XKB_KEY_Down) { clip_move_sel(3); return; }
+        if (sym == XKB_KEY_Page_Up) { clip_move_sel(-6); return; }
+        if (sym == XKB_KEY_Page_Down) { clip_move_sel(6); return; }
+        if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { clip_copy_selected(); return; }
+        if (sym == XKB_KEY_Delete) { clip_remove_selected(); return; }
+        if (sym == XKB_KEY_space && !g_ln_query[0]) { clip_open_preview(); return; }
+        if (sym == XKB_KEY_BackSpace) {
+            size_t len = strlen(g_ln_query);
+            if (len > 0) {
+                len--;
+                while (len > 0 && ((unsigned char)g_ln_query[len] & 0xC0) == 0x80) len--;
+                g_ln_query[len] = 0;
+                ln_reset_cursor();
+                clip_refilter();
+                g_dirty = true;
+            }
+            return;
+        }
+        if (!ctrl && utf8 && utf8[0]) {
+            unsigned char c = (unsigned char)utf8[0];
+            if (c >= 0x20 && c != 0x7f) {
+                size_t cur = strlen(g_ln_query), add = strlen(utf8);
+                if (cur + add < sizeof(g_ln_query)) {
+                    memcpy(g_ln_query + cur, utf8, add + 1);
+                    ln_reset_cursor();
+                    clip_refilter();
+                    g_dirty = true;
+                }
+            }
+        }
         return;
     }
     if (g_ln_mode == 2) {
@@ -801,29 +906,33 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
 
-    /* Mode chips: Apps / Run / Walls */
+    /* Mode chips: Apps / Run / Walls / Clip */
     bool m0 = (g_ln_mode == 0);
     if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ lx + 10.0, ly + 10.0, 42.0, 17.0, HIT_LN_APPS, 0 };
+        g_hits[g_nhits++] = (HitBox){ lx + 8.0, ly + 10.0, 34.0, 17.0, HIT_LN_APPS, 0 };
     if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ lx + 55.0, ly + 10.0, 36.0, 17.0, HIT_LN_RUN, 0 };
+        g_hits[g_nhits++] = (HitBox){ lx + 45.0, ly + 10.0, 28.0, 17.0, HIT_LN_RUN, 0 };
     if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ lx + 94.0, ly + 10.0, 46.0, 17.0, HIT_LN_WALLS, 0 };
+        g_hits[g_nhits++] = (HitBox){ lx + 76.0, ly + 10.0, 38.0, 17.0, HIT_LN_WALLS, 0 };
+    if (g_nhits < MAX_HITS)
+        g_hits[g_nhits++] = (HitBox){ lx + 117.0, ly + 10.0, 32.0, 17.0, HIT_LN_CLIP, 0 };
     if (m0) {
-        rounded_rect(cr, lx + 10.0, ly + 10.0, 42.0, 17.0, 5.0);
+        rounded_rect(cr, lx + 8.0, ly + 10.0, 34.0, 17.0, 5.0);
         set_color(cr, with_alpha(g_pal.color0, 0.78 * a));
         cairo_fill(cr);
     } else {
-        rounded_rect(cr, lx + 55.0, ly + 10.0, 36.0, 17.0, 5.0);
+        rounded_rect(cr, lx + 45.0, ly + 10.0, 28.0, 17.0, 5.0);
         set_color(cr, with_alpha(g_pal.color0, 0.78 * a));
         cairo_fill(cr);
     }
     draw_ln_text_c(cr, "Apps", g_cfg.font_main, m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
-                   PANGO_STYLE_NORMAL, 8.2, lx + 31.0, ly + 18.5, with_alpha(g_pal.fg, (m0 ? 1.0 : 0.52) * a));
+                   PANGO_STYLE_NORMAL, 7.8, lx + 25.0, ly + 18.5, with_alpha(g_pal.fg, (m0 ? 1.0 : 0.52) * a));
     draw_ln_text_c(cr, "Run", g_cfg.font_main, !m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
-                   PANGO_STYLE_NORMAL, 8.2, lx + 73.0, ly + 18.5, with_alpha(g_pal.fg, (!m0 ? 1.0 : 0.52) * a));
+                   PANGO_STYLE_NORMAL, 7.8, lx + 59.0, ly + 18.5, with_alpha(g_pal.fg, (!m0 ? 1.0 : 0.52) * a));
     draw_ln_text_c(cr, "Walls", g_cfg.font_main, PANGO_WEIGHT_MEDIUM,
-                   PANGO_STYLE_NORMAL, 8.2, lx + 117.0, ly + 18.5, with_alpha(g_pal.fg, 0.52 * a));
+                   PANGO_STYLE_NORMAL, 7.8, lx + 95.0, ly + 18.5, with_alpha(g_pal.fg, 0.52 * a));
+    draw_ln_text_c(cr, "Clip", g_cfg.font_main, PANGO_WEIGHT_MEDIUM,
+                   PANGO_STYLE_NORMAL, 7.8, lx + 133.0, ly + 18.5, with_alpha(g_pal.fg, 0.52 * a));
 
     /* Editorial serif italic label */
     time_t now = time(NULL);

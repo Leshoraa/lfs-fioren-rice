@@ -13,7 +13,9 @@ GEN = gen/xdg-shell-client-protocol.h \
       gen/viewporter-client-protocol.h \
       gen/viewporter-client-protocol.c \
       gen/fractional-scale-v1-client-protocol.h \
-      gen/fractional-scale-v1-client-protocol.c
+      gen/fractional-scale-v1-client-protocol.c \
+      gen/ext-data-control-v1-client-protocol.h \
+      gen/ext-data-control-v1-client-protocol.c
 
 all: fioren-bar
 
@@ -49,13 +51,22 @@ gen/fractional-scale-v1-client-protocol.c:
 	@mkdir -p gen
 	$(WSCAN) private-code $(WPROTO)/staging/fractional-scale/fractional-scale-v1.xml $@
 
-fioren-bar: fioren-bar.c config.h launcher.h notify.h palette.h wallpaper.h stb_image.h proto.h $(GEN)
+gen/ext-data-control-v1-client-protocol.h: ext-data-control-v1.xml
+	@mkdir -p gen
+	$(WSCAN) client-header ext-data-control-v1.xml $@
+
+gen/ext-data-control-v1-client-protocol.c: ext-data-control-v1.xml
+	@mkdir -p gen
+	$(WSCAN) private-code ext-data-control-v1.xml $@
+
+fioren-bar: fioren-bar.c config.h launcher.h notify.h palette.h wallpaper.h clipboard.h stb_image.h proto.h $(GEN)
 	$(CC) $(CFLAGS) -I. -Igen $(shell $(PKGCFG) --cflags $(PKGS)) \
 		fioren-bar.c \
 		gen/wlr-layer-shell-unstable-v1-client-protocol.c \
 		gen/xdg-shell-client-protocol.c \
 		gen/viewporter-client-protocol.c \
 		gen/fractional-scale-v1-client-protocol.c \
+		gen/ext-data-control-v1-client-protocol.c \
 		-o fioren-bar $(shell $(PKGCFG) --libs $(PKGS)) -lm
 
 install: fioren-bar

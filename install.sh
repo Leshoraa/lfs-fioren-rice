@@ -111,8 +111,8 @@ fi
 echo "=== [4/6] Compile & pasang fioren-bar ==="
 rm -rf "$BAR_WORK"
 mkdir -p "$BAR_WORK"
-cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,palette.h,wallpaper.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml} "$BAR_WORK/"
-cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,palette.h,wallpaper.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml} "$TARGET/usr/src/fioren-bar/"
+cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$BAR_WORK/"
+cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$TARGET/usr/src/fioren-bar/"
 chroot "$TARGET" /bin/bash -c '
 set -euo pipefail
 cd /tmp/fioren-bar-build

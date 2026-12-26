@@ -65,8 +65,16 @@ typedef enum {
     HIT_LN_APPS,
     HIT_LN_RUN,
     HIT_LN_WALLS,
+    HIT_LN_CLIP,
     HIT_LN_ROW,
     HIT_WP_CARD,
+    HIT_CLIP_CARD,
+    HIT_CLIP_PIN,
+    HIT_CLIP_DEL,
+    HIT_CLIP_CLEAR,
+    HIT_CLIP_FILTER,
+    HIT_CLIP_COPY,
+    HIT_CLIP_BACK,
     HIT_TOAST,
 } HitKind;
 
@@ -148,6 +156,7 @@ static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_reload = 0;
 static volatile sig_atomic_t g_toggle_launcher = 0;
 static volatile sig_atomic_t g_toggle_walls = 0;
+static volatile sig_atomic_t g_toggle_clip = 0;
 static char g_ipc_wp_path[384] = "";
 static bool g_wp_restored_once = false;
 
@@ -258,6 +267,7 @@ static double g_scroll_acc_vol = 0.0;
 static double g_scroll_acc_mic = 0.0;
 static double g_scroll_acc_bl = 0.0;
 static double g_scroll_acc_wp = 0.0;
+static double g_scroll_acc_clip = 0.0;
 static bool g_clock_alt = false;
 static bool g_dirty = true;
 
@@ -325,6 +335,8 @@ static void on_sig(int sig) {
         g_toggle_launcher = 1;
     else if (sig == SIGRTMIN + 1)
         g_toggle_walls = 1;
+    else if (sig == SIGRTMIN + 2)
+        g_toggle_clip = 1;
     else
         g_running = 0;
 }
@@ -1683,6 +1695,7 @@ static void pal_refresh(void);
 #include "launcher.h"
 #include "palette.h"
 #include "wallpaper.h"
+#include "clipboard.h"
 
 static const char *net_icon(void) {
     static const char *wifi_icons[5] = {
@@ -1925,8 +1938,8 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     if (g_ln_prog > 0.001) {
         double p = g_ln_prog > 1.0 ? 1.0 : g_ln_prog;
         lt = 1.0 - pow(1.0 - p, 3.0);
-        double panel_w = (g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width;
-        double panel_h = (g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h;
+        double panel_w = (g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width);
+        double panel_h = (g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h);
         double target_w = fmax((double)compact_w, panel_w);
         bar_w = (int)ceil(compact_w + (target_w - compact_w) * lt);
         bar_h = (int)ceil(g_cfg.bar_height + (panel_h + 2.0) * lt);
@@ -2141,13 +2154,15 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             double ba = (lt - 0.18) / 0.82;
             if (ba < 0.0) ba = 0.0;
             if (ba > 1.0) ba = 1.0;
-            double panel_w = (g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width;
-            double panel_h = (g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h;
+            double panel_w = (g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width);
+            double panel_h = (g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h);
             double lw_full = fmax((double)compact_w, panel_w);
             cairo_save(cr);
             rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
             cairo_clip(cr);
-            if (g_ln_mode == 2)
+            if (g_ln_mode == 3)
+                draw_clip_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
+            else if (g_ln_mode == 2)
                 draw_walls_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
             else
                 draw_launcher_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
@@ -2363,12 +2378,36 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             ln_switch_mode(1);
         } else if (h->kind == HIT_LN_WALLS) {
             ln_switch_mode(2);
+        } else if (h->kind == HIT_LN_CLIP) {
+            ln_switch_mode(3);
         } else if (h->kind == HIT_LN_ROW) {
             g_ln_sel = h->arg;
             ln_launch_selected();
         } else if (h->kind == HIT_WP_CARD) {
             if (h->arg == g_wp_sel) wp_apply_selected();
             else wp_set_sel(h->arg);
+        } else if (h->kind == HIT_CLIP_PIN) {
+            clip_toggle_pin_at(h->arg);
+        } else if (h->kind == HIT_CLIP_DEL) {
+            clip_remove_at(h->arg);
+        } else if (h->kind == HIT_CLIP_CLEAR) {
+            bool sh = g_xkb_state &&
+                xkb_state_mod_name_is_active(g_xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
+            clip_clear(sh);
+        } else if (h->kind == HIT_CLIP_FILTER) {
+            g_clip_filter_tab = h->arg;
+            g_clip_sel = 0;
+            g_clip_row_scroll = 0;
+            clip_refilter();
+            g_dirty = true;
+        } else if (h->kind == HIT_CLIP_COPY) {
+            clip_copy_selected();
+        } else if (h->kind == HIT_CLIP_BACK) {
+            clip_free_preview();
+            g_dirty = true;
+        } else if (h->kind == HIT_CLIP_CARD) {
+            if (h->arg == g_clip_sel) clip_open_preview();
+            else { g_clip_sel = h->arg; g_dirty = true; }
         } else if (h->kind == HIT_TOAST) {
             nt_remove_toast_at(h->arg, 2);
         }
@@ -2385,6 +2424,16 @@ static void ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t
     double v = wl_fixed_to_double(value);
     if (v == 0.0) return;
     if (g_ln_open && g_ptr_y > g_cfg.bar_height) {
+        if (g_ln_mode == 3 && axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+            g_scroll_acc_clip += v;
+            double thr = g_cfg.scroll_threshold > 1.0 ? g_cfg.scroll_threshold : 8.0;
+            if (fabs(g_scroll_acc_clip) >= thr) {
+                int steps = (int)(g_scroll_acc_clip / thr);
+                g_scroll_acc_clip -= steps * thr;
+                clip_scroll_rows(steps > 0 ? 1 : -1);
+            }
+            return;
+        }
         if (g_ln_mode == 2 && (axis == WL_POINTER_AXIS_VERTICAL_SCROLL || axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL)) {
             g_scroll_acc_wp += v;
             double thr = g_cfg.scroll_threshold > 1.0 ? g_cfg.scroll_threshold : 8.0;
@@ -2543,6 +2592,8 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
         g_layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, ver < 4 ? ver : 4);
     } else if (!strcmp(iface, wp_viewporter_interface.name)) {
         g_viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
+    } else if (!strcmp(iface, ext_data_control_manager_v1_interface.name)) {
+        g_clip_mgr = wl_registry_bind(reg, name, &ext_data_control_manager_v1_interface, 1);
     } else if (!strcmp(iface, wp_fractional_scale_manager_v1_interface.name)) {
         g_frac_mgr = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1);
     }
@@ -2561,6 +2612,7 @@ int main(void) {
     signal(SIGUSR1, on_sig);
     signal(SIGUSR2, on_sig);
     signal(SIGRTMIN + 1, on_sig);
+    signal(SIGRTMIN + 2, on_sig);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, on_sigchld);
 
@@ -2587,6 +2639,7 @@ int main(void) {
     g_reg = wl_display_get_registry(g_dpy);
     wl_registry_add_listener(g_reg, &g_reg_listener, NULL);
     wl_display_roundtrip(g_dpy);
+    clip_try_init_wl();
 
     if (!g_comp || !g_shm || !g_layer_shell) {
         fprintf(stderr, "fioren-bar: missing compositor/shm/layer-shell\n");
@@ -2611,6 +2664,7 @@ int main(void) {
     zwlr_layer_surface_v1_add_listener(g_layer, &g_layer_listener, NULL);
     wl_surface_commit(g_surface);
     wl_display_roundtrip(g_dpy);
+    clip_try_init_wl();
 
     ipc_connect_watch();
     pctl_connect();
@@ -2655,6 +2709,10 @@ int main(void) {
         if (g_toggle_walls) {
             g_toggle_walls = 0;
             ln_toggle_walls();
+        }
+        if (g_toggle_clip) {
+            g_toggle_clip = 0;
+            ln_toggle_clip();
         }
         ln_tick_anim();
         if (anim_tick(&g_wp_scroll)) g_dirty = true;
@@ -2783,6 +2841,7 @@ int main(void) {
     cava_stop();
     pctl_stop();
     ipc_disconnect();
+    clip_shutdown();
     wp_free_all();
     ln_free_entries();
     ln_free_wp();
