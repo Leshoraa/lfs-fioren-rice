@@ -16,12 +16,7 @@
 #include "stb_image.h"
 #pragma GCC diagnostic pop
 
-#define LN_W 524.0
-#define LN_BODY_H 228.0
-#define LN_ROWS 5
-#define LN_ANIM_SEC 0.16
-#define LN_LEFT_W 178.0
-#define LN_IMG_H (LN_BODY_H - 16.0)
+/* Launcher dimensions and timings come dynamically from g_cfg (config.h) */
 
 typedef struct {
     char name[96];
@@ -35,6 +30,7 @@ typedef struct {
 static bool g_ln_open = false;
 static double g_ln_prog = 0.0;
 static double g_ln_anim_t0 = 0.0;
+static double g_ln_anim_dur = 0.15;
 static double g_ln_anim_from = 0.0;
 static double g_ln_anim_to = 0.0;
 static bool g_ln_animating = false;
@@ -43,6 +39,13 @@ static int g_ln_mode = 0; /* 0 = Apps (.desktop), 1 = Run ($PATH) */
 static char g_ln_query[128] = "";
 static int g_ln_sel = 0;
 static int g_ln_scroll = 0;
+static double g_ln_sel_slot = 0.0;
+static double g_ln_sel_from = 0.0;
+static double g_ln_sel_to = 0.0;
+static double g_ln_sel_t0 = 0.0;
+static bool g_ln_sel_anim = false;
+static double g_ln_cursor_t0 = 0.0;
+static bool g_ln_cursor_on = true;
 
 static LnEntry *g_ln_all = NULL;
 static int g_ln_nall = 0;
@@ -51,7 +54,7 @@ static int *g_ln_filt = NULL;
 static int g_ln_nfilt = 0;
 
 static cairo_surface_t *g_ln_wp_surf = NULL;
-static int g_ln_wp_scale = 0;
+static double g_ln_wp_scale = 0.0;
 static const char *g_ln_wp_override = NULL;
 
 static struct wl_keyboard *g_kbd = NULL;
@@ -87,7 +90,7 @@ static void ln_free_wp(void) {
     if (g_ln_wp_surf) {
         cairo_surface_destroy(g_ln_wp_surf);
         g_ln_wp_surf = NULL;
-        g_ln_wp_scale = 0;
+        g_ln_wp_scale = 0.0;
     }
 }
 
@@ -328,7 +331,7 @@ static void ln_refilter(void) {
     if (g_ln_sel >= g_ln_nfilt) g_ln_sel = g_ln_nfilt > 0 ? g_ln_nfilt - 1 : 0;
     if (g_ln_sel < 0) g_ln_sel = 0;
     if (g_ln_sel < g_ln_scroll) g_ln_scroll = g_ln_sel;
-    if (g_ln_sel >= g_ln_scroll + LN_ROWS) g_ln_scroll = g_ln_sel - LN_ROWS + 1;
+    if (g_ln_sel >= g_ln_scroll + g_cfg.ln_rows) g_ln_scroll = g_ln_sel - g_cfg.ln_rows + 1;
     if (g_ln_scroll < 0) g_ln_scroll = 0;
 }
 
@@ -341,6 +344,10 @@ static void ln_load_entries(void) {
 static void ln_find_wallpaper_path(char *out, size_t cap) {
     if (g_ln_wp_override && g_ln_wp_override[0]) {
         snprintf(out, cap, "%s", g_ln_wp_override);
+        return;
+    }
+    if (g_cfg.ln_wallpaper[0]) {
+        snprintf(out, cap, "%s", g_cfg.ln_wallpaper);
         return;
     }
     FILE *f = fopen("/etc/progressive/config.py", "r");
@@ -378,9 +385,9 @@ static void ln_find_wallpaper_path(char *out, size_t cap) {
     snprintf(out, cap, "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg");
 }
 
-static void ln_ensure_wp(int sc) {
-    if (sc < 1) sc = 1;
-    if (g_ln_wp_surf && g_ln_wp_scale == sc) return;
+static void ln_ensure_wp(double sc) {
+    if (sc < 1.0) sc = 1.0;
+    if (g_ln_wp_surf && fabs(g_ln_wp_scale - sc) < 0.01) return;
     ln_free_wp();
 
     char path[384];
@@ -392,8 +399,8 @@ static void ln_ensure_wp(int sc) {
         return;
     }
 
-    int dw = (int)ceil(LN_LEFT_W * sc);
-    int dh = (int)ceil(LN_IMG_H * sc);
+    int dw = (int)ceil(g_cfg.ln_left_w * sc);
+    int dh = (int)ceil((g_cfg.ln_body_h - 16.0) * sc);
     cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
     unsigned char *dst = cairo_image_surface_get_data(surf);
     int stride = cairo_image_surface_get_stride(surf);
@@ -447,16 +454,61 @@ static void ln_set_kbd_interactivity(bool exclusive) {
     if (g_surface) wl_surface_commit(g_surface);
 }
 
+static void ln_reset_cursor(void) {
+    g_ln_cursor_t0 = ln_now_sec();
+    g_ln_cursor_on = true;
+}
+
+static bool ln_cursor_tick(void) {
+    if (!g_ln_open) return false;
+    double elapsed = ln_now_sec() - g_ln_cursor_t0;
+    bool on = (((int)(elapsed / g_cfg.ln_cursor_blink)) % 2) == 0;
+    if (on != g_ln_cursor_on) {
+        g_ln_cursor_on = on;
+        return true;
+    }
+    return false;
+}
+
+static void ln_set_sel(int idx) {
+    if (g_ln_nfilt <= 0) {
+        g_ln_sel = 0;
+        g_ln_scroll = 0;
+        g_ln_sel_slot = g_ln_sel_from = g_ln_sel_to = 0.0;
+        g_ln_sel_anim = false;
+        return;
+    }
+    if (idx < 0) idx = g_ln_nfilt - 1;
+    if (idx >= g_ln_nfilt) idx = 0;
+    g_ln_sel = idx;
+    if (g_ln_sel < g_ln_scroll) g_ln_scroll = g_ln_sel;
+    if (g_ln_sel >= g_ln_scroll + g_cfg.ln_rows) g_ln_scroll = g_ln_sel - g_cfg.ln_rows + 1;
+    if (g_ln_scroll < 0) g_ln_scroll = 0;
+    double target = (double)(g_ln_sel - g_ln_scroll);
+    if (fabs(target - g_ln_sel_to) > 1e-4 || (!g_ln_sel_anim && fabs(target - g_ln_sel_slot) > 1e-4)) {
+        g_ln_sel_from = g_ln_sel_slot;
+        g_ln_sel_to = target;
+        g_ln_sel_t0 = ln_now_sec();
+        g_ln_sel_anim = true;
+    }
+}
+
 static void ln_open(void) {
     g_ln_open = true;
     g_ln_query[0] = 0;
     g_ln_sel = 0;
     g_ln_scroll = 0;
+    g_ln_sel_slot = g_ln_sel_from = g_ln_sel_to = 0.0;
+    g_ln_sel_anim = false;
+    ln_reset_cursor();
     g_kbd_rep_key = 0;
     ln_load_entries();
-    ln_ensure_wp(g_output_scale > 0 ? g_output_scale : 1);
+    double sc = g_cfg.force_scale > 0.25 ? g_cfg.force_scale
+              : (g_frac_scale > 0.0 ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
+    ln_ensure_wp(sc);
     g_ln_anim_from = g_ln_prog;
     g_ln_anim_to = 1.0;
+    g_ln_anim_dur = g_cfg.ln_anim_open;
     g_ln_anim_t0 = ln_now_sec();
     g_ln_animating = true;
     ln_set_kbd_interactivity(true);
@@ -467,8 +519,10 @@ static void ln_close(void) {
     if (!g_ln_open && g_ln_prog <= 0.0) return;
     g_ln_open = false;
     g_kbd_rep_key = 0;
+    g_ln_sel_anim = false;
     g_ln_anim_from = g_ln_prog;
     g_ln_anim_to = 0.0;
+    g_ln_anim_dur = g_cfg.ln_anim_close;
     g_ln_anim_t0 = ln_now_sec();
     g_ln_animating = true;
     ln_set_kbd_interactivity(false);
@@ -481,23 +535,38 @@ static void ln_toggle(void) {
 }
 
 static void ln_tick_anim(void) {
-    if (!g_ln_animating) return;
-    double elapsed = ln_now_sec() - g_ln_anim_t0;
-    double p = elapsed / LN_ANIM_SEC;
-    if (p >= 1.0) {
-        g_ln_prog = g_ln_anim_to;
-        g_ln_animating = false;
-        if (!g_ln_open && g_ln_prog <= 0.001) {
-            g_ln_prog = 0.0;
-            ln_free_entries();
-            ln_free_wp();
+    if (g_ln_animating) {
+        double elapsed = ln_now_sec() - g_ln_anim_t0;
+        double p = elapsed / (g_ln_anim_dur > 0.001 ? g_ln_anim_dur : 0.12);
+        if (p >= 1.0) {
+            g_ln_prog = g_ln_anim_to;
+            g_ln_animating = false;
+            if (!g_ln_open && g_ln_prog <= 0.001) {
+                g_ln_prog = 0.0;
+                ln_free_entries();
+                ln_free_wp();
+            }
+        } else if (p <= 0.0) {
+            g_ln_prog = g_ln_anim_from;
+        } else {
+            g_ln_prog = g_ln_anim_from + (g_ln_anim_to - g_ln_anim_from) * p;
         }
-    } else if (p <= 0.0) {
-        g_ln_prog = g_ln_anim_from;
-    } else {
-        g_ln_prog = g_ln_anim_from + (g_ln_anim_to - g_ln_anim_from) * p;
+        g_dirty = true;
     }
-    g_dirty = true;
+    if (g_ln_sel_anim) {
+        double p = (ln_now_sec() - g_ln_sel_t0) / g_cfg.ln_sel_anim;
+        if (p >= 1.0) {
+            g_ln_sel_slot = g_ln_sel_to;
+            g_ln_sel_anim = false;
+        } else if (p <= 0.0) {
+            g_ln_sel_slot = g_ln_sel_from;
+        } else {
+            double inv = 1.0 - p;
+            double e = 1.0 - inv * inv * inv;
+            g_ln_sel_slot = g_ln_sel_from + (g_ln_sel_to - g_ln_sel_from) * e;
+        }
+        g_dirty = true;
+    }
 }
 
 static void ln_launch_selected(void) {
@@ -520,19 +589,18 @@ static void ln_launch_selected(void) {
 static void ln_switch_mode(int mode) {
     if (g_ln_mode == mode) return;
     g_ln_mode = mode;
+    ln_reset_cursor();
     g_ln_sel = 0;
     g_ln_scroll = 0;
+    g_ln_sel_slot = g_ln_sel_from = g_ln_sel_to = 0.0;
+    g_ln_sel_anim = false;
     ln_load_entries();
     g_dirty = true;
 }
 
 static void ln_move_sel(int delta) {
     if (g_ln_nfilt <= 0) return;
-    g_ln_sel += delta;
-    if (g_ln_sel < 0) g_ln_sel = g_ln_nfilt - 1;
-    if (g_ln_sel >= g_ln_nfilt) g_ln_sel = 0;
-    if (g_ln_sel < g_ln_scroll) g_ln_scroll = g_ln_sel;
-    if (g_ln_sel >= g_ln_scroll + LN_ROWS) g_ln_scroll = g_ln_sel - LN_ROWS + 1;
+    ln_set_sel(g_ln_sel + delta);
     g_dirty = true;
 }
 
@@ -542,8 +610,10 @@ static void ln_pop_utf8(void) {
     len--;
     while (len > 0 && ((unsigned char)g_ln_query[len] & 0xC0) == 0x80) len--;
     g_ln_query[len] = 0;
+    ln_reset_cursor();
     g_ln_sel = 0; g_ln_scroll = 0;
     ln_refilter();
+    ln_set_sel(0);
     g_dirty = true;
 }
 
@@ -566,8 +636,8 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
         ln_move_sel(1);
         return;
     }
-    if (sym == XKB_KEY_Page_Up) { ln_move_sel(-LN_ROWS); return; }
-    if (sym == XKB_KEY_Page_Down) { ln_move_sel(LN_ROWS); return; }
+    if (sym == XKB_KEY_Page_Up) { ln_move_sel(-g_cfg.ln_rows); return; }
+    if (sym == XKB_KEY_Page_Down) { ln_move_sel(g_cfg.ln_rows); return; }
     if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
         ln_launch_selected();
         return;
@@ -578,8 +648,10 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
     }
     if (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U)) {
         g_ln_query[0] = 0;
+        ln_reset_cursor();
         g_ln_sel = 0; g_ln_scroll = 0;
         ln_refilter();
+        ln_set_sel(0);
         g_dirty = true;
         return;
     }
@@ -590,8 +662,10 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
             size_t add = strlen(utf8);
             if (cur + add < sizeof(g_ln_query)) {
                 memcpy(g_ln_query + cur, utf8, add + 1);
+                ln_reset_cursor();
                 g_ln_sel = 0; g_ln_scroll = 0;
                 ln_refilter();
+                ln_set_sel(0);
                 g_dirty = true;
             }
         }
@@ -627,9 +701,13 @@ static void draw_ln_text_r(cairo_t *cr, const char *s, const char *fam, PangoWei
                            PangoStyle st, double px, double rx, double cy, Color c) {
     PangoLayout *l = make_layout_styled(cr, s, fam, w, st, px, NULL, NULL);
     PangoRectangle ink;
-    pango_layout_get_pixel_extents(l, &ink, NULL);
+    pango_layout_get_extents(l, &ink, NULL);
+    double ix = (double)ink.x / PANGO_SCALE;
+    double iy = (double)ink.y / PANGO_SCALE;
+    double iw = (double)ink.width / PANGO_SCALE;
+    double ih = (double)ink.height / PANGO_SCALE;
     set_color(cr, c);
-    cairo_move_to(cr, round(rx - (ink.x + ink.width)), round(cy - (ink.y + ink.height * 0.5)));
+    cairo_move_to(cr, rx - (ix + iw), cy - (iy + ih * 0.5));
     pango_cairo_show_layout(cr, l);
     g_object_unref(l);
 }
@@ -644,7 +722,7 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
 
     double by = y + 2.0;
     double bh = h - 2.0;
-    double lx = x + 10.0, ly = by + 6.0, lw = LN_LEFT_W, lh = bh - 16.0;
+    double lx = x + 10.0, ly = by + 6.0, lw = g_cfg.ln_left_w, lh = bh - 16.0;
 
     /* Left wallpaper crop pane */
     cairo_save(cr);
@@ -692,90 +770,96 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
         set_color(cr, with_alpha(g_pal.color0, 0.75 * a));
         cairo_fill(cr);
     }
-    draw_ln_text_c(cr, "Apps", "JetBrainsMono Nerd Font", m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
+    draw_ln_text_c(cr, "Apps", g_cfg.font_main, m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
                    PANGO_STYLE_NORMAL, 8.2, lx + 32.0, ly + 18.5, with_alpha(g_pal.fg, (m0 ? 1.0 : 0.52) * a));
-    draw_ln_text_c(cr, "Run", "JetBrainsMono Nerd Font", !m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
+    draw_ln_text_c(cr, "Run", g_cfg.font_main, !m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
                    PANGO_STYLE_NORMAL, 8.2, lx + 77.0, ly + 18.5, with_alpha(g_pal.fg, (!m0 ? 1.0 : 0.52) * a));
 
-    /* Editorial Noto Serif SemiBold Italic label */
+    /* Editorial serif italic label */
     time_t now = time(NULL);
     struct tm *tm = localtime(&now);
     char meta[32];
     strftime(meta, sizeof(meta), g_clock_alt ? "%H:%M  \u00b7  LFS" : "%I:%M  \u00b7  LFS", tm);
-    draw_ln_text_l(cr, g_ln_mode == 0 ? "Launcher" : "Command", "Georgia, Noto Serif, serif",
+    draw_ln_text_l(cr, g_ln_mode == 0 ? "Launcher" : "Command", g_cfg.font_serif,
                    PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 17.5, lx + 12.0, ly + lh - 34.0, with_alpha(g_pal.fg, a));
-    draw_ln_text_l(cr, meta, "JetBrainsMono Nerd Font", PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+    draw_ln_text_l(cr, meta, g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
                    8.3, lx + 12.0, ly + lh - 15.0, with_alpha(g_pal.fg, 0.68 * a));
 
-    /* Right pane: search field + 5 rows + hint footer */
+    /* Right pane: search field (opaque) + rows + hint footer */
     double rx = lx + lw + 12.0;
     double rw = w - (rx - x) - 12.0;
     rounded_rect(cr, rx, ly, rw, 29.0, 6.0);
-    cairo_set_source_rgba(cr, 0.028, 0.028, 0.032, 0.72 * a);
+    cairo_set_source_rgba(cr, 0.028, 0.028, 0.032, a);
     cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, 1, 1, 1, 0.11 * a);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.14 * a);
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
 
-    draw_ln_text_l(cr, "\uf002", "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
+    draw_ln_text_l(cr, "\uf002", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
                    10.2, rx + 11.0, ly + 14.5, with_alpha(g_pal.fg, 0.60 * a));
     if (g_ln_query[0]) {
         int qw = 0;
-        PangoLayout *lq = make_layout_styled(cr, g_ln_query, "JetBrainsMono Nerd Font",
+        PangoLayout *lq = make_layout_styled(cr, g_ln_query, g_cfg.font_main,
                                              PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 9.8, &qw, NULL);
         draw_layout_left_vcenter(cr, lq, rx + 29.0, ly + 14.5, with_alpha(g_pal.fg, a));
         g_object_unref(lq);
-        set_color(cr, with_alpha(g_pal.fg, 0.80 * a));
-        cairo_rectangle(cr, rx + 31.0 + qw, ly + 8.5, 1.2, 12.0);
-        cairo_fill(cr);
+        if (g_ln_cursor_on) {
+            set_color(cr, with_alpha(g_pal.fg, 0.90 * a));
+            cairo_rectangle(cr, rx + 31.0 + qw, ly + 8.5, 1.3, 12.0);
+            cairo_fill(cr);
+        }
     } else {
-        set_color(cr, with_alpha(g_pal.fg, 0.65 * a));
-        cairo_rectangle(cr, rx + 29.0, ly + 8.5, 1.2, 12.0);
-        cairo_fill(cr);
+        if (g_ln_cursor_on) {
+            set_color(cr, with_alpha(g_pal.fg, 0.85 * a));
+            cairo_rectangle(cr, rx + 29.0, ly + 8.5, 1.3, 12.0);
+            cairo_fill(cr);
+        }
         draw_ln_text_l(cr, g_ln_mode == 0 ? "Type to filter..." : "Run command...",
-                       "JetBrainsMono Nerd Font", PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                       9.6, rx + 33.0, ly + 14.5, with_alpha(g_pal.fg, 0.42 * a));
+                       g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                       9.6, rx + 33.0, ly + 14.5, with_alpha(g_pal.fg, 0.44 * a));
     }
 
-    double ry = ly + 40.0;
+    double ry0 = ly + 40.0;
     if (g_ln_nfilt == 0) {
         draw_ln_text_c(cr, g_ln_mode == 1 && g_ln_query[0] ? "Press Enter to run command" : "No matches",
-                       "JetBrainsMono Nerd Font", PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                       9.2, rx + rw * 0.5, ry + 56.0, with_alpha(g_pal.fg, 0.44 * a));
+                       g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                       9.2, rx + rw * 0.5, ry0 + 56.0, with_alpha(g_pal.fg, 0.44 * a));
     } else {
-        for (int r = 0; r < LN_ROWS && (g_ln_scroll + r) < g_ln_nfilt; r++) {
+        /* Sliding selection pill animated via g_ln_sel_slot */
+        double pill_y = ry0 + g_ln_sel_slot * 31.0;
+        rounded_rect(cr, rx, pill_y, rw, 29.0, 6.0);
+        set_color(cr, with_alpha(g_pal.color12, a));
+        cairo_fill(cr);
+
+        for (int r = 0; r < g_cfg.ln_rows && (g_ln_scroll + r) < g_ln_nfilt; r++) {
             int fi = g_ln_scroll + r;
             const LnEntry *e = &g_ln_all[g_ln_filt[fi]];
-            bool sel = (fi == g_ln_sel);
+            double ry = ry0 + r * 31.0;
+            double dist = fabs((double)r - g_ln_sel_slot);
+            double ov = dist < 1.0 ? (1.0 - dist) : 0.0;
             if (g_nhits < 64)
                 g_hits[g_nhits++] = (HitBox){ rx, ry, rw, 29.0, HIT_LN_ROW, fi };
-            if (sel) {
-                rounded_rect(cr, rx, ry, rw, 29.0, 6.0);
-                set_color(cr, with_alpha(g_pal.color12, a));
-                cairo_fill(cr);
-            }
-            Color tc = sel ? with_alpha(g_pal.color0, a) : with_alpha(g_pal.fg, 0.88 * a);
-            Color sc = sel ? with_alpha(g_pal.color0, 0.68 * a) : with_alpha(g_pal.fg, 0.40 * a);
-            draw_ln_text_l(cr, e->icon, "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD,
+            Color tc = lerp_color(with_alpha(g_pal.fg, 0.88 * a), with_alpha(g_pal.color0, a), ov);
+            Color sc = lerp_color(with_alpha(g_pal.fg, 0.42 * a), with_alpha(g_pal.color0, 0.70 * a), ov);
+            draw_ln_text_l(cr, e->icon, g_cfg.font_main, PANGO_WEIGHT_BOLD,
                            PANGO_STYLE_NORMAL, 11.0, rx + 11.0, ry + 14.5, tc);
 
             char dname[32];
             truncate_utf8_cp(e->name, dname, sizeof(dname), 22, 19);
-            draw_ln_text_l(cr, dname, "JetBrainsMono Nerd Font",
-                           sel ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
+            draw_ln_text_l(cr, dname, g_cfg.font_main,
+                           ov > 0.5 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
                            PANGO_STYLE_NORMAL, 10.0, rx + 33.0, ry + 14.5, tc);
-            draw_ln_text_r(cr, e->tag, "JetBrainsMono Nerd Font", PANGO_WEIGHT_MEDIUM,
+            draw_ln_text_r(cr, e->tag, g_cfg.font_main, PANGO_WEIGHT_MEDIUM,
                            PANGO_STYLE_NORMAL, 8.0, rx + rw - 11.0, ry + 14.5, sc);
-            ry += 31.0;
         }
     }
 
     char count_txt[32];
     snprintf(count_txt, sizeof(count_txt), "%d / %d  \u00b7  esc tutup", g_ln_nfilt, g_ln_nall);
-    draw_ln_text_l(cr, "\u2191\u2193  \u23ce launch  tab run", "JetBrainsMono Nerd Font",
+    draw_ln_text_l(cr, "\u2191\u2193  \u23ce launch  tab run", g_cfg.font_main,
                    PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 7.6, rx + 4.0, by + bh - 12.0,
                    with_alpha(g_pal.fg, 0.36 * a));
-    draw_ln_text_r(cr, count_txt, "JetBrainsMono Nerd Font",
+    draw_ln_text_r(cr, count_txt, g_cfg.font_main,
                    PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 7.6, rx + rw - 4.0, by + bh - 12.0,
                    with_alpha(g_pal.fg, 0.36 * a));
 }

@@ -8,4 +8,22 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
 fi
 export XDG_SESSION_TYPE=wayland
 export LIBSEAT_BACKEND=seatd
-exec dbus-run-session progressive "$@"
+
+exec dbus-run-session sh -c '
+    PWS=""
+    if command -v pipewire >/dev/null 2>&1; then
+        pipewire &
+        PWS="$PWS $!"
+        sleep 0.15
+        if command -v wireplumber >/dev/null 2>&1; then
+            wireplumber &
+            PWS="$PWS $!"
+        fi
+        if command -v pipewire-pulse >/dev/null 2>&1; then
+            pipewire-pulse &
+            PWS="$PWS $!"
+        fi
+        trap "kill $PWS 2>/dev/null || true" EXIT INT TERM
+    fi
+    progressive "$@"
+' start-progressive "$@"

@@ -70,8 +70,10 @@ mount --bind /dev/pts "$TARGET/dev/pts"
 # 1. File system-wide /etc & /usr/local (tanpa dotfiles di /home/fioren)
 echo "=== [1/6] Memasang config global /etc & helper /usr/local ==="
 install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d" \
-    "$TARGET/etc/udev/rules.d" "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" \
-    "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls"
+    "$TARGET/etc/udev/rules.d" "$TARGET/etc/fioren-bar" "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" \
+    "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" "$TARGET/usr/src/fioren-bar"
+
+install -m 644 "$REPO/etc/fioren-bar/config.conf"     "$TARGET/etc/fioren-bar/config.conf"
 
 install -m 644 "$REPO/etc/profile.d/wayland-apps.sh" "$TARGET/etc/profile.d/wayland-apps.sh"
 install -m 644 "$REPO/etc/profile.d/nix.sh"          "$TARGET/etc/profile.d/nix.sh"
@@ -112,7 +114,8 @@ fi
 echo "=== [4/6] Compile & pasang fioren-bar ==="
 rm -rf "$BAR_WORK"
 mkdir -p "$BAR_WORK"
-cp -a "$REPO/fioren-bar"/{fioren-bar.c,launcher.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml} "$BAR_WORK/"
+cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml} "$BAR_WORK/"
+cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml} "$TARGET/usr/src/fioren-bar/"
 chroot "$TARGET" /bin/bash -c '
 set -euo pipefail
 cd /tmp/fioren-bar-build

@@ -36,6 +36,13 @@ if [ -f "$TARGET/etc/progressive/config.py" ]; then
     echo "OK: saved progressive/config.py"
 fi
 
+if [ -f "$TARGET/etc/fioren-bar/config.conf" ]; then
+    mkdir -p "$REPO/etc/fioren-bar"
+    cp -a "$TARGET/etc/fioren-bar/config.conf" "$REPO/etc/fioren-bar/config.conf"
+    chown "${SUDO_UID:-1000}:${SUDO_GID:-1000}" "$REPO/etc/fioren-bar/config.conf"
+    echo "OK: saved etc/fioren-bar/config.conf"
+fi
+
 if [ -f "$TARGET/etc/fstab" ]; then
     echo "=== Info UUID partisi sumber ==="
     cat "$TARGET/etc/fstab" | grep -v '^#' | head -n 5

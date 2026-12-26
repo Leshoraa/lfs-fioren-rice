@@ -1,4 +1,12 @@
 #!/bin/sh
+STATE=/etc/fioren-power-profile
+
+if [ ! -e "$STATE" ]; then
+    echo "balanced" > "$STATE"
+fi
+chgrp video "$STATE" 2>/dev/null || true
+chmod 664 "$STATE" 2>/dev/null || true
+
 for f in \
     /sys/devices/system/cpu/cpufreq/boost \
     /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference \
@@ -16,5 +24,23 @@ do
     chgrp video "$f" 2>/dev/null || true
     chmod g+w "$f" 2>/dev/null || true
 done
+
+# Restore saved power profile (quiet / balanced / performance)
+if [ -r "$STATE" ]; then
+    PROF="$(head -n 1 "$STATE" | tr -d ' \r\n')"
+    case "$PROF" in
+        quiet|low-power|power)
+            ACPI="quiet"; EPP="power" ;;
+        performance)
+            ACPI="performance"; EPP="performance" ;;
+        *)
+            ACPI="balanced"; EPP="balance_performance" ;;
+    esac
+    [ -w /sys/firmware/acpi/platform_profile ] && echo "$ACPI" > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+    for ep in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+        [ -w "$ep" ] && echo "$EPP" > "$ep" 2>/dev/null || true
+    done
+fi
+
 [ -x /usr/local/bin/battery-limit ] && /usr/local/bin/battery-limit restore || true
 [ -x /usr/local/bin/power-state-sync ] && /usr/local/bin/power-state-sync || true

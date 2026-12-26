@@ -26,46 +26,11 @@
 
 #include "proto.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "viewporter-client-protocol.h"
+#include "fractional-scale-v1-client-protocol.h"
 
 #define MAX_TAGS 26
-#define PERSISTENT_TAGS 5
-#define BAR_HEIGHT 26
-#define BAR_MARGIN_TOP 3
-#define BAR_MARGIN_LR 8
-#define BAR_PAD_L 12.0
-#define BAR_PAD_R 12.0
-#define BAR_RADIUS 6.0
-#define BAR_BORDER_W 1.36
-#define SEP_H 10.0
-#define SEP_W 1.0
-#define SEP_GAP_L 13.0
-#define SEP_GAP_R 10.0
-#define SEP2_GAP_R 14.0
-#define WS_PILL_W 28.0
-#define WS_PILL_H 18.0
-#define WS_PILL_GAP 6.5
-#define WS_SLOT_W 18.0
-#define WS_RADIUS 6.0
-#define WS_URG_RADIUS 8.0
-#define ICON_GAP 11.0
-#define DRAWER_GAP 14.0
-#define CLK_FONT_PX 9.6
-#define WS_FONT_PX 10.0
-#define ICON_FONT_PX 11.5
-#define SOUND_FONT_PX 11.0
-#define DRAWER_FONT_PX 7.8
-#define MEDIA_NOTE_PX 8.4
-#define MEDIA_TEXT_PX 9.6
-#define MEDIA_NOTE_GAP 8.5
-#define MEDIA_DASH_GAP 8.5
-#define MEDIA_CAVA_GAP 16.0
 #define CAVA_BARS 9
-#define CAVA_BAR_W 3.9
-#define CAVA_BAR_GAP 1.1
-#define CAVA_MAX_H 10.5
-#define CAVA_MIN_H 1.5
-#define SEP3_GAP_L 13.5
-#define SEP3_GAP_R 14.0
 #define MANUAL_PAUSE_FILE "/tmp/waybar_manual_pause"
 
 typedef struct {
@@ -145,6 +110,7 @@ typedef struct {
 typedef struct {
     bool present;
     int pct;
+    long max_raw;
     char dir[320];
 } BacklightState;
 
@@ -161,6 +127,7 @@ typedef struct {
 } ProfileState;
 
 #define WEATHER_CACHE "/tmp/fioren-weather"
+#define PROFILE_STATE_FILE "/etc/fioren-power-profile"
 
 typedef struct {
     struct wl_buffer *buf;
@@ -183,20 +150,113 @@ static struct wl_shm *g_shm = NULL;
 static struct wl_seat *g_seat = NULL;
 static struct wl_pointer *g_ptr = NULL;
 static struct zwlr_layer_shell_v1 *g_layer_shell = NULL;
+static struct wp_viewporter *g_viewporter = NULL;
+static struct wp_viewport *g_viewport = NULL;
+static struct wp_fractional_scale_manager_v1 *g_frac_mgr = NULL;
+static struct wp_fractional_scale_v1 *g_frac_obj = NULL;
 static struct wl_surface *g_surface = NULL;
 static struct zwlr_layer_surface_v1 *g_layer = NULL;
 static bool g_configured = false;
 static int g_cur_w = 0, g_cur_h = 0;
 static int g_excl_h = 0;
 static int g_output_scale = 1;
+static double g_frac_scale = 0.0;
+
+/* Animation scalar helpers (durations loaded from /etc/fioren-bar/config.conf) */
+
+typedef struct {
+    double cur, from, to, t0, dur;
+    bool anim;
+} AnimScalar;
+
+static AnimScalar g_ws_act[MAX_TAGS];
+static AnimScalar g_ws_hov[MAX_TAGS];
+static AnimScalar g_net_anim = {0};
+static AnimScalar g_bat_anim = {0};
+
+static double anim_now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void anim_set_target_dur(AnimScalar *a, double target, double dur) {
+    if (fabs(a->to - target) < 1e-4 && (a->anim || fabs(a->cur - target) < 1e-4))
+        return;
+    a->from = a->cur;
+    a->to = target;
+    a->dur = dur;
+    a->t0 = anim_now_sec();
+    a->anim = true;
+}
+
+static bool anim_tick(AnimScalar *a) {
+    if (!a->anim) return false;
+    double dur = a->dur > 0.001 ? a->dur : 0.14;
+    double p = (anim_now_sec() - a->t0) / dur;
+    if (p >= 1.0) {
+        a->cur = a->to;
+        a->anim = false;
+        return true;
+    }
+    if (p < 0.0) p = 0.0;
+    a->cur = a->from + (a->to - a->from) * p;
+    return true;
+}
+
+static double ease_out_cubic(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    double inv = 1.0 - t;
+    return 1.0 - inv * inv * inv;
+}
+
+static Color lerp_color(Color a, Color b, double t) {
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    return (Color){ a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t,
+                    a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t };
+}
+
+static bool ui_anims_active(void) {
+    if (g_net_anim.anim || g_bat_anim.anim) return true;
+    for (int i = 0; i < MAX_TAGS; i++)
+        if (g_ws_act[i].anim || g_ws_hov[i].anim) return true;
+    return false;
+}
+
+static bool ui_anims_tick(void) {
+    bool ch = false;
+    ch |= anim_tick(&g_net_anim);
+    ch |= anim_tick(&g_bat_anim);
+    for (int i = 0; i < MAX_TAGS; i++) {
+        ch |= anim_tick(&g_ws_act[i]);
+        ch |= anim_tick(&g_ws_hov[i]);
+    }
+    return ch;
+}
 static uint32_t g_ptr_serial = 0;
 static double g_ptr_x = -1, g_ptr_y = -1;
 static int g_ws_hover = -1;
 static bool g_sound_hover = false;
 static bool g_net_hover = false;
 static bool g_bat_hover = false;
+static double g_scroll_acc_vol = 0.0;
+static double g_scroll_acc_bl = 0.0;
 static bool g_clock_alt = false;
 static bool g_dirty = true;
+
+/* Forward declarations for notify.h (included after g_frac_listener) */
+static void osd_show_volume(int vol, bool muted);
+static void osd_show_brightness(int pct);
+static void osd_show_profile(const char *prof);
+static bool nt_is_toast_surface(struct wl_surface *surf);
+static void nt_set_ptr_surface(struct wl_surface *surf, double x, double y);
+static void nt_clear_ptr_surface(struct wl_surface *surf);
+static bool nt_ptr_is_toast(void);
+static void nt_toast_motion(double x, double y);
+static void nt_toast_click_cur(void);
+static void nt_apply_config_geom(void);
 
 /* Progressive IPC */
 static int g_ipc_fd = -1;
@@ -206,7 +266,7 @@ static time_t g_ipc_retry_at = 0;
 
 /* Bar data */
 static TagInfo g_tags[MAX_TAGS];
-static int g_num_tags = PERSISTENT_TAGS;
+static int g_num_tags = 5;
 static SoundState g_sound = { .muted = false, .vol = -1 };
 static MediaState g_media;
 static bool g_media_hover = false;
@@ -280,7 +340,7 @@ static void load_palette_file(const char *path, Color *bg, Color *fg, Color *c0,
         char k[64], v[64];
         if (sscanf(line, " @define-color %63s %63[^; \t\r\n]", k, v) == 2 ||
             sscanf(line, " %63[^= \t] = %63[^ \t\r\n]", k, v) == 2) {
-            if (!strcmp(k, "background")) *bg = hex_color(v, 0.85);
+            if (!strcmp(k, "background")) *bg = hex_color(v, 1.0);
             else if (!strcmp(k, "foreground")) *fg = hex_color(v, 1.0);
             else if (!strcmp(k, "color0")) *c0 = hex_color(v, 1.0);
             else if (!strcmp(k, "color1")) *c1 = hex_color(v, 1.0);
@@ -291,35 +351,10 @@ static void load_palette_file(const char *path, Color *bg, Color *fg, Color *c0,
     fclose(f);
 }
 
+#include "config.h"
+
 static void load_palette(void) {
-    /* Exact defaults from Arch Fioren V2 / wallust/colors-waybar.css */
-    Color bg = hex_color("#0B0B0C", 0.85);
-    Color fg = hex_color("#DBDCDE", 1.0);
-    Color c0 = hex_color("#0B0B0C", 1.0);
-    Color c1 = hex_color("#8F9092", 1.0);
-    Color c12 = hex_color("#959798", 1.0);
-    Color sec = hex_color("#8C8D8F", 1.0);
-
-    const char *home = getenv("HOME");
-    if (home) {
-        char p[512];
-        snprintf(p, sizeof(p), "%s/.config/waybar/wallust/colors-waybar.css", home);
-        load_palette_file(p, &bg, &fg, &c0, &c1, &c12, &sec);
-        snprintf(p, sizeof(p), "%s/.config/fioren-bar/colors", home);
-        load_palette_file(p, &bg, &fg, &c0, &c1, &c12, &sec);
-    }
-
-    g_pal.bg = bg;
-    g_pal.fg = fg;
-    g_pal.fg_clock = with_alpha(fg, 0.62);
-    g_pal.fg_ws_idle = with_alpha(fg, 0.45);
-    g_pal.fg_ws_occ = with_alpha(fg, 0.85);
-    g_pal.color0 = c0;
-    g_pal.color1 = c1;
-    g_pal.color12 = c12;
-    g_pal.secondary = sec;
-    /* border: 1.36px solid alpha(mix(@color1, #000000, 0.68), 0.85) */
-    g_pal.border = mix_black(c1, 0.68, 0.85);
+    cfg_load_all();
 }
 
 static void spawn_cmd(const char *cmd) {
@@ -396,6 +431,7 @@ static void detect_backlight(void) {
         snprintf(p, sizeof(p), "%s/max_brightness", pref[i]);
         if (read_small_file(p, v, sizeof(v))) {
             snprintf(g_bl.dir, sizeof(g_bl.dir), "%s", pref[i]);
+            g_bl.max_raw = strtol(v, NULL, 10);
             g_bl.present = true;
             return;
         }
@@ -405,7 +441,11 @@ static void detect_backlight(void) {
     struct dirent *de;
     while ((de = readdir(d))) {
         if (de->d_name[0] == '.') continue;
+        char p[384], v[32];
         snprintf(g_bl.dir, sizeof(g_bl.dir), "/sys/class/backlight/%.200s", de->d_name);
+        snprintf(p, sizeof(p), "%s/max_brightness", g_bl.dir);
+        if (read_small_file(p, v, sizeof(v)))
+            g_bl.max_raw = strtol(v, NULL, 10);
         g_bl.present = true;
         break;
     }
@@ -415,14 +455,19 @@ static void detect_backlight(void) {
 static void update_backlight(void) {
     if (!g_bl.present) return;
     char p[384], v1[32], v2[32];
-    snprintf(p, sizeof(p), "%s/actual_brightness", g_bl.dir);
+    snprintf(p, sizeof(p), "%s/brightness", g_bl.dir);
     if (!read_small_file(p, v1, sizeof(v1))) {
-        snprintf(p, sizeof(p), "%s/brightness", g_bl.dir);
+        snprintf(p, sizeof(p), "%s/actual_brightness", g_bl.dir);
         if (!read_small_file(p, v1, sizeof(v1))) return;
     }
-    snprintf(p, sizeof(p), "%s/max_brightness", g_bl.dir);
-    if (!read_small_file(p, v2, sizeof(v2))) return;
-    int cur = atoi(v1), mx = atoi(v2);
+    long mx = g_bl.max_raw;
+    if (mx <= 0) {
+        snprintf(p, sizeof(p), "%s/max_brightness", g_bl.dir);
+        if (!read_small_file(p, v2, sizeof(v2))) return;
+        mx = strtol(v2, NULL, 10);
+        g_bl.max_raw = mx;
+    }
+    long cur = strtol(v1, NULL, 10);
     if (mx > 0) {
         int pct = (int)lround((double)cur * 100.0 / (double)mx);
         if (pct < 0) pct = 0;
@@ -486,6 +531,48 @@ static void update_profile(void) {
     g_prof.present = false;
 }
 
+static void apply_profile_values(const char *acpi, const char *epp, bool save) {
+    bool wrote = false;
+    const char *pp = "/sys/firmware/acpi/platform_profile";
+    FILE *f = fopen(pp, "w");
+    if (f) {
+        if (fprintf(f, "%s\n", acpi) > 0) wrote = true;
+        fclose(f);
+    } else {
+        fprintf(stderr, "fioren-bar: cannot write %s: %s\n", pp, strerror(errno));
+    }
+    DIR *d = opendir("/sys/devices/system/cpu");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (strncmp(de->d_name, "cpu", 3) != 0 || !isdigit((unsigned char)de->d_name[3]))
+                continue;
+            char ep[320];
+            snprintf(ep, sizeof(ep), "/sys/devices/system/cpu/%.16s/cpufreq/energy_performance_preference", de->d_name);
+            FILE *ef = fopen(ep, "w");
+            if (ef) {
+                if (fprintf(ef, "%s\n", epp) > 0) wrote = true;
+                fclose(ef);
+            }
+        }
+        closedir(d);
+    }
+    if (save && wrote) {
+        FILE *sf = fopen(PROFILE_STATE_FILE, "w");
+        if (sf) {
+            fprintf(sf, "%s\n", acpi);
+            fclose(sf);
+        } else {
+            fprintf(stderr, "fioren-bar: cannot save %s: %s\n", PROFILE_STATE_FILE, strerror(errno));
+        }
+    }
+    if (wrote) {
+        update_profile();
+        osd_show_profile(g_prof.name);
+        g_dirty = true;
+    }
+}
+
 static void cycle_profile(void) {
     const char *acpi, *epp;
     if (!strcmp(g_prof.name, "quiet") || !strcmp(g_prof.name, "low-power") || !strcmp(g_prof.name, "power")) {
@@ -498,31 +585,7 @@ static void cycle_profile(void) {
         acpi = "quiet";
         epp = "power";
     }
-    bool changed = false;
-    const char *pp = "/sys/firmware/acpi/platform_profile";
-    if (access(pp, W_OK) == 0) {
-        FILE *f = fopen(pp, "w");
-        if (f) { fprintf(f, "%s\n", acpi); fclose(f); changed = true; }
-    }
-    DIR *d = opendir("/sys/devices/system/cpu");
-    if (d) {
-        struct dirent *de;
-        while ((de = readdir(d))) {
-            if (strncmp(de->d_name, "cpu", 3) != 0 || !isdigit((unsigned char)de->d_name[3]))
-                continue;
-            char ep[320];
-            snprintf(ep, sizeof(ep), "/sys/devices/system/cpu/%.16s/cpufreq/energy_performance_preference", de->d_name);
-            if (access(ep, W_OK) == 0) {
-                FILE *f = fopen(ep, "w");
-                if (f) { fprintf(f, "%s\n", epp); fclose(f); changed = true; }
-            }
-        }
-        closedir(d);
-    }
-    if (changed) {
-        update_profile();
-        g_dirty = true;
-    }
+    apply_profile_values(acpi, epp, true);
 }
 
 static void read_weather_cache(void) {
@@ -532,11 +595,12 @@ static void read_weather_cache(void) {
 }
 
 static void maybe_refresh_weather(void) {
-    if (g_net.type == 0) return;
+    if (!g_cfg.weather_enabled || g_net.type == 0) return;
     time_t now = time(NULL);
     if (now < g_weather_next) return;
-    g_weather_next = now + 1800; /* 30 min */
-    spawn_cmd(
+    g_weather_next = now + g_cfg.weather_interval_sec;
+    char cmd[1200];
+    snprintf(cmd, sizeof(cmd),
         "python3 -c '"
         "import json,urllib.request\n"
         "def get(u):\n"
@@ -545,8 +609,8 @@ static void maybe_refresh_weather(void) {
         "  loc=get(\"https://ipwho.is/\")\n"
         "  lat,lon=loc.get(\"latitude\"),loc.get(\"longitude\")\n"
         "except Exception:\n"
-        "  lat,lon=-7.7956,110.3695\n"
-        "if lat is None or lon is None: lat,lon=-7.7956,110.3695\n"
+        "  lat,lon=%.4f,%.4f\n"
+        "if lat is None or lon is None: lat,lon=%.4f,%.4f\n"
         "cur=get(f\"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code,is_day\")[\"current\"]\n"
         "t=round(cur[\"temperature_2m\"])\n"
         "c=int(cur[\"weather_code\"])\n"
@@ -558,8 +622,9 @@ static void maybe_refresh_weather(void) {
         "elif c in (95,96,99): ico=\"\\U000f0593\"\n"
         "else: ico=\"\\ue302\"\n"
         "open(\"/tmp/fioren-weather\",\"w\",encoding=\"utf-8\").write(f\"{ico} {t}\\u00b0\\n\")\n"
-        "' >/dev/null 2>&1"
-    );
+        "' >/dev/null 2>&1",
+        g_cfg.weather_lat, g_cfg.weather_lon, g_cfg.weather_lat, g_cfg.weather_lon);
+    spawn_cmd(cmd);
 }
 
 static const char *backlight_icon(int pct) {
@@ -679,7 +744,7 @@ static void update_net(void) {
             fmt_bytes_short((double)(rx >= g_net.rx_prev ? rx - g_net.rx_prev : 0) / dt, dn, sizeof(dn));
             snprintf(g_net.speed, sizeof(g_net.speed), "\uf139 %s  \uf13a %s", up, dn);
         } else {
-            snprintf(g_net.speed, sizeof(g_net.speed), "\uf139 0B \uf13a 0B");
+            snprintf(g_net.speed, sizeof(g_net.speed), "\uf139 --  \uf13a --");
         }
         g_net.rx_prev = rx;
         g_net.tx_prev = tx;
@@ -694,12 +759,60 @@ static void update_net(void) {
     snprintf(g_net.ifname, sizeof(g_net.ifname), "%s", ifname);
 }
 
-/* ---- Real ALSA mixer (zero daemon, zero fork) ---- */
+/* ---- Persistent event-driven ALSA mixer (zero daemon, <1ms latency) ---- */
 
-static bool alsa_query_or_set(int action, int delta_pct) {
-    /* action: 0=read, 1=toggle_mute, 2=add_vol */
+static snd_mixer_t *g_alsa_mx = NULL;
+static snd_mixer_elem_t *g_alsa_elem = NULL;
+static time_t g_alsa_retry_at = 0;
+
+static void alsa_close(void) {
+    if (g_alsa_mx) {
+        snd_mixer_close(g_alsa_mx);
+        g_alsa_mx = NULL;
+        g_alsa_elem = NULL;
+    }
+}
+
+static void alsa_unmute_sub(snd_mixer_t *mx, const char *name) {
+    snd_mixer_selem_id_t *sid = NULL;
+    snd_mixer_selem_id_alloca(&sid);
+    snd_mixer_selem_id_set_index(sid, 0);
+    snd_mixer_selem_id_set_name(sid, name);
+    snd_mixer_elem_t *el = snd_mixer_find_selem(mx, sid);
+    if (el && snd_mixer_selem_has_playback_switch(el))
+        snd_mixer_selem_set_playback_switch_all(el, 1);
+}
+
+static bool alsa_read_state(void) {
+    if (!g_alsa_elem) return false;
+    long vmin = 0, vmax = 100, vcur = 0;
+    snd_mixer_selem_get_playback_volume_range(g_alsa_elem, &vmin, &vmax);
+    if (snd_mixer_selem_get_playback_volume(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &vcur) < 0)
+        return false;
+    int sw = 1;
+    bool has_sw = snd_mixer_selem_has_playback_switch(g_alsa_elem);
+    if (has_sw)
+        snd_mixer_selem_get_playback_switch(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &sw);
+    g_sound.vol = (vmax > vmin) ? (int)lround((double)(vcur - vmin) * 100.0 / (double)(vmax - vmin)) : 0;
+    if (g_sound.vol < 0) g_sound.vol = 0;
+    if (g_sound.vol > 100) g_sound.vol = 100;
+    g_sound.muted = has_sw ? (sw == 0) : (g_sound.vol == 0);
+    return true;
+}
+
+static bool alsa_open(void) {
+    if (g_alsa_mx) return true;
+    time_t now = time(NULL);
+    if (now < g_alsa_retry_at) return false;
+
     const char *names[] = { "Master", "Speaker", "PCM", NULL };
-    for (int card = 0; card < 4; card++) {
+    for (int card = 0; card < 6; card++) {
+        char idp[64], cid[64] = "";
+        snprintf(idp, sizeof(idp), "/proc/asound/card%d/id", card);
+        if (!read_small_file(idp, cid, sizeof(cid)))
+            continue;
+        if (!strcmp(cid, "acp") || !strcmp(cid, "HDMI"))
+            continue;
         char cname[16];
         snprintf(cname, sizeof(cname), "hw:%d", card);
         snd_mixer_t *mx = NULL;
@@ -725,56 +838,90 @@ static bool alsa_query_or_set(int action, int delta_pct) {
             snd_mixer_close(mx);
             continue;
         }
-        long vmin = 0, vmax = 100, vcur = 0;
-        snd_mixer_selem_get_playback_volume_range(elem, &vmin, &vmax);
-        snd_mixer_selem_get_playback_volume(elem, SND_MIXER_SCHN_FRONT_LEFT, &vcur);
-        int sw = 1;
-        bool has_sw = snd_mixer_selem_has_playback_switch(elem);
-        if (has_sw)
-            snd_mixer_selem_get_playback_switch(elem, SND_MIXER_SCHN_FRONT_LEFT, &sw);
+        g_alsa_mx = mx;
+        g_alsa_elem = elem;
+        alsa_read_state();
+        return true;
+    }
+    g_alsa_retry_at = now + 2;
+    return false;
+}
 
-        if (action == 1 && has_sw) {
-            sw = !sw;
-            snd_mixer_selem_set_playback_switch_all(elem, sw);
-        } else if (action == 2 && vmax > vmin) {
+static int alsa_fill_pollfds(struct pollfd *dst, int cap) {
+    if (!g_alsa_mx || cap <= 0) return 0;
+    int cnt = snd_mixer_poll_descriptors_count(g_alsa_mx);
+    if (cnt <= 0) return 0;
+    if (cnt > cap) cnt = cap;
+    int got = snd_mixer_poll_descriptors(g_alsa_mx, dst, (unsigned int)cnt);
+    return got > 0 ? got : 0;
+}
+
+static void alsa_handle_events(void) {
+    if (!g_alsa_mx) return;
+    int old_vol = g_sound.vol;
+    bool old_muted = g_sound.muted;
+    if (snd_mixer_handle_events(g_alsa_mx) < 0 || !alsa_read_state()) {
+        alsa_close();
+        g_alsa_retry_at = time(NULL) + 2;
+        return;
+    }
+    if (g_sound.vol != old_vol || g_sound.muted != old_muted) {
+        g_dirty = true;
+        osd_show_volume(g_sound.vol, g_sound.muted);
+    }
+}
+
+static void update_sound(void) {
+    if (alsa_open())
+        alsa_read_state();
+}
+
+static void toggle_sound_mute(void) {
+    if (alsa_open() && snd_mixer_selem_has_playback_switch(g_alsa_elem)) {
+        int sw = 1;
+        snd_mixer_selem_get_playback_switch(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &sw);
+        sw = !sw;
+        snd_mixer_selem_set_playback_switch_all(g_alsa_elem, sw);
+        if (sw) {
+            alsa_unmute_sub(g_alsa_mx, "Speaker");
+            alsa_unmute_sub(g_alsa_mx, "Headphone");
+        }
+        alsa_read_state();
+        g_dirty = true;
+        osd_show_volume(g_sound.vol, g_sound.muted);
+    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
+        spawn_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
+        g_sound.muted = !g_sound.muted;
+        g_dirty = true;
+        osd_show_volume(g_sound.vol >= 0 ? g_sound.vol : 0, g_sound.muted);
+    }
+}
+
+static void adjust_sound_vol(int delta_pct) {
+    if (alsa_open()) {
+        long vmin = 0, vmax = 100, vcur = 0;
+        snd_mixer_selem_get_playback_volume_range(g_alsa_elem, &vmin, &vmax);
+        snd_mixer_selem_get_playback_volume(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &vcur);
+        int sw = 1;
+        bool has_sw = snd_mixer_selem_has_playback_switch(g_alsa_elem);
+        if (has_sw)
+            snd_mixer_selem_get_playback_switch(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &sw);
+        if (vmax > vmin) {
             long step = (long)llround((double)(vmax - vmin) * (double)delta_pct / 100.0);
             if (step == 0) step = delta_pct > 0 ? 1 : -1;
             long nv = vcur + step;
             if (nv < vmin) nv = vmin;
             if (nv > vmax) nv = vmax;
-            snd_mixer_selem_set_playback_volume_all(elem, nv);
-            vcur = nv;
+            snd_mixer_selem_set_playback_volume_all(g_alsa_elem, nv);
             if (delta_pct > 0 && has_sw && !sw) {
-                sw = 1;
-                snd_mixer_selem_set_playback_switch_all(elem, 1);
+                snd_mixer_selem_set_playback_switch_all(g_alsa_elem, 1);
+                alsa_unmute_sub(g_alsa_mx, "Speaker");
+                alsa_unmute_sub(g_alsa_mx, "Headphone");
             }
         }
-
-        g_sound.vol = (vmax > vmin) ? (int)lround((double)(vcur - vmin) * 100.0 / (double)(vmax - vmin)) : 0;
-        g_sound.muted = has_sw ? (sw == 0) : (g_sound.vol == 0);
-        snd_mixer_close(mx);
-        return true;
-    }
-    return false;
-}
-
-static void update_sound(void) {
-    alsa_query_or_set(0, 0);
-}
-
-static void toggle_sound_mute(void) {
-    if (alsa_query_or_set(1, 0)) {
+        alsa_read_state();
         g_dirty = true;
-    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
-        spawn_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
-        g_sound.muted = !g_sound.muted;
-        g_dirty = true;
-    }
-}
-
-static void adjust_sound_vol(int delta_pct) {
-    if (alsa_query_or_set(2, delta_pct)) {
-        g_dirty = true;
+        osd_show_volume(g_sound.vol, g_sound.muted);
     } else if (access("/usr/bin/wpctl", X_OK) == 0) {
         char cmd[96];
         snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%%s",
@@ -788,9 +935,14 @@ static void adjust_backlight(int delta_pct) {
     char bp[384], mp[384], v1[32], v2[32];
     snprintf(bp, sizeof(bp), "%s/brightness", g_bl.dir);
     snprintf(mp, sizeof(mp), "%s/max_brightness", g_bl.dir);
-    if (!read_small_file(bp, v1, sizeof(v1)) || !read_small_file(mp, v2, sizeof(v2)))
-        return;
-    long cur = strtol(v1, NULL, 10), mx = strtol(v2, NULL, 10);
+    if (!read_small_file(bp, v1, sizeof(v1))) return;
+    long mx = g_bl.max_raw;
+    if (mx <= 0) {
+        if (!read_small_file(mp, v2, sizeof(v2))) return;
+        mx = strtol(v2, NULL, 10);
+        g_bl.max_raw = mx;
+    }
+    long cur = strtol(v1, NULL, 10);
     if (mx <= 0) return;
     long step = (long)llround((double)mx * (double)delta_pct / 100.0);
     if (step == 0) step = delta_pct > 0 ? 1 : -1;
@@ -805,6 +957,9 @@ static void adjust_backlight(int delta_pct) {
         fclose(f);
         g_bl.pct = (int)lround((double)nv * 100.0 / (double)mx);
         g_dirty = true;
+        osd_show_brightness(g_bl.pct);
+    } else {
+        fprintf(stderr, "fioren-bar: cannot write %s: %s\n", bp, strerror(errno));
     }
 }
 
@@ -876,8 +1031,26 @@ static void cava_stop(void) {
     memset(g_cava_bars, 0, sizeof(g_cava_bars));
 }
 
+static bool cmd_in_path(const char *cmd, char *out, size_t cap) {
+    const char *path = getenv("PATH");
+    if (!path || !path[0]) path = "/usr/local/bin:/usr/bin";
+    char copy[1024];
+    snprintf(copy, sizeof(copy), "%s", path);
+    char *save = NULL;
+    for (char *dir = strtok_r(copy, ":", &save); dir; dir = strtok_r(NULL, ":", &save)) {
+        char p[512];
+        snprintf(p, sizeof(p), "%s/%s", dir, cmd);
+        if (access(p, X_OK) == 0) {
+            if (out && cap > 0) snprintf(out, cap, "%.*s", (int)(cap - 1), p);
+            return true;
+        }
+    }
+    return false;
+}
+
 static void cava_sync(void) {
-    bool can_cava = (access("/usr/bin/cava", X_OK) == 0);
+    char cava_bin[256] = "";
+    bool can_cava = cmd_in_path("cava", cava_bin, sizeof(cava_bin));
     const char *method = NULL;
     bool has_sock = can_cava && has_audio_daemon_sock(&method);
 
@@ -895,7 +1068,7 @@ static void cava_sync(void) {
         /* Exact Arch WaybarCava2.sh config (10 stereo bars folded to 9) */
         fprintf(cf,
             "[general]\n"
-            "framerate = 20\n"
+            "framerate = %d\n"
             "bars = 10\n"
             "sleep_timer = 2\n"
             "higher_cutoff_freq = 6000\n\n"
@@ -907,7 +1080,8 @@ static void cava_sync(void) {
             "raw_target = /dev/stdout\n"
             "data_format = ascii\n"
             "ascii_max_range = 7\n"
-            "channels = stereo\n", method);
+            "channels = stereo\n", g_cfg.cava_fps, method);
+        g_cava_fps_cur = g_cfg.cava_fps;
         fclose(cf);
 
         int pfd[2];
@@ -930,7 +1104,7 @@ static void cava_sync(void) {
             }
             close(pfd[0]);
             close(pfd[1]);
-            execl("/usr/bin/cava", "cava", "-p", g_cava_conf, (char *)NULL);
+            execvp("cava", (char *const[]){ "cava", "-p", g_cava_conf, NULL });
             _exit(127);
         }
         close(pfd[1]);
@@ -1057,7 +1231,8 @@ static void pctl_stop(void) {
 static void pctl_connect(void) {
     if (g_pctl_fd >= 0 || time(NULL) < g_pctl_retry_at)
         return;
-    if (access("/usr/bin/playerctl", X_OK) != 0) {
+    char pctl_bin[256] = "";
+    if (!cmd_in_path("playerctl", pctl_bin, sizeof(pctl_bin))) {
         g_pctl_retry_at = time(NULL) + 15;
         return;
     }
@@ -1079,8 +1254,8 @@ static void pctl_connect(void) {
         }
         close(pfd[0]);
         close(pfd[1]);
-        execl("/usr/bin/playerctl", "playerctl", "-a", "metadata",
-              "--format", "{{status}}\t{{artist}}\t{{title}}", "-F", (char *)NULL);
+        execlp("playerctl", "playerctl", "-a", "metadata",
+               "--format", "{{status}}\t{{artist}}\t{{title}}", "-F", (char *)NULL);
         _exit(127);
     }
     close(pfd[1]);
@@ -1173,7 +1348,7 @@ static void pctl_read(void) {
 }
 
 static void toggle_media_playpause(void) {
-    if (access("/usr/bin/playerctl", X_OK) != 0) return;
+    if (!cmd_in_path("playerctl", NULL, 0)) return;
     if (g_media.playing) {
         FILE *f = fopen(MANUAL_PAUSE_FILE, "w");
         if (f) fclose(f);
@@ -1267,6 +1442,8 @@ static void ipc_handle_line(const char *line) {
             ti->active = act;
             ti->urgent = urg;
             ti->windows = win;
+            anim_set_target_dur(&g_ws_act[t - 1], act ? 1.0 : 0.0,
+                                act ? g_cfg.ws_anim_open : g_cfg.ws_anim_close);
             g_dirty = true;
         }
     }
@@ -1346,18 +1523,24 @@ static PangoLayout *make_layout(cairo_t *cr, const char *text, const char *famil
 
 static void draw_layout_center(cairo_t *cr, PangoLayout *l, double cx, double cy, Color c) {
     PangoRectangle ink;
-    pango_layout_get_pixel_extents(l, &ink, NULL);
+    pango_layout_get_extents(l, &ink, NULL);
+    double ix = (double)ink.x / PANGO_SCALE;
+    double iy = (double)ink.y / PANGO_SCALE;
+    double iw = (double)ink.width / PANGO_SCALE;
+    double ih = (double)ink.height / PANGO_SCALE;
     set_color(cr, c);
-    cairo_move_to(cr, round(cx - (ink.x + ink.width * 0.5)),
-                      round(cy - (ink.y + ink.height * 0.5)));
+    cairo_move_to(cr, cx - (ix + iw * 0.5), cy - (iy + ih * 0.5));
     pango_cairo_show_layout(cr, l);
 }
 
 static void draw_layout_left_vcenter(cairo_t *cr, PangoLayout *l, double x, double cy, Color c) {
     PangoRectangle ink;
-    pango_layout_get_pixel_extents(l, &ink, NULL);
+    pango_layout_get_extents(l, &ink, NULL);
+    double ix = (double)ink.x / PANGO_SCALE;
+    double iy = (double)ink.y / PANGO_SCALE;
+    double ih = (double)ink.height / PANGO_SCALE;
     set_color(cr, c);
-    cairo_move_to(cr, round(x - ink.x), round(cy - (ink.y + ink.height * 0.5)));
+    cairo_move_to(cr, x - ix, cy - (iy + ih * 0.5));
     pango_cairo_show_layout(cr, l);
 }
 
@@ -1431,8 +1614,8 @@ static ShmBuf *create_shm_buf(int w, int h) {
 }
 
 static int visible_tag_count(void) {
-    int n = PERSISTENT_TAGS;
-    for (int i = PERSISTENT_TAGS; i < g_num_tags && i < MAX_TAGS; i++) {
+    int n = g_cfg.persistent_tags;
+    for (int i = g_cfg.persistent_tags; i < g_num_tags && i < MAX_TAGS; i++) {
         if (g_tags[i].active || g_tags[i].windows > 0 || g_tags[i].urgent)
             n = i + 1;
     }
@@ -1444,9 +1627,9 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     struct tm *tm = localtime(&now);
     char clk_txt[64];
     if (g_clock_alt)
-        strftime(clk_txt, sizeof(clk_txt), "%a | %H:%M | %e %b", tm);
+        strftime(clk_txt, sizeof(clk_txt), g_cfg.clock_format_alt, tm);
     else
-        strftime(clk_txt, sizeof(clk_txt), "%I:%M", tm);
+        strftime(clk_txt, sizeof(clk_txt), g_cfg.clock_format, tm);
 
     const char *snd_ico = g_media.active
         ? (g_sound.muted ? "\U000f038a" : "\U000f0387")   /* 󰎊 / 󰎇 (speaker hidden when playing!) */
@@ -1466,180 +1649,190 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     int clk_w = 0, snd_w = 0, net_w = 0, net_dw = 0, bat_w = 0, bat_dw = 0;
     int art_w = 0, dash_w = 0, ttl_w = 0;
 
-    PangoLayout *l_clk = make_layout(cr, clk_txt, "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, CLK_FONT_PX, &clk_w, NULL);
+    PangoLayout *l_clk = make_layout(cr, clk_txt, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.clk_font_px, &clk_w, NULL);
     PangoLayout *l_ws[MAX_TAGS];
-    double ws_w[MAX_TAGS];
+    double ws_w[MAX_TAGS], ws_pill_t[MAX_TAGS], ws_act_e[MAX_TAGS], ws_hov_e[MAX_TAGS];
     double ws_total_w = 0.0;
     for (int i = 0; i < nws; i++) {
         char letter[2] = {(char)('A' + i), 0};
-        l_ws[i] = make_layout(cr, letter, "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, WS_FONT_PX, NULL, NULL);
-        bool pill = g_tags[i].active || g_tags[i].urgent || (i == g_ws_hover);
-        ws_w[i] = pill ? WS_PILL_W : WS_SLOT_W;
+        l_ws[i] = make_layout(cr, letter, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.ws_font_px, NULL, NULL);
+        double ap = g_tags[i].urgent ? 1.0 : g_ws_act[i].cur;
+        double hp = g_ws_hov[i].cur;
+        ws_act_e[i] = g_tags[i].urgent ? 1.0 : ease_out_cubic(ap);
+        ws_hov_e[i] = ease_out_cubic(hp);
+        double t = ws_act_e[i] + ws_hov_e[i] * (1.0 - fmax(0.0, fmin(1.0, ap)));
+        ws_pill_t[i] = fmax(0.0, fmin(1.0, t));
+        ws_w[i] = g_cfg.ws_slot_w + (g_cfg.ws_pill_w - g_cfg.ws_slot_w) * ws_pill_t[i];
         ws_total_w += ws_w[i];
-        if (i + 1 < nws) {
-            bool next_pill = g_tags[i + 1].active || g_tags[i + 1].urgent || (i + 1 == g_ws_hover);
-            if (pill || next_pill)
-                ws_total_w += WS_PILL_GAP;
-        }
+    }
+    for (int i = 0; i < nws - 1; i++) {
+        double gp = fmax(ws_pill_t[i], ws_pill_t[i + 1]);
+        ws_total_w += g_cfg.ws_pill_gap * ease_out_cubic(gp);
     }
 
-    double snd_px = g_media.active ? MEDIA_NOTE_PX : SOUND_FONT_PX;
-    PangoLayout *l_snd = make_layout(cr, snd_ico, "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, snd_px, &snd_w, NULL);
+    double snd_px = g_media.active ? g_cfg.media_note_px : g_cfg.sound_font_px;
+    PangoLayout *l_snd = make_layout(cr, snd_ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, snd_px, &snd_w, NULL);
 
     PangoLayout *l_art = NULL, *l_dash = NULL, *l_ttl = NULL;
     double media_txt_w = 0.0;
     double cava_w = (g_media.active && g_cava_show)
-        ? (CAVA_BARS * CAVA_BAR_W + (CAVA_BARS - 1) * CAVA_BAR_GAP) : 0.0;
+        ? (CAVA_BARS * g_cfg.cava_bar_w + (CAVA_BARS - 1) * g_cfg.cava_bar_gap) : 0.0;
     if (g_media.active) {
         PangoStyle tstyle = g_media.paused ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL;
         if (g_media.artist[0]) {
-            /* Exact Arch Fioren V2 CSS: font-family: "Georgia", "Noto Serif", serif; italic; weight 600 */
-            l_art = make_layout_styled(cr, g_media.artist, "Georgia, Noto Serif, serif",
-                                       PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, MEDIA_TEXT_PX, &art_w, NULL);
-            media_txt_w += MEDIA_NOTE_GAP + art_w;
+            l_art = make_layout_styled(cr, g_media.artist, g_cfg.font_serif,
+                                       PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, g_cfg.media_text_px, &art_w, NULL);
+            media_txt_w += g_cfg.media_note_gap + art_w;
         }
         if (g_media.artist[0] && g_media.title[0]) {
-            l_dash = make_layout_styled(cr, "-", "JetBrainsMono Nerd Font",
-                                        PANGO_WEIGHT_SEMIBOLD, tstyle, MEDIA_TEXT_PX, &dash_w, NULL);
-            media_txt_w += MEDIA_DASH_GAP + dash_w;
+            l_dash = make_layout_styled(cr, "-", g_cfg.font_main,
+                                        PANGO_WEIGHT_SEMIBOLD, tstyle, g_cfg.media_text_px, &dash_w, NULL);
+            media_txt_w += g_cfg.media_dash_gap + dash_w;
         }
         if (g_media.title[0]) {
-            l_ttl = make_layout_styled(cr, g_media.title, "JetBrainsMono Nerd Font",
-                                       PANGO_WEIGHT_SEMIBOLD, tstyle, MEDIA_TEXT_PX, &ttl_w, NULL);
-            media_txt_w += (g_media.artist[0] ? MEDIA_DASH_GAP : MEDIA_NOTE_GAP) + ttl_w;
+            l_ttl = make_layout_styled(cr, g_media.title, g_cfg.font_main,
+                                       PANGO_WEIGHT_SEMIBOLD, tstyle, g_cfg.media_text_px, &ttl_w, NULL);
+            media_txt_w += (g_media.artist[0] ? g_cfg.media_dash_gap : g_cfg.media_note_gap) + ttl_w;
         }
         if (cava_w > 0.0)
-            media_txt_w += MEDIA_CAVA_GAP + cava_w;
+            media_txt_w += g_cfg.media_cava_gap + cava_w;
     }
 
-    PangoLayout *l_net = make_layout(cr, net_ico, "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, ICON_FONT_PX, &net_w, NULL);
-    PangoLayout *l_net_d = g_net_hover ? make_layout(cr, g_net.speed, "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, DRAWER_FONT_PX, &net_dw, NULL) : NULL;
+    double net_e = ease_out_cubic(g_net_anim.cur);
+    double bat_e = ease_out_cubic(g_bat_anim.cur);
 
-    PangoLayout *l_bat = g_bat.present ? make_layout(cr, bat_icon(), "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, ICON_FONT_PX, &bat_w, NULL) : NULL;
-    PangoLayout *l_bat_d = (g_bat.present && g_bat_hover) ? make_layout(cr, bat_extra, "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, DRAWER_FONT_PX, &bat_dw, NULL) : NULL;
+    PangoLayout *l_net = make_layout(cr, net_ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.icon_font_px, &net_w, NULL);
+    PangoLayout *l_net_d = (net_e > 0.001) ? make_layout(cr, g_net.speed, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.drawer_font_px, &net_dw, NULL) : NULL;
+
+    PangoLayout *l_bat = g_bat.present ? make_layout(cr, bat_icon(), g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.icon_font_px, &bat_w, NULL) : NULL;
+    PangoLayout *l_bat_d = (g_bat.present && bat_e > 0.001) ? make_layout(cr, bat_extra, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.drawer_font_px, &bat_dw, NULL) : NULL;
 
     char bl_txt[24] = "", tmp_txt[24] = "";
     int bl_w = 0, tmp_w = 0, wth_w = 0, prof_w = 0;
     PangoLayout *l_bl = NULL, *l_tmp = NULL, *l_wth = NULL, *l_prof = NULL;
-    if (g_bat_hover) {
+    if (bat_e > 0.001) {
         if (g_bl.present) {
             snprintf(bl_txt, sizeof(bl_txt), "%s %d%%", backlight_icon(g_bl.pct), g_bl.pct);
-            l_bl = make_layout(cr, bl_txt, "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, DRAWER_FONT_PX, &bl_w, NULL);
+            l_bl = make_layout(cr, bl_txt, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.drawer_font_px, &bl_w, NULL);
         }
         if (g_temp.present) {
             snprintf(tmp_txt, sizeof(tmp_txt), "\U000f03c8 %d", g_temp.temp_c);
-            l_tmp = make_layout(cr, tmp_txt, "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, DRAWER_FONT_PX, &tmp_w, NULL);
+            l_tmp = make_layout(cr, tmp_txt, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.drawer_font_px, &tmp_w, NULL);
         }
-        if (g_weather[0]) {
-            l_wth = make_layout(cr, g_weather, "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, DRAWER_FONT_PX, &wth_w, NULL);
+        if (g_weather[0] && g_cfg.weather_enabled) {
+            l_wth = make_layout(cr, g_weather, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.drawer_font_px, &wth_w, NULL);
         }
         if (g_prof.present) {
-            l_prof = make_layout(cr, profile_icon(), "JetBrainsMono Nerd Font", PANGO_WEIGHT_BOLD, DRAWER_FONT_PX, &prof_w, NULL);
+            l_prof = make_layout(cr, profile_icon(), g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.drawer_font_px, &prof_w, NULL);
         }
     }
 
-    double net_mod_w = net_w + (l_net_d ? (8.0 + net_dw) : 0.0);
-    double bat_drawer_w = 0.0;
-    if (l_bat_d) bat_drawer_w += 8.0 + bat_dw;
-    if (l_bl)    bat_drawer_w += DRAWER_GAP + bl_w;
-    if (l_tmp)   bat_drawer_w += DRAWER_GAP + tmp_w;
-    if (l_wth)   bat_drawer_w += DRAWER_GAP + wth_w;
-    if (l_prof)  bat_drawer_w += DRAWER_GAP + prof_w;
-    double bat_mod_w = g_bat.present ? (bat_w + bat_drawer_w) : 0.0;
+    double net_drawer_full = l_net_d ? (g_cfg.drawer_val_gap + net_dw) : 0.0;
+    double net_mod_w = net_w + net_drawer_full * net_e;
+    double bat_drawer_full = 0.0;
+    if (l_bat_d) bat_drawer_full += g_cfg.drawer_val_gap + bat_dw;
+    if (l_bl)    bat_drawer_full += g_cfg.drawer_gap + bl_w;
+    if (l_tmp)   bat_drawer_full += g_cfg.drawer_gap + tmp_w;
+    if (l_wth)   bat_drawer_full += g_cfg.drawer_gap + wth_w;
+    if (l_prof)  bat_drawer_full += g_cfg.drawer_gap + prof_w;
+    double bat_mod_w = g_bat.present ? (bat_w + bat_drawer_full * bat_e) : 0.0;
 
-    /* Exact Arch Fioren V2 rhythm:
-     * Idle:    clock | [A] B C D E | sound  wifi  battery
-     * Playing: clock | [A] B C D E | 󰎇 Artist - Title  ||||||||| | wifi  battery */
     double media_tail_w = g_media.active
-        ? (media_txt_w + SEP3_GAP_L + SEP_W + SEP3_GAP_R)
-        : ICON_GAP;
+        ? (media_txt_w + g_cfg.sep3_gap_l + g_cfg.sep_w + g_cfg.sep3_gap_r)
+        : g_cfg.snd_wifi_gap;
     double content_w = clk_w
-                     + SEP_GAP_L + SEP_W + SEP_GAP_R
+                     + g_cfg.sep_gap_l + g_cfg.sep_w + g_cfg.sep_gap_r
                      + ws_total_w
-                     + SEP_GAP_L + SEP_W + SEP2_GAP_R
+                     + g_cfg.sep_gap_l + g_cfg.sep_w + g_cfg.sep2_gap_r
                      + snd_w
                      + media_tail_w
                      + net_mod_w;
     if (g_bat.present)
-        content_w += ICON_GAP + bat_mod_w;
+        content_w += g_cfg.icon_gap + bat_mod_w;
 
-    int compact_w = (int)ceil(BAR_PAD_L + content_w + BAR_PAD_R + BAR_BORDER_W * 2.0);
+    int compact_w = (int)ceil(g_cfg.pad_l + content_w + g_cfg.pad_r + g_cfg.border_w * 2.0);
     double lt = 0.0;
     int bar_w = compact_w;
-    int bar_h = BAR_HEIGHT;
-    double rad = BAR_RADIUS;
+    int bar_h = g_cfg.bar_height;
+    double rad = g_cfg.radius;
     if (g_ln_prog > 0.001) {
         double p = g_ln_prog > 1.0 ? 1.0 : g_ln_prog;
         lt = 1.0 - pow(1.0 - p, 3.0);
-        double target_w = fmax((double)compact_w, LN_W);
+        double target_w = fmax((double)compact_w, g_cfg.ln_width);
         bar_w = (int)ceil(compact_w + (target_w - compact_w) * lt);
-        bar_h = (int)ceil(BAR_HEIGHT + (LN_BODY_H + 2.0) * lt);
-        rad = BAR_RADIUS + (10.0 - BAR_RADIUS) * lt;
+        bar_h = (int)ceil(g_cfg.bar_height + (g_cfg.ln_body_h + 2.0) * lt);
+        rad = g_cfg.radius + (10.0 - g_cfg.radius) * lt;
     }
 
     if (out_w) *out_w = bar_w;
     if (out_h) *out_h = bar_h;
 
     if (do_paint) {
-        double ins = BAR_BORDER_W * 0.5;
-        rounded_rect(cr, ins, ins, bar_w - BAR_BORDER_W, bar_h - BAR_BORDER_W, rad);
+        double ins = g_cfg.border_w * 0.5;
+        rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
         set_color(cr, g_pal.bg);
         cairo_fill_preserve(cr);
-        set_color(cr, g_pal.border);
-        cairo_set_line_width(cr, BAR_BORDER_W);
-        cairo_stroke(cr);
+        if (g_cfg.border_w > 0.01) {
+            set_color(cr, g_pal.border);
+            cairo_set_line_width(cr, g_cfg.border_w);
+            cairo_stroke(cr);
+        } else {
+            cairo_new_path(cr);
+        }
 
-        double hdr_h = BAR_HEIGHT;
-        double x = (bar_w - compact_w) * 0.5 + BAR_BORDER_W + BAR_PAD_L;
-        double cy = BAR_HEIGHT * 0.5 + (g_ln_prog > 0.001 ? 1.0 * lt : 0.0);
+        double hdr_h = g_cfg.bar_height;
+        double x = (bar_w - compact_w) * 0.5 + g_cfg.border_w + g_cfg.pad_l;
+        double cy = g_cfg.bar_height * 0.5;
         g_nhits = 0;
 
         /* Clock */
         g_hits[g_nhits++] = (HitBox){ x - 6.0, 0, clk_w + 12.0, hdr_h, HIT_CLOCK, 0 };
         draw_layout_left_vcenter(cr, l_clk, x, cy, g_pal.fg_clock);
-        x += clk_w + SEP_GAP_L;
+        x += clk_w + g_cfg.sep_gap_l;
 
-        /* Separator 1 (thin vertical line, exact Fioren V2 height ~10px) */
+        /* Separator 1 */
         set_color(cr, with_alpha(g_pal.fg, 0.55));
-        cairo_rectangle(cr, round(x), round(cy - SEP_H * 0.5), SEP_W, SEP_H);
+        cairo_rectangle(cr, x, cy - g_cfg.sep_h * 0.5, g_cfg.sep_w, g_cfg.sep_h);
         cairo_fill(cr);
-        x += SEP_W + SEP_GAP_R;
+        x += g_cfg.sep_w + g_cfg.sep_gap_r;
 
-        /* Workspaces (alphabet A..E+) */
+        /* Workspaces */
         for (int i = 0; i < nws; i++) {
             double w = ws_w[i];
-            bool act = g_tags[i].active;
+            double pt = ws_pill_t[i];
             bool urg = g_tags[i].urgent;
             bool hov = (i == g_ws_hover);
-            bool pill = act || urg || hov;
 
-            if (pill) {
-                rounded_rect(cr, x, cy - WS_PILL_H * 0.5, w, WS_PILL_H, urg ? WS_URG_RADIUS : WS_RADIUS);
-                set_color(cr, (urg || hov) ? g_pal.secondary : g_pal.color12);
+            if (pt > 0.01) {
+                double hp = g_ws_hov[i].cur;
+                Color bgc = urg ? g_pal.secondary
+                          : lerp_color(g_pal.color12, g_pal.secondary, g_tags[i].active ? 0.0 : (hp > 0.0 ? 1.0 : 0.0));
+                if (hov && !g_tags[i].active && !urg)
+                    bgc = g_pal.secondary;
+                rounded_rect(cr, x, cy - g_cfg.ws_pill_h * 0.5, w, g_cfg.ws_pill_h, urg ? g_cfg.ws_urg_radius : g_cfg.ws_radius);
+                set_color(cr, with_alpha(bgc, pt));
                 cairo_fill(cr);
             }
-            Color tcol = pill ? g_pal.color0
-                       : (g_tags[i].windows > 0 ? g_pal.fg_ws_occ : g_pal.fg_ws_idle);
+            Color base_tc = (g_tags[i].windows > 0 ? g_pal.fg_ws_occ : g_pal.fg_ws_idle);
+            Color tcol = lerp_color(base_tc, g_pal.color0, pt);
             draw_layout_center(cr, l_ws[i], x + w * 0.5, cy, tcol);
 
+            double gap_next = 0.0;
+            if (i + 1 < nws)
+                gap_next = g_cfg.ws_pill_gap * ease_out_cubic(fmax(ws_pill_t[i], ws_pill_t[i + 1]));
             if (g_nhits < 64)
-                g_hits[g_nhits++] = (HitBox){ x, 0, w + (pill ? WS_PILL_GAP * 0.5 : 0.0), hdr_h, HIT_WS, i + 1 };
-            x += w;
-            if (i + 1 < nws) {
-                bool next_pill = g_tags[i + 1].active || g_tags[i + 1].urgent || (i + 1 == g_ws_hover);
-                if (pill || next_pill)
-                    x += WS_PILL_GAP;
-            }
+                g_hits[g_nhits++] = (HitBox){ x, 0, w + gap_next * 0.5, hdr_h, HIT_WS, i + 1 };
+            x += w + gap_next;
         }
-        x += SEP_GAP_L;
+        x += g_cfg.sep_gap_l;
 
         /* Separator 2 */
         set_color(cr, with_alpha(g_pal.fg, 0.55));
-        cairo_rectangle(cr, round(x), round(cy - SEP_H * 0.5), SEP_W, SEP_H);
+        cairo_rectangle(cr, x, cy - g_cfg.sep_h * 0.5, g_cfg.sep_w, g_cfg.sep_h);
         cairo_fill(cr);
-        x += SEP_W + SEP2_GAP_R;
+        x += g_cfg.sep_w + g_cfg.sep2_gap_r;
 
-        /* Sound icon (idle: /󰖁; playing/manual-paused: 󰎇/󰎊) */
+        /* Sound icon */
         if (g_nhits < 64)
             g_hits[g_nhits++] = (HitBox){ x - 4.0, 0, snd_w + 8.0, hdr_h, HIT_SOUND, 0 };
         draw_layout_left_vcenter(cr, l_snd, x, cy, (g_sound_hover || g_media_hover) ? g_pal.color12 : g_pal.fg);
@@ -1649,31 +1842,31 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             double mx0 = x;
             Color mcol = g_media_hover ? g_pal.color12 : g_pal.fg;
             if (l_art) {
-                x += MEDIA_NOTE_GAP;
+                x += g_cfg.media_note_gap;
                 draw_layout_left_vcenter(cr, l_art, x, cy, mcol);
                 x += art_w;
             }
             if (l_dash) {
-                x += MEDIA_DASH_GAP;
+                x += g_cfg.media_dash_gap;
                 draw_layout_left_vcenter(cr, l_dash, x, cy, mcol);
                 x += dash_w;
             }
             if (l_ttl) {
-                x += (l_art ? MEDIA_DASH_GAP : MEDIA_NOTE_GAP);
+                x += (l_art ? g_cfg.media_dash_gap : g_cfg.media_note_gap);
                 draw_layout_left_vcenter(cr, l_ttl, x, cy, mcol);
                 x += ttl_w;
             }
             if (cava_w > 0.0) {
-                x += MEDIA_CAVA_GAP;
-                double base_y = cy + CAVA_MAX_H * 0.5;
+                x += g_cfg.media_cava_gap;
+                double base_y = cy + g_cfg.cava_max_h * 0.5;
                 set_color(cr, g_pal.color12);
                 for (int i = 0; i < CAVA_BARS; i++) {
                     int lv = g_cava_bars[i];
                     if (lv < 0) lv = 0;
                     if (lv > 7) lv = 7;
-                    double bh = CAVA_MIN_H + (CAVA_MAX_H - CAVA_MIN_H) * ((double)lv / 7.0);
-                    double bx = x + i * (CAVA_BAR_W + CAVA_BAR_GAP);
-                    cairo_rectangle(cr, bx, base_y - bh, CAVA_BAR_W, bh);
+                    double bh = g_cfg.cava_min_h + (g_cfg.cava_max_h - g_cfg.cava_min_h) * ((double)lv / 7.0);
+                    double bx = x + i * (g_cfg.cava_bar_w + g_cfg.cava_bar_gap);
+                    cairo_rectangle(cr, bx, base_y - bh, g_cfg.cava_bar_w, bh);
                 }
                 cairo_fill(cr);
                 x += cava_w;
@@ -1681,62 +1874,73 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             if (g_nhits < 64 && x > mx0)
                 g_hits[g_nhits++] = (HitBox){ mx0 + 2.0, 0, (x - mx0) + 2.0, hdr_h, HIT_MEDIA, 0 };
 
-            /* Separator 3 (custom/separator#media — only shown while song is active) */
-            x += SEP3_GAP_L;
+            /* Separator 3 */
+            x += g_cfg.sep3_gap_l;
             set_color(cr, with_alpha(g_pal.fg, 0.55));
-            cairo_rectangle(cr, round(x), round(cy - SEP_H * 0.5), SEP_W, SEP_H);
+            cairo_rectangle(cr, x, cy - g_cfg.sep_h * 0.5, g_cfg.sep_w, g_cfg.sep_h);
             cairo_fill(cr);
-            x += SEP_W + SEP3_GAP_R;
+            x += g_cfg.sep_w + g_cfg.sep3_gap_r;
         } else {
-            x += ICON_GAP;
+            x += g_cfg.snd_wifi_gap;
         }
 
-        /* Network (group/connections: tiny speed drawer, NO %) */
+        /* Network */
         if (g_nhits < 64)
             g_hits[g_nhits++] = (HitBox){ x - 4.0, 0, net_mod_w + 8.0, hdr_h, HIT_NET, 0 };
         draw_layout_left_vcenter(cr, l_net, x, cy, g_pal.fg);
-        if (l_net_d)
-            draw_layout_left_vcenter(cr, l_net_d, x + net_w + 8.0, cy, with_alpha(g_pal.fg, 0.72));
+        if (l_net_d && net_e > 0.001) {
+            cairo_save(cr);
+            cairo_rectangle(cr, x + net_w, 0, net_drawer_full * net_e, hdr_h);
+            cairo_clip(cr);
+            draw_layout_left_vcenter(cr, l_net_d, x + net_w + g_cfg.drawer_val_gap, cy, with_alpha(g_pal.fg, 0.78 * net_e));
+            cairo_restore(cr);
+        }
         x += net_mod_w;
 
-        /* Battery (group/battery: tiny drawer matching Arch — cap, backlight, temp, weather, profile) */
+        /* Battery */
         if (g_bat.present) {
-            x += ICON_GAP;
-            Color dc = with_alpha(g_pal.fg, 0.72);
+            x += g_cfg.icon_gap;
+            Color dc = with_alpha(g_pal.fg, 0.78 * bat_e);
             double bx0 = x;
             double dx = x + bat_w;
             draw_layout_left_vcenter(cr, l_bat, x, cy, g_pal.fg);
-            if (l_bat_d) {
-                dx += 8.0;
-                draw_layout_left_vcenter(cr, l_bat_d, dx, cy, dc);
-                dx += bat_dw;
-            }
-            if (l_bl) {
-                dx += DRAWER_GAP;
-                if (g_nhits < 64)
-                    g_hits[g_nhits++] = (HitBox){ dx - 3.0, 0, bl_w + 6.0, hdr_h, HIT_BL, 0 };
-                draw_layout_left_vcenter(cr, l_bl, dx, cy, dc);
-                dx += bl_w;
-            }
-            if (l_tmp) {
-                dx += DRAWER_GAP;
-                draw_layout_left_vcenter(cr, l_tmp, dx, cy, dc);
-                dx += tmp_w;
-            }
-            if (l_wth) {
-                dx += DRAWER_GAP;
-                draw_layout_left_vcenter(cr, l_wth, dx, cy, dc);
-                dx += wth_w;
-            }
-            if (l_prof) {
-                dx += DRAWER_GAP;
-                if (g_nhits < 64)
-                    g_hits[g_nhits++] = (HitBox){ dx - 3.0, 0, prof_w + 6.0, hdr_h, HIT_PROFILE, 0 };
-                draw_layout_left_vcenter(cr, l_prof, dx, cy, g_pal.fg);
-                dx += prof_w;
+            if (bat_e > 0.001) {
+                cairo_save(cr);
+                cairo_rectangle(cr, bx0 + bat_w, 0, bat_drawer_full * bat_e, hdr_h);
+                cairo_clip(cr);
+                if (l_bat_d) {
+                    dx += g_cfg.drawer_val_gap;
+                    draw_layout_left_vcenter(cr, l_bat_d, dx, cy, dc);
+                    dx += bat_dw;
+                }
+                if (l_bl) {
+                    dx += g_cfg.drawer_gap;
+                    if (bat_e > 0.35 && g_nhits < 64)
+                        g_hits[g_nhits++] = (HitBox){ dx - 3.0, 0, bl_w + 6.0, hdr_h, HIT_BL, 0 };
+                    draw_layout_left_vcenter(cr, l_bl, dx, cy, dc);
+                    dx += bl_w;
+                }
+                if (l_tmp) {
+                    dx += g_cfg.drawer_gap;
+                    draw_layout_left_vcenter(cr, l_tmp, dx, cy, dc);
+                    dx += tmp_w;
+                }
+                if (l_wth) {
+                    dx += g_cfg.drawer_gap;
+                    draw_layout_left_vcenter(cr, l_wth, dx, cy, dc);
+                    dx += wth_w;
+                }
+                if (l_prof) {
+                    dx += g_cfg.drawer_gap;
+                    if (bat_e > 0.35 && g_nhits < 64)
+                        g_hits[g_nhits++] = (HitBox){ dx - 3.0, 0, prof_w + 6.0, hdr_h, HIT_PROFILE, 0 };
+                    draw_layout_left_vcenter(cr, l_prof, dx, cy, with_alpha(g_pal.fg, bat_e));
+                    dx += prof_w;
+                }
+                cairo_restore(cr);
             }
             if (g_nhits < 64)
-                g_hits[g_nhits++] = (HitBox){ bx0 - 4.0, 0, (dx - bx0) + 8.0, hdr_h, HIT_BAT, 0 };
+                g_hits[g_nhits++] = (HitBox){ bx0 - 4.0, 0, bat_mod_w + 8.0, hdr_h, HIT_BAT, 0 };
             x += bat_mod_w;
         }
 
@@ -1744,11 +1948,11 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             double ba = (lt - 0.18) / 0.82;
             if (ba < 0.0) ba = 0.0;
             if (ba > 1.0) ba = 1.0;
-            double lw_full = fmax((double)compact_w, LN_W);
+            double lw_full = fmax((double)compact_w, g_cfg.ln_width);
             cairo_save(cr);
-            rounded_rect(cr, ins, ins, bar_w - BAR_BORDER_W, bar_h - BAR_BORDER_W, rad);
+            rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
             cairo_clip(cr);
-            draw_launcher_body(cr, ((double)bar_w - lw_full) * 0.5, BAR_HEIGHT + 2.0, lw_full, LN_BODY_H, ba);
+            draw_launcher_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, g_cfg.ln_body_h, ba);
             cairo_restore(cr);
         }
     }
@@ -1771,15 +1975,19 @@ static void render(void) {
     if (!g_configured || !g_shm || !g_surface) return;
     g_dirty = false;
 
-    int bar_w = 1, bar_h = BAR_HEIGHT;
+    int bar_w = 1, bar_h = g_cfg.bar_height;
     cairo_surface_t *msurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
     cairo_t *mcr = cairo_create(msurf);
     draw_capsule(mcr, &bar_w, &bar_h, false);
     cairo_destroy(mcr);
     cairo_surface_destroy(msurf);
 
-    int sc = g_output_scale > 0 ? g_output_scale : 1;
-    ShmBuf *sb = create_shm_buf(bar_w * sc, bar_h * sc);
+    bool use_frac = (g_cfg.force_scale <= 0.25 && g_frac_scale > 0.0 && g_viewport != NULL);
+    double sc = g_cfg.force_scale > 0.25 ? g_cfg.force_scale
+              : (use_frac ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
+    int buf_w = (int)lround(bar_w * sc);
+    int buf_h = (int)lround(bar_h * sc);
+    ShmBuf *sb = create_shm_buf(buf_w, buf_h);
     if (!sb) return;
 
     cairo_surface_t *surf = cairo_image_surface_create_for_data(
@@ -1802,12 +2010,17 @@ static void render(void) {
         g_cur_w = bar_w;
         g_cur_h = bar_h;
         zwlr_layer_surface_v1_set_size(g_layer, (uint32_t)bar_w, (uint32_t)bar_h);
-        if (g_excl_h == 0) {
-            g_excl_h = bar_h;
-            zwlr_layer_surface_v1_set_exclusive_zone(g_layer, bar_h);
+        if (!g_ln_open && g_ln_prog <= 0.001 && g_excl_h != g_cfg.bar_height) {
+            g_excl_h = g_cfg.bar_height;
+            zwlr_layer_surface_v1_set_exclusive_zone(g_layer, g_cfg.bar_height);
         }
     }
-    wl_surface_set_buffer_scale(g_surface, sc);
+    if (use_frac) {
+        wl_surface_set_buffer_scale(g_surface, 1);
+        wp_viewport_set_destination(g_viewport, bar_w, bar_h);
+    } else {
+        wl_surface_set_buffer_scale(g_surface, g_output_scale > 0 ? g_output_scale : 1);
+    }
     wl_surface_attach(g_surface, sb->buf, 0, 0);
     wl_surface_damage_buffer(g_surface, 0, 0, sb->w, sb->h);
     wl_surface_commit(g_surface);
@@ -1831,40 +2044,67 @@ static void update_hover(void) {
     bool new_med = (h && h->kind == HIT_MEDIA);
     bool new_net = (h && h->kind == HIT_NET);
     bool new_bat = (h && (h->kind == HIT_BAT || h->kind == HIT_BL || h->kind == HIT_PROFILE));
-    if (new_ws != g_ws_hover || new_snd != g_sound_hover || new_med != g_media_hover ||
-        new_net != g_net_hover || new_bat != g_bat_hover) {
+    if (new_ws != g_ws_hover) {
         g_ws_hover = new_ws;
+        for (int i = 0; i < MAX_TAGS; i++)
+            anim_set_target_dur(&g_ws_hov[i], i == new_ws ? 1.0 : 0.0,
+                                i == new_ws ? g_cfg.ws_anim_open : g_cfg.ws_anim_close);
+        g_dirty = true;
+    }
+    if (new_net != g_net_hover) {
+        g_net_hover = new_net;
+        anim_set_target_dur(&g_net_anim, new_net ? 1.0 : 0.0,
+                            new_net ? g_cfg.drawer_anim_open : g_cfg.drawer_anim_close);
+        g_dirty = true;
+    }
+    if (new_bat != g_bat_hover) {
+        g_bat_hover = new_bat;
+        anim_set_target_dur(&g_bat_anim, new_bat ? 1.0 : 0.0,
+                            new_bat ? g_cfg.drawer_anim_open : g_cfg.drawer_anim_close);
+        g_dirty = true;
+    }
+    if (new_snd != g_sound_hover || new_med != g_media_hover) {
         g_sound_hover = new_snd;
         g_media_hover = new_med;
-        g_net_hover = new_net;
-        g_bat_hover = new_bat;
         g_dirty = true;
     }
     if (g_ln_open && h && h->kind == HIT_LN_ROW && h->arg != g_ln_sel) {
-        g_ln_sel = h->arg;
+        ln_set_sel(h->arg);
         g_dirty = true;
     }
 }
 
 static void ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
                       struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy) {
-    (void)data; (void)ptr; (void)surface;
+    (void)data; (void)ptr;
     g_ptr_serial = serial;
-    g_ptr_x = wl_fixed_to_double(sx);
-    g_ptr_y = wl_fixed_to_double(sy);
+    double x = wl_fixed_to_double(sx);
+    double y = wl_fixed_to_double(sy);
+    nt_set_ptr_surface(surface, x, y);
+    if (nt_is_toast_surface(surface)) return;
+    g_ptr_x = x;
+    g_ptr_y = y;
     update_hover();
 }
 
 static void ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surface) {
-    (void)data; (void)ptr; (void)serial; (void)surface;
+    (void)data; (void)ptr; (void)serial;
+    nt_clear_ptr_surface(surface);
+    if (nt_is_toast_surface(surface)) return;
     g_ptr_x = g_ptr_y = -1;
     update_hover();
 }
 
 static void ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
     (void)data; (void)ptr; (void)time;
-    g_ptr_x = wl_fixed_to_double(sx);
-    g_ptr_y = wl_fixed_to_double(sy);
+    double x = wl_fixed_to_double(sx);
+    double y = wl_fixed_to_double(sy);
+    if (nt_ptr_is_toast()) {
+        nt_toast_motion(x, y);
+        return;
+    }
+    g_ptr_x = x;
+    g_ptr_y = y;
     update_hover();
 }
 
@@ -1872,6 +2112,10 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
                        uint32_t button, uint32_t state) {
     (void)data; (void)ptr; (void)serial; (void)time;
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
+    if (nt_ptr_is_toast()) {
+        if (button == BTN_LEFT) nt_toast_click_cur();
+        return;
+    }
     HitBox *h = find_hit(g_ptr_x, g_ptr_y);
     if (!h) return;
     if (button == BTN_LEFT) {
@@ -1914,17 +2158,28 @@ static void ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t
     double v = wl_fixed_to_double(value);
     if (v == 0.0) return;
     HitBox *h = find_hit(g_ptr_x, g_ptr_y);
-    if (g_ln_open && g_ptr_y > BAR_HEIGHT) {
+    if (g_ln_open && g_ptr_y > g_cfg.bar_height) {
         ln_move_sel(v < 0 ? -1 : 1);
         return;
     }
     if (!h) return;
-    if (h->kind == HIT_WS)
+    if (h->kind == HIT_WS) {
         ipc_send_cmd(v < 0 ? "view prev\n" : "view next\n");
-    else if (h->kind == HIT_SOUND)
-        adjust_sound_vol(v < 0 ? 5 : -5);
-    else if (h->kind == HIT_BL)
-        adjust_backlight(v < 0 ? 5 : -5);
+    } else if (h->kind == HIT_SOUND) {
+        g_scroll_acc_vol += v;
+        if (fabs(g_scroll_acc_vol) >= g_cfg.scroll_threshold) {
+            int steps = (int)(g_scroll_acc_vol / g_cfg.scroll_threshold);
+            g_scroll_acc_vol -= steps * g_cfg.scroll_threshold;
+            adjust_sound_vol(steps > 0 ? -g_cfg.vol_step_pct : g_cfg.vol_step_pct);
+        }
+    } else if (h->kind == HIT_BL) {
+        g_scroll_acc_bl += v;
+        if (fabs(g_scroll_acc_bl) >= g_cfg.scroll_threshold) {
+            int steps = (int)(g_scroll_acc_bl / g_cfg.scroll_threshold);
+            g_scroll_acc_bl -= steps * g_cfg.scroll_threshold;
+            adjust_backlight(steps > 0 ? -g_cfg.bl_step_pct : g_cfg.bl_step_pct);
+        }
+    }
 }
 
 static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
@@ -2010,6 +2265,21 @@ static const struct zwlr_layer_surface_v1_listener g_layer_listener = {
     .closed = layer_closed,
 };
 
+static void frac_preferred_scale(void *d, struct wp_fractional_scale_v1 *fs, uint32_t scale120) {
+    (void)d; (void)fs;
+    double ns = (double)scale120 / 120.0;
+    if (ns > 0.25 && fabs(ns - g_frac_scale) > 0.001) {
+        g_frac_scale = ns;
+        g_dirty = true;
+    }
+}
+
+static const struct wp_fractional_scale_v1_listener g_frac_listener = {
+    .preferred_scale = frac_preferred_scale,
+};
+
+#include "notify.h"
+
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
                        const char *iface, uint32_t ver) {
     (void)data;
@@ -2025,6 +2295,10 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
         wl_output_add_listener(out, &g_output_listener, NULL);
     } else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) {
         g_layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, ver < 4 ? ver : 4);
+    } else if (!strcmp(iface, wp_viewporter_interface.name)) {
+        g_viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
+    } else if (!strcmp(iface, wp_fractional_scale_manager_v1_interface.name)) {
+        g_frac_mgr = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1);
     }
 }
 
@@ -2056,6 +2330,7 @@ int main(void) {
     read_weather_cache();
     maybe_refresh_weather();
     g_tags[0].active = true;
+    g_ws_act[0].cur = g_ws_act[0].to = 1.0;
 
     g_dpy = wl_display_connect(NULL);
     if (!g_dpy) {
@@ -2072,12 +2347,19 @@ int main(void) {
     }
 
     g_surface = wl_compositor_create_surface(g_comp);
+    if (g_viewporter)
+        g_viewport = wp_viewporter_get_viewport(g_viewporter, g_surface);
+    if (g_frac_mgr) {
+        g_frac_obj = wp_fractional_scale_manager_v1_get_fractional_scale(g_frac_mgr, g_surface);
+        wp_fractional_scale_v1_add_listener(g_frac_obj, &g_frac_listener, NULL);
+    }
     g_layer = zwlr_layer_shell_v1_get_layer_surface(
         g_layer_shell, g_surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "fioren-bar");
     zwlr_layer_surface_v1_set_anchor(g_layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP);
-    zwlr_layer_surface_v1_set_margin(g_layer, BAR_MARGIN_TOP, BAR_MARGIN_LR, 0, BAR_MARGIN_LR);
-    zwlr_layer_surface_v1_set_size(g_layer, 160, 24);
-    zwlr_layer_surface_v1_set_exclusive_zone(g_layer, 24);
+    zwlr_layer_surface_v1_set_margin(g_layer, g_cfg.margin_top, g_cfg.margin_lr, 0, g_cfg.margin_lr);
+    zwlr_layer_surface_v1_set_size(g_layer, 160, (uint32_t)g_cfg.bar_height);
+    zwlr_layer_surface_v1_set_exclusive_zone(g_layer, g_cfg.bar_height);
+    g_excl_h = g_cfg.bar_height;
     zwlr_layer_surface_v1_set_keyboard_interactivity(g_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
     zwlr_layer_surface_v1_add_listener(g_layer, &g_layer_listener, NULL);
     wl_surface_commit(g_surface);
@@ -2085,15 +2367,37 @@ int main(void) {
 
     ipc_connect_watch();
     pctl_connect();
+    nt_start();
+    g_osd_armed = true;
 
     int wl_fd = wl_display_get_fd(g_dpy);
     int last_min = -1;
     time_t last_sys = time(NULL);
+    double last_fast = anim_now_sec();
+    double last_cfg = last_fast;
 
     while (g_running) {
+        double now_mono = anim_now_sec();
+        if (now_mono - last_cfg >= 0.5) {
+            last_cfg = now_mono;
+            if (cfg_files_changed()) g_reload = 1;
+        }
         if (g_reload) {
             g_reload = 0;
+            int old_bh = g_cfg.bar_height, old_mt = g_cfg.margin_top, old_mlr = g_cfg.margin_lr;
+            int old_fps = g_cfg.cava_fps;
+            char old_wp[384];
+            snprintf(old_wp, sizeof(old_wp), "%s", g_cfg.ln_wallpaper);
             load_palette();
+            if (g_layer && (old_mt != g_cfg.margin_top || old_mlr != g_cfg.margin_lr))
+                zwlr_layer_surface_v1_set_margin(g_layer, g_cfg.margin_top, g_cfg.margin_lr, 0, g_cfg.margin_lr);
+            if (g_layer && old_bh != g_cfg.bar_height && !g_ln_open && g_ln_prog <= 0.001) {
+                g_excl_h = g_cfg.bar_height;
+                zwlr_layer_surface_v1_set_exclusive_zone(g_layer, g_cfg.bar_height);
+            }
+            if (old_fps != g_cfg.cava_fps && g_cava_fd >= 0) cava_stop();
+            if (strcmp(old_wp, g_cfg.ln_wallpaper) != 0) ln_free_wp();
+            nt_apply_config_geom();
             g_dirty = true;
         }
         if (g_toggle_launcher) {
@@ -2102,9 +2406,33 @@ int main(void) {
         }
         ln_tick_anim();
         ln_kbd_repeat_tick();
+        if (ui_anims_tick()) g_dirty = true;
         ipc_connect_watch();
         pctl_connect();
         cava_sync();
+        if (!g_alsa_mx) {
+            int old_sv = g_sound.vol;
+            bool old_sm = g_sound.muted;
+            if (alsa_open() && (old_sv != g_sound.vol || old_sm != g_sound.muted))
+                g_dirty = true;
+        }
+
+        if (now_mono - last_fast >= (double)g_cfg.fast_poll_ms / 1000.0) {
+            last_fast = now_mono;
+            int old_bl = g_bl.pct;
+            char old_pf[32];
+            snprintf(old_pf, sizeof(old_pf), "%s", g_prof.name);
+            update_backlight();
+            update_profile();
+            if (old_bl != g_bl.pct) {
+                if (g_bat_hover) g_dirty = true;
+                osd_show_brightness(g_bl.pct);
+            }
+            if (strcmp(old_pf, g_prof.name) != 0) {
+                if (g_bat_hover) g_dirty = true;
+                osd_show_profile(g_prof.name);
+            }
+        }
 
         time_t now = time(NULL);
         struct tm *tm = localtime(&now);
@@ -2112,39 +2440,34 @@ int main(void) {
             last_min = tm->tm_min;
             g_dirty = true;
         }
-        if (now - last_sys >= 2) {
+        if (now - last_sys >= g_cfg.sys_poll_sec) {
             last_sys = now;
             int old_pct = g_net.pct, old_nt = g_net.type, old_bc = g_bat.cap;
-            int old_bl = g_bl.pct, old_tc = g_temp.temp_c, old_sv = g_sound.vol;
-            bool old_sm = g_sound.muted;
-            char old_bs[24], old_sp[48], old_pf[32], old_wt[32];
+            int old_tc = g_temp.temp_c;
+            char old_bs[24], old_sp[48], old_wt[32];
             snprintf(old_bs, sizeof(old_bs), "%s", g_bat.status);
             snprintf(old_sp, sizeof(old_sp), "%s", g_net.speed);
-            snprintf(old_pf, sizeof(old_pf), "%s", g_prof.name);
             snprintf(old_wt, sizeof(old_wt), "%s", g_weather);
             update_net();
             update_battery();
-            update_backlight();
             update_temp();
-            update_profile();
-            update_sound();
             media_recompute_active();
             read_weather_cache();
             maybe_refresh_weather();
             if (old_pct != g_net.pct || old_nt != g_net.type ||
                 old_bc != g_bat.cap || strcmp(old_bs, g_bat.status) != 0 ||
-                old_sm != g_sound.muted || old_sv != g_sound.vol ||
                 (g_net_hover && strcmp(old_sp, g_net.speed) != 0) ||
-                (g_bat_hover && (old_bl != g_bl.pct || old_tc != g_temp.temp_c ||
-                                 strcmp(old_pf, g_prof.name) != 0 || strcmp(old_wt, g_weather) != 0)))
+                (g_bat_hover && (old_tc != g_temp.temp_c || strcmp(old_wt, g_weather) != 0)))
                 g_dirty = true;
         }
 
         if (g_dirty) render();
+        nt_tick_and_render();
         if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) break;
 
-        struct pollfd fds[4];
-        int idx_ipc = -1, idx_pctl = -1, idx_cava = -1;
+        struct pollfd fds[12];
+        int idx_ipc = -1, idx_pctl = -1, idx_cava = -1, idx_nt = -1;
+        int idx_alsa = -1, n_alsa = 0;
         int nfds = 0;
         fds[nfds++] = (struct pollfd){ .fd = wl_fd, .events = POLLIN };
         if (g_ipc_fd >= 0) {
@@ -2159,8 +2482,21 @@ int main(void) {
             idx_cava = nfds;
             fds[nfds++] = (struct pollfd){ .fd = g_cava_fd, .events = POLLIN };
         }
+        if (g_nt_pipe[0] >= 0) {
+            idx_nt = nfds;
+            fds[nfds++] = (struct pollfd){ .fd = g_nt_pipe[0], .events = POLLIN };
+        }
+        if (g_alsa_mx && nfds < 12) {
+            idx_alsa = nfds;
+            n_alsa = alsa_fill_pollfds(&fds[nfds], 12 - nfds);
+            nfds += n_alsa;
+        }
 
-        int poll_ms = g_ln_animating ? 12 : ((g_ln_open && g_kbd_rep_key) ? 15 : 2000);
+        int poll_ms = (g_ln_animating || g_ln_sel_anim || ui_anims_active()) ? 12
+                    : (g_ln_open ? (g_kbd_rep_key ? 15 : g_cfg.fast_poll_ms) : g_cfg.fast_poll_ms);
+        int np = nt_poll_ms();
+        if (np < poll_ms) poll_ms = np;
+        if (g_ln_open && ln_cursor_tick()) g_dirty = true;
         int pr = poll(fds, (nfds_t)nfds, poll_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
@@ -2178,8 +2514,19 @@ int main(void) {
             pctl_read();
         if (idx_cava >= 0 && (fds[idx_cava].revents & (POLLIN | POLLERR | POLLHUP)))
             cava_read();
+        if (idx_nt >= 0 && (fds[idx_nt].revents & POLLIN))
+            nt_drain_queue();
+        if (n_alsa > 0) {
+            unsigned short rev = 0;
+            if (snd_mixer_poll_descriptors_revents(g_alsa_mx, &fds[idx_alsa], (unsigned int)n_alsa, &rev) == 0 &&
+                (rev & (POLLIN | POLLERR | POLLHUP))) {
+                alsa_handle_events();
+            }
+        }
     }
 
+    nt_stop();
+    alsa_close();
     cava_stop();
     pctl_stop();
     ipc_disconnect();
@@ -2190,6 +2537,10 @@ int main(void) {
     if (g_xkb_ctx) xkb_context_unref(g_xkb_ctx);
     if (g_kbd) wl_keyboard_destroy(g_kbd);
     if (g_layer) zwlr_layer_surface_v1_destroy(g_layer);
+    if (g_frac_obj) wp_fractional_scale_v1_destroy(g_frac_obj);
+    if (g_viewport) wp_viewport_destroy(g_viewport);
+    if (g_frac_mgr) wp_fractional_scale_manager_v1_destroy(g_frac_mgr);
+    if (g_viewporter) wp_viewporter_destroy(g_viewporter);
     if (g_surface) wl_surface_destroy(g_surface);
     if (g_ptr) wl_pointer_destroy(g_ptr);
     if (g_seat) wl_seat_destroy(g_seat);

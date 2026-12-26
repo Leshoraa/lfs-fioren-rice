@@ -1,1 +1,2 @@
-ACTION=="add", SUBSYSTEM=="cpu", ATTR{cpufreq/energy_performance_preference}!="", ATTR{cpufreq/energy_performance_preference}="balance_performance"
+ACTION=="add", SUBSYSTEM=="cpu", ATTR{cpufreq/energy_performance_preference}!="", RUN+="/bin/sh -c 'chgrp video /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference && chmod g+w /sys/devices/system/cpu/%k/cpufreq/energy_performance_preference'"
+ACTION=="add", SUBSYSTEM=="acpi", RUN+="/bin/sh -c '[ -e /sys/firmware/acpi/platform_profile ] && chgrp video /sys/firmware/acpi/platform_profile && chmod g+w /sys/firmware/acpi/platform_profile || true'"
