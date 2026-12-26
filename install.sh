@@ -89,13 +89,10 @@ install -m 755 "$REPO/bin/wifi-tui"          "$TARGET/usr/local/sbin/wifi-tui"
 # 2. Font & wallpaper
 echo "=== [2/6] Memasang font & wallpaper ==="
 install -m 644 "$REPO/fonts/NotoSerif-SemiBoldItalic.ttf" "$TARGET/usr/share/fonts/noto/NotoSerif-SemiBoldItalic.ttf"
-install -m 644 "$REPO/wallpapers/wallhaven-jedpzw.jpg"    "$TARGET/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"
-if [ "$ALL_WALLS" -eq 1 ] && [ -d "/home/fioren/Downloads/Walls" ]; then
-    cp -a /home/fioren/Downloads/Walls/. "$TARGET/usr/share/wallpapers/Walls/"
-    chown -R root:root "$TARGET/usr/share/wallpapers"
-    find "$TARGET/usr/share/wallpapers" -type d -exec chmod 755 {} +
-    find "$TARGET/usr/share/wallpapers" -type f -exec chmod 644 {} +
-fi
+cp -a "$REPO/wallpapers"/. "$TARGET/usr/share/wallpapers/Walls/"
+chown -R root:root "$TARGET/usr/share/wallpapers"
+find "$TARGET/usr/share/wallpapers" -type d -exec chmod 755 {} +
+find "$TARGET/usr/share/wallpapers" -type f -exec chmod 644 {} +
 chroot "$TARGET" /bin/sh -c 'command -v fc-cache >/dev/null && fc-cache -f || true'
 
 # 3. Config Progressive (pakai snapshot exact progressive/config.py bila ada)
@@ -114,8 +111,8 @@ fi
 echo "=== [4/6] Compile & pasang fioren-bar ==="
 rm -rf "$BAR_WORK"
 mkdir -p "$BAR_WORK"
-cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,palette.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml} "$BAR_WORK/"
-cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,palette.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml} "$TARGET/usr/src/fioren-bar/"
+cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,palette.h,wallpaper.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml} "$BAR_WORK/"
+cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,palette.h,wallpaper.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml} "$TARGET/usr/src/fioren-bar/"
 chroot "$TARGET" /bin/bash -c '
 set -euo pipefail
 cd /tmp/fioren-bar-build

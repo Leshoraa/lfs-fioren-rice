@@ -49,7 +49,7 @@ gen/fractional-scale-v1-client-protocol.c:
 	@mkdir -p gen
 	$(WSCAN) private-code $(WPROTO)/staging/fractional-scale/fractional-scale-v1.xml $@
 
-fioren-bar: fioren-bar.c config.h launcher.h notify.h palette.h stb_image.h proto.h $(GEN)
+fioren-bar: fioren-bar.c config.h launcher.h notify.h palette.h wallpaper.h stb_image.h proto.h $(GEN)
 	$(CC) $(CFLAGS) -I. -Igen $(shell $(PKGCFG) --cflags $(PKGS)) \
 		fioren-bar.c \
 		gen/wlr-layer-shell-unstable-v1-client-protocol.c \

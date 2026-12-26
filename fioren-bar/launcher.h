@@ -35,7 +35,7 @@ static double g_ln_anim_from = 0.0;
 static double g_ln_anim_to = 0.0;
 static bool g_ln_animating = false;
 
-static int g_ln_mode = 0; /* 0 = Apps (.desktop), 1 = Run ($PATH) */
+static int g_ln_mode = 0; /* 0 = Apps (.desktop), 1 = Run ($PATH), 2 = Walls (filmstrip) */
 static char g_ln_query[128] = "";
 static int g_ln_sel = 0;
 static int g_ln_scroll = 0;
@@ -335,9 +335,16 @@ static void ln_refilter(void) {
     if (g_ln_scroll < 0) g_ln_scroll = 0;
 }
 
+static void wp_scan_and_start(void);
+static void wp_free_all(void);
+static void wp_move_sel(int delta);
+static void wp_set_sel(int idx);
+static void wp_apply_selected(void);
+
 static void ln_load_entries(void) {
     if (g_ln_mode == 0) ln_scan_apps();
-    else ln_scan_run();
+    else if (g_ln_mode == 1) ln_scan_run();
+    else { wp_scan_and_start(); return; }
     ln_refilter();
 }
 
@@ -348,6 +355,15 @@ static void ln_find_wallpaper_path(char *out, size_t cap) {
     }
     if (g_cfg.ln_wallpaper[0]) {
         snprintf(out, cap, "%s", g_cfg.ln_wallpaper);
+        return;
+    }
+    if (g_ipc_wp_path[0]) {
+        snprintf(out, cap, "%s", g_ipc_wp_path);
+        return;
+    }
+    char saved[384];
+    if (read_small_file("/etc/fioren-wallpaper", saved, sizeof(saved)) && saved[0] && access(saved, R_OK) == 0) {
+        snprintf(out, cap, "%s", saved);
         return;
     }
     FILE *f = fopen("/etc/progressive/config.py", "r");
@@ -503,9 +519,11 @@ static void ln_open(void) {
     ln_reset_cursor();
     g_kbd_rep_key = 0;
     ln_load_entries();
-    double sc = g_cfg.force_scale > 0.25 ? g_cfg.force_scale
-              : (g_frac_scale > 0.0 ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
-    ln_ensure_wp(sc);
+    if (g_ln_mode != 2) {
+        double sc = g_cfg.force_scale > 0.25 ? g_cfg.force_scale
+                  : (g_frac_scale > 0.0 ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
+        ln_ensure_wp(sc);
+    }
     g_ln_anim_from = g_ln_prog;
     g_ln_anim_to = 1.0;
     g_ln_anim_dur = g_cfg.ln_anim_open;
@@ -529,9 +547,21 @@ static void ln_close(void) {
     g_dirty = true;
 }
 
+static void ln_open_mode(int mode) {
+    g_ln_mode = mode;
+    ln_open();
+}
+
 static void ln_toggle(void) {
-    if (g_ln_open) ln_close();
-    else ln_open();
+    if (g_ln_open && g_ln_mode != 2) ln_close();
+    else if (g_ln_open && g_ln_mode == 2) ln_switch_mode(0);
+    else ln_open_mode(0);
+}
+
+static void ln_toggle_walls(void) {
+    if (g_ln_open && g_ln_mode == 2) ln_close();
+    else if (g_ln_open) ln_switch_mode(2);
+    else ln_open_mode(2);
 }
 
 static void ln_tick_anim(void) {
@@ -545,6 +575,7 @@ static void ln_tick_anim(void) {
                 g_ln_prog = 0.0;
                 ln_free_entries();
                 ln_free_wp();
+                wp_free_all();
             }
         } else if (p <= 0.0) {
             g_ln_prog = g_ln_anim_from;
@@ -594,6 +625,7 @@ static void ln_switch_mode(int mode) {
     g_ln_scroll = 0;
     g_ln_sel_slot = g_ln_sel_from = g_ln_sel_to = 0.0;
     g_ln_sel_anim = false;
+    if (mode != 2) wp_free_all();
     ln_load_entries();
     g_dirty = true;
 }
@@ -625,7 +657,21 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
         return;
     }
     if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
-        ln_switch_mode(g_ln_mode ? 0 : 1);
+        ln_switch_mode((g_ln_mode + 1) % 3);
+        return;
+    }
+    if (g_ln_mode == 2) {
+        if (sym == XKB_KEY_Left || sym == XKB_KEY_Up || sym == XKB_KEY_h || sym == XKB_KEY_k) {
+            wp_move_sel(-1);
+        } else if (sym == XKB_KEY_Right || sym == XKB_KEY_Down || sym == XKB_KEY_l || sym == XKB_KEY_j) {
+            wp_move_sel(1);
+        } else if (sym == XKB_KEY_Home) {
+            wp_set_sel(0);
+        } else if (sym == XKB_KEY_End) {
+            wp_set_sel(999);
+        } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+            wp_apply_selected();
+        }
         return;
     }
     if (sym == XKB_KEY_Up || (ctrl && (sym == XKB_KEY_p || sym == XKB_KEY_P))) {
@@ -755,25 +801,29 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
 
-    /* Mode chips: Apps / Run */
+    /* Mode chips: Apps / Run / Walls */
     bool m0 = (g_ln_mode == 0);
-    if (g_nhits < 64)
-        g_hits[g_nhits++] = (HitBox){ lx + 10.0, ly + 10.0, 44.0, 17.0, HIT_LN_APPS, 0 };
-    if (g_nhits < 64)
-        g_hits[g_nhits++] = (HitBox){ lx + 58.0, ly + 10.0, 38.0, 17.0, HIT_LN_RUN, 0 };
+    if (g_nhits < MAX_HITS)
+        g_hits[g_nhits++] = (HitBox){ lx + 10.0, ly + 10.0, 42.0, 17.0, HIT_LN_APPS, 0 };
+    if (g_nhits < MAX_HITS)
+        g_hits[g_nhits++] = (HitBox){ lx + 55.0, ly + 10.0, 36.0, 17.0, HIT_LN_RUN, 0 };
+    if (g_nhits < MAX_HITS)
+        g_hits[g_nhits++] = (HitBox){ lx + 94.0, ly + 10.0, 46.0, 17.0, HIT_LN_WALLS, 0 };
     if (m0) {
-        rounded_rect(cr, lx + 10.0, ly + 10.0, 44.0, 17.0, 5.0);
-        set_color(cr, with_alpha(g_pal.color0, 0.75 * a));
+        rounded_rect(cr, lx + 10.0, ly + 10.0, 42.0, 17.0, 5.0);
+        set_color(cr, with_alpha(g_pal.color0, 0.78 * a));
         cairo_fill(cr);
     } else {
-        rounded_rect(cr, lx + 58.0, ly + 10.0, 38.0, 17.0, 5.0);
-        set_color(cr, with_alpha(g_pal.color0, 0.75 * a));
+        rounded_rect(cr, lx + 55.0, ly + 10.0, 36.0, 17.0, 5.0);
+        set_color(cr, with_alpha(g_pal.color0, 0.78 * a));
         cairo_fill(cr);
     }
     draw_ln_text_c(cr, "Apps", g_cfg.font_main, m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
-                   PANGO_STYLE_NORMAL, 8.2, lx + 32.0, ly + 18.5, with_alpha(g_pal.fg, (m0 ? 1.0 : 0.52) * a));
+                   PANGO_STYLE_NORMAL, 8.2, lx + 31.0, ly + 18.5, with_alpha(g_pal.fg, (m0 ? 1.0 : 0.52) * a));
     draw_ln_text_c(cr, "Run", g_cfg.font_main, !m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
-                   PANGO_STYLE_NORMAL, 8.2, lx + 77.0, ly + 18.5, with_alpha(g_pal.fg, (!m0 ? 1.0 : 0.52) * a));
+                   PANGO_STYLE_NORMAL, 8.2, lx + 73.0, ly + 18.5, with_alpha(g_pal.fg, (!m0 ? 1.0 : 0.52) * a));
+    draw_ln_text_c(cr, "Walls", g_cfg.font_main, PANGO_WEIGHT_MEDIUM,
+                   PANGO_STYLE_NORMAL, 8.2, lx + 117.0, ly + 18.5, with_alpha(g_pal.fg, 0.52 * a));
 
     /* Editorial serif italic label */
     time_t now = time(NULL);
@@ -855,8 +905,8 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
     }
 
     char count_txt[32];
-    snprintf(count_txt, sizeof(count_txt), "%d / %d  \u00b7  esc tutup", g_ln_nfilt, g_ln_nall);
-    draw_ln_text_l(cr, "\u2191\u2193  \u23ce launch  tab run", g_cfg.font_main,
+    snprintf(count_txt, sizeof(count_txt), "%d / %d  \u00b7  esc close", g_ln_nfilt, g_ln_nall);
+    draw_ln_text_l(cr, "\u2191\u2193  enter launch  tab run", g_cfg.font_main,
                    PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 7.6, rx + 4.0, by + bh - 12.0,
                    with_alpha(g_pal.fg, 0.36 * a));
     draw_ln_text_r(cr, count_txt, g_cfg.font_main,

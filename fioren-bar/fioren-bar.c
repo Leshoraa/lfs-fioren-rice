@@ -64,7 +64,9 @@ typedef enum {
     HIT_PROFILE,
     HIT_LN_APPS,
     HIT_LN_RUN,
+    HIT_LN_WALLS,
     HIT_LN_ROW,
+    HIT_WP_CARD,
     HIT_TOAST,
 } HitKind;
 
@@ -145,6 +147,9 @@ typedef struct {
 static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_reload = 0;
 static volatile sig_atomic_t g_toggle_launcher = 0;
+static volatile sig_atomic_t g_toggle_walls = 0;
+static char g_ipc_wp_path[384] = "";
+static bool g_wp_restored_once = false;
 
 static Palette g_pal;
 
@@ -252,6 +257,7 @@ static bool g_bat_hover = false;
 static double g_scroll_acc_vol = 0.0;
 static double g_scroll_acc_mic = 0.0;
 static double g_scroll_acc_bl = 0.0;
+static double g_scroll_acc_wp = 0.0;
 static bool g_clock_alt = false;
 static bool g_dirty = true;
 
@@ -317,6 +323,8 @@ static void on_sig(int sig) {
         g_reload = 1;
     else if (sig == SIGUSR1)
         g_toggle_launcher = 1;
+    else if (sig == SIGRTMIN + 1)
+        g_toggle_walls = 1;
     else
         g_running = 0;
 }
@@ -1516,7 +1524,7 @@ static void ipc_connect_watch(void) {
         g_ipc_retry_at = time(NULL) + 2;
         return;
     }
-    const char *req = "watch tag\n";
+    const char *req = "watch tag rootimage\n";
     if (write(fd, req, strlen(req)) < 0) {
         close(fd);
         g_ipc_retry_at = time(NULL) + 2;
@@ -1524,12 +1532,30 @@ static void ipc_connect_watch(void) {
     }
     g_ipc_fd = fd;
     g_ipc_len = 0;
+    if (!g_wp_restored_once) {
+        g_wp_restored_once = true;
+        char saved[384];
+        if (read_small_file("/etc/fioren-wallpaper", saved, sizeof(saved)) && saved[0] && access(saved, R_OK) == 0) {
+            snprintf(g_ipc_wp_path, sizeof(g_ipc_wp_path), "%s", saved);
+            char cmd[420];
+            snprintf(cmd, sizeof(cmd), "rootimage %s\n", saved);
+            ipc_send_cmd(cmd);
+        }
+    }
 }
 
 static void ipc_handle_line(const char *line) {
     char ev[32];
     if (!pipc_json_get(line, "event", ev, sizeof(ev)))
         return;
+    if (!strcmp(ev, "rootimage")) {
+        char wp[384];
+        if (pipc_json_get(line, "path", wp, sizeof(wp)) && wp[0] && strcmp(wp, g_ipc_wp_path) != 0) {
+            snprintf(g_ipc_wp_path, sizeof(g_ipc_wp_path), "%s", wp);
+            g_reload = 1;
+        }
+        return;
+    }
     if (!strcmp(ev, "tag")) {
         char buf[32];
         if (!pipc_json_get(line, "tag", buf, sizeof(buf))) return;
@@ -1649,8 +1675,14 @@ static void draw_layout_left_vcenter(cairo_t *cr, PangoLayout *l, double x, doub
     pango_cairo_show_layout(cr, l);
 }
 
+static void ln_switch_mode(int mode);
+static void ln_close(void);
+static void nt_wake_main(void);
+static void ipc_send_cmd(const char *cmd);
+static void pal_refresh(void);
 #include "launcher.h"
 #include "palette.h"
+#include "wallpaper.h"
 
 static const char *net_icon(void) {
     static const char *wifi_icons[5] = {
@@ -1893,9 +1925,11 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     if (g_ln_prog > 0.001) {
         double p = g_ln_prog > 1.0 ? 1.0 : g_ln_prog;
         lt = 1.0 - pow(1.0 - p, 3.0);
-        double target_w = fmax((double)compact_w, g_cfg.ln_width);
+        double panel_w = (g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width;
+        double panel_h = (g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h;
+        double target_w = fmax((double)compact_w, panel_w);
         bar_w = (int)ceil(compact_w + (target_w - compact_w) * lt);
-        bar_h = (int)ceil(g_cfg.bar_height + (g_cfg.ln_body_h + 2.0) * lt);
+        bar_h = (int)ceil(g_cfg.bar_height + (panel_h + 2.0) * lt);
         rad = g_cfg.radius + (10.0 - g_cfg.radius) * lt;
     } else if (g_cfg.dock_mode) {
         int dw = compact_w, dh = 0;
@@ -2107,11 +2141,16 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             double ba = (lt - 0.18) / 0.82;
             if (ba < 0.0) ba = 0.0;
             if (ba > 1.0) ba = 1.0;
-            double lw_full = fmax((double)compact_w, g_cfg.ln_width);
+            double panel_w = (g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width;
+            double panel_h = (g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h;
+            double lw_full = fmax((double)compact_w, panel_w);
             cairo_save(cr);
             rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
             cairo_clip(cr);
-            draw_launcher_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, g_cfg.ln_body_h, ba);
+            if (g_ln_mode == 2)
+                draw_walls_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
+            else
+                draw_launcher_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
             cairo_restore(cr);
         } else if (g_cfg.dock_mode && dock_a > 0.01) {
             cairo_save(cr);
@@ -2322,9 +2361,14 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             ln_switch_mode(0);
         } else if (h->kind == HIT_LN_RUN) {
             ln_switch_mode(1);
+        } else if (h->kind == HIT_LN_WALLS) {
+            ln_switch_mode(2);
         } else if (h->kind == HIT_LN_ROW) {
             g_ln_sel = h->arg;
             ln_launch_selected();
+        } else if (h->kind == HIT_WP_CARD) {
+            if (h->arg == g_wp_sel) wp_apply_selected();
+            else wp_set_sel(h->arg);
         } else if (h->kind == HIT_TOAST) {
             nt_remove_toast_at(h->arg, 2);
         }
@@ -2338,14 +2382,25 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
 
 static void ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis, wl_fixed_t value) {
     (void)data; (void)ptr; (void)time;
-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
     double v = wl_fixed_to_double(value);
     if (v == 0.0) return;
-    HitBox *h = find_hit(g_ptr_x, g_ptr_y);
     if (g_ln_open && g_ptr_y > g_cfg.bar_height) {
-        ln_move_sel(v < 0 ? -1 : 1);
+        if (g_ln_mode == 2 && (axis == WL_POINTER_AXIS_VERTICAL_SCROLL || axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL)) {
+            g_scroll_acc_wp += v;
+            double thr = g_cfg.scroll_threshold > 1.0 ? g_cfg.scroll_threshold : 8.0;
+            if (fabs(g_scroll_acc_wp) >= thr) {
+                int steps = (int)(g_scroll_acc_wp / thr);
+                g_scroll_acc_wp -= steps * thr;
+                wp_move_sel(steps > 0 ? 1 : -1);
+            }
+            return;
+        }
+        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL)
+            ln_move_sel(v < 0 ? -1 : 1);
         return;
     }
+    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+    HitBox *h = find_hit(g_ptr_x, g_ptr_y);
     if (!h) return;
     if (h->kind == HIT_WS) {
         ipc_send_cmd(v < 0 ? "view prev\n" : "view next\n");
@@ -2505,6 +2560,7 @@ int main(void) {
     signal(SIGTERM, on_sig);
     signal(SIGUSR1, on_sig);
     signal(SIGUSR2, on_sig);
+    signal(SIGRTMIN + 1, on_sig);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, on_sigchld);
 
@@ -2596,7 +2652,12 @@ int main(void) {
             g_toggle_launcher = 0;
             ln_toggle();
         }
+        if (g_toggle_walls) {
+            g_toggle_walls = 0;
+            ln_toggle_walls();
+        }
         ln_tick_anim();
+        if (anim_tick(&g_wp_scroll)) g_dirty = true;
         ln_kbd_repeat_tick();
         if (ui_anims_tick()) g_dirty = true;
         ipc_connect_watch();
@@ -2684,7 +2745,7 @@ int main(void) {
             nfds += n_alsa;
         }
 
-        int poll_ms = (g_ln_animating || g_ln_sel_anim || ui_anims_active()) ? 12
+        int poll_ms = (g_ln_animating || g_ln_sel_anim || g_wp_scroll.anim || ui_anims_active()) ? 12
                     : (g_ln_open ? (g_kbd_rep_key ? 15 : g_cfg.fast_poll_ms) : g_cfg.fast_poll_ms);
         int np = nt_poll_ms();
         if (np < poll_ms) poll_ms = np;
@@ -2722,6 +2783,7 @@ int main(void) {
     cava_stop();
     pctl_stop();
     ipc_disconnect();
+    wp_free_all();
     ln_free_entries();
     ln_free_wp();
     if (g_xkb_state) xkb_state_unref(g_xkb_state);

@@ -97,6 +97,7 @@ typedef struct {
     double ln_sel_anim;
     double ln_cursor_blink;
     char ln_wallpaper[384];
+    char wall_dir[384];
 
     /* OSD & Notifications */
     bool dock_mode;
@@ -230,6 +231,7 @@ static void cfg_set_defaults(void) {
     g_cfg.ln_sel_anim = 0.11;
     g_cfg.ln_cursor_blink = 0.53;
     g_cfg.ln_wallpaper[0] = 0;
+    snprintf(g_cfg.wall_dir, sizeof(g_cfg.wall_dir), "/usr/share/wallpapers/Walls");
 
     g_cfg.dock_mode = true;
     g_cfg.notify_drain_bar = true;
@@ -390,6 +392,7 @@ static void cfg_apply_kv(const char *k, const char *v) {
     else if (!strcmp(k, "ln_sel_anim")) g_cfg.ln_sel_anim = cfg_clamp_d(atof(v), 0.01, 1.0);
     else if (!strcmp(k, "ln_cursor_blink")) g_cfg.ln_cursor_blink = cfg_clamp_d(atof(v), 0.1, 2.0);
     else if (!strcmp(k, "ln_wallpaper")) snprintf(g_cfg.ln_wallpaper, sizeof(g_cfg.ln_wallpaper), "%s", v);
+    else if (!strcmp(k, "wall_dir") && v[0]) snprintf(g_cfg.wall_dir, sizeof(g_cfg.wall_dir), "%s", v);
 
     /* OSD & Notifications */
     else if (!strcmp(k, "dock_mode")) g_cfg.dock_mode = cfg_parse_bool(v);

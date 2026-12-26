@@ -1,11 +1,18 @@
 #!/bin/sh
 STATE=/etc/fioren-power-profile
+WPSTATE=/etc/fioren-wallpaper
 
 if [ ! -e "$STATE" ]; then
     echo "balanced" > "$STATE"
 fi
 chgrp video "$STATE" 2>/dev/null || true
 chmod 664 "$STATE" 2>/dev/null || true
+
+if [ ! -e "$WPSTATE" ]; then
+    echo "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg" > "$WPSTATE"
+fi
+chgrp video "$WPSTATE" 2>/dev/null || true
+chmod 664 "$WPSTATE" 2>/dev/null || true
 
 for f in \
     /sys/devices/system/cpu/cpufreq/boost \
