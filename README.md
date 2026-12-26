@@ -95,6 +95,7 @@ Idempotent patcher targeting upstream Progressive (`85ff702`).
 - `etc/doas.conf`: `OpenDoas v6.8.2` (`--with-shadow --with-timestamp`, no PAM, `permit persist :wheel` plus `nopass` strictly for `/sbin/poweroff`, `/sbin/reboot`, and `/usr/local/sbin/fioren-suspend`).
 - `etc/nix/nix.conf` + `etc/profile.d/nix.sh`: single-user Nix (`build-users-group =`, `sandbox = false`, `filter-syscalls = true`, `max-jobs = 4`, `cores = 3`, `download-buffer-size = 134217728`, `auto-optimise-store = true`, `nix-command flakes`).
 - `etc/profile.d/wayland-apps.sh`: global native Wayland environment variables.
+- `etc/profile.d/zz-auto-progressive.sh`: auto-starts `start-progressive` on interactive non-root `tty1` login (sourced after `nix.sh` and `wayland-apps.sh`); drops back to shell if launch fails, logs out on clean exit, and leaves `tty2` as a plain shell.
 - `etc/local.d/vivobook-sysfs.start` + `etc/udev/rules.d/`: grants `video` group write access to backlight, `platform_profile`, AMD EPP, and CPU boost, and restores `/etc/fioren-power-profile` on boot.
 
 ## Layout
@@ -119,7 +120,7 @@ etc/
   fioren-bar/config.conf           Runtime config (105 keys, hot-reloaded)
   local.d/vivobook-sysfs.start     Boot sysfs permissions, profile and wallpaper state
   nix/nix.conf
-  profile.d/{nix,wayland-apps}.sh
+  profile.d/{nix,wayland-apps,zz-auto-progressive}.sh
   udev/rules.d/{50-amd-epp,90-backlight}.rules
 fioren-bar/                        C source (config.h, launcher.h, notify.h, control.h, power.h, palette.h, wallpaper.h, clipboard.h, Makefile)
 fonts/NotoSerif-SemiBoldItalic.ttf
