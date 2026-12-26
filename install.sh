@@ -130,7 +130,7 @@ if [ -n "$missing" ]; then
 fi
 
 opt_miss=""
-for o in seatd dbus-run-session playerctl cava pipewire wireplumber pipewire-pulse notify-send iw wpa_supplicant dhcpcd; do
+for o in seatd dbus-run-session playerctl cava pipewire wireplumber pipewire-pulse notify-send grim slurp wl-copy iw wpa_supplicant dhcpcd; do
     command -v "$o" >/dev/null 2>&1 || opt_miss="$opt_miss $o"
 done
 [ -n "$opt_miss" ] && echo "WARN: optional runtime tools not found:$opt_miss"
@@ -169,6 +169,7 @@ if [ -e "$TARGET/etc/init.d/local" ] && [ -d "$TARGET/etc/runlevels/default" ] &
 fi
 
 install -m 755 "$REPO/bin/start-progressive" "$TARGET/usr/local/bin/start-progressive"
+install -m 755 "$REPO/bin/fioren-shot"       "$TARGET/usr/local/bin/fioren-shot"
 install -m 755 "$REPO/bin/wl-run"            "$TARGET/usr/local/bin/wl-run"
 install -m 755 "$REPO/bin/wifi-tui"          "$TARGET/usr/local/sbin/wifi-tui"
 

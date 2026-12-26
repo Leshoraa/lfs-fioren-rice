@@ -225,7 +225,6 @@ monrules = [
 #   orbitspeed(+/-degrees) togglefullscreen focusmon sendmon chvt
 #   view(tag) tag(tag: move the focused window) cycletag(+1/-1)
 keys = [
-    ["MODKEY|SHIFT", "s", "togglemode", None],      # 2D <-> 3D
     ["MODKEY", "a", "detach", None],                # satellite -> planet; planet/star: dissolve its orbits
     ["MODKEY", "o", "togglestar", None],            # planet <-> star (individual orbits)
     ["MODKEY|SHIFT", "p", "toggleplanetary", None], # swap with the centre; again to swap back
@@ -241,6 +240,9 @@ keys = [
     ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],
     ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],
     ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],
+    ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],
+    ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],
+    ["NONE", "Print", "spawn", "fioren-shot area"],
     ["MODKEY", "q", "killclient", None],
     ["MODKEY|SHIFT", "q", "quit", None],
     ["MODKEY", "f", "togglefullscreen", None],
@@ -262,7 +264,6 @@ keys = [
     ["MODKEY", "j", "flyleft", None],
     ["MODKEY", "l", "flyright", None],
     ["MODKEY|CTRL", "w", "flyup", None],
-    ["MODKEY|CTRL", "s", "flydown", None],
     ["MODKEY|ALT", "Left", "rotateleft", None],
     ["MODKEY|ALT", "Right", "rotateright", None],
     ["MODKEY|ALT", "Up", "rotateup", None],

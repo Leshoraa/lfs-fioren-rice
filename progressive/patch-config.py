@@ -22,15 +22,30 @@ for old, new in repls:
         s = s.replace(old, new, 1)
         changed += 1
 
+for pat in (
+    r'^[ \t]*\["MODKEY\|SHIFT",[ \t]*"s",[ \t]*"togglemode",[ \t]*None\],.*\n',
+    r'^[ \t]*\["MODKEY\|CTRL",[ \t]*"s",[ \t]*"flydown",[ \t]*None\],.*\n',
+):
+    s2, n = re.subn(pat, "", s, flags=re.MULTILINE)
+    if n:
+        s = s2
+        changed += n
+
 anchor = '    ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],\n'
-for sig, line in [
-    ("RTMIN+1", '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'),
-    ("RTMIN+2", '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'),
-    ("RTMIN+3", '    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],\n'),
-]:
-    if sig not in s and anchor in s:
-        s = s.replace(anchor, anchor + line, 1)
-        changed += 1
+if anchor in s:
+    ins_at = anchor
+    for key, line in [
+        ("RTMIN+1", '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'),
+        ("RTMIN+2", '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'),
+        ("RTMIN+3", '    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],\n'),
+        ('["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"]', '    ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],\n'),
+        ('["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"]', '    ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],\n'),
+        ('["NONE", "Print", "spawn", "fioren-shot area"]', '    ["NONE", "Print", "spawn", "fioren-shot area"],\n'),
+    ]:
+        if key not in s:
+            s = s.replace(ins_at, ins_at + line, 1)
+            ins_at = line
+            changed += 1
 
 if 'autostart = [' in s and '"fioren-bar"' not in s:
     s2, n = re.subn(

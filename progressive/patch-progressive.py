@@ -24,7 +24,9 @@ def patch_file(root, rel, repls):
     p = os.path.join(root, rel)
     s = open(p, "r", encoding="utf-8").read()
     for old, new in repls:
-        if new in s:
+        if new and new in s:
+            continue
+        if not new and old not in s:
             continue
         assert old in s, f"[{rel}] anchor tidak ditemukan:\n{old[:200]}"
         s = s.replace(old, new, 1)
@@ -391,6 +393,14 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             'monrules = [\n    [None, 1.2, "WL_OUTPUT_TRANSFORM_NORMAL", -1, -1],\n]'
         ),
         (
+            '    ["MODKEY|SHIFT", "s", "togglemode", None],      # 2D <-> 3D\n',
+            ''
+        ),
+        (
+            '    ["MODKEY|CTRL", "s", "flydown", None],\n',
+            ''
+        ),
+        (
             '    ["MODKEY", "Return", "spawn", "foot"],\n'
             '    ["MODKEY", "d", "spawn", "wmenu-run"],',
             '    ["MODKEY|ALT", "m", "togglemode", None],\n'
@@ -401,7 +411,10 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],\n'
             '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'
             '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'
-            '    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],'
+            '    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],\n'
+            '    ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],\n'
+            '    ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],\n'
+            '    ["NONE", "Print", "spawn", "fioren-shot area"],'
         ),
         (
             '    ["MODKEY", "Up", "focusparent", None],\n'

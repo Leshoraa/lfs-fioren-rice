@@ -1,0 +1,57 @@
+#!/bin/sh
+# Minimal Wayland screenshot helper (grim + slurp + optional wl-copy/notify-send).
+set -eu
+
+MODE="${1:-area}"
+DIR="${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots"
+mkdir -p "$DIR"
+OUT="$DIR/shot_$(date +%Y%m%d_%H%M%S).png"
+
+notify() {
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -a "Shot" "$@" 2>/dev/null || true
+    fi
+}
+
+copy_img() {
+    if command -v wl-copy >/dev/null 2>&1; then
+        wl-copy --type image/png < "$1" 2>/dev/null || true
+    fi
+}
+
+if ! command -v grim >/dev/null 2>&1; then
+    notify -u critical "Screenshot failed" "grim not installed"
+    exit 1
+fi
+
+case "$MODE" in
+    area)
+        if ! command -v slurp >/dev/null 2>&1; then
+            notify -u critical "Screenshot failed" "slurp not installed"
+            exit 1
+        fi
+        GEOM="$(slurp 2>/dev/null || true)"
+        [ -n "$GEOM" ] || exit 0
+        grim -g "$GEOM" "$OUT"
+        ;;
+    timer5|timer)
+        notify -t 1500 "Screenshot in 5s" "Capturing fullscreen..."
+        sleep 5
+        grim "$OUT"
+        ;;
+    full)
+        grim "$OUT"
+        ;;
+    *)
+        echo "Usage: fioren-shot [area|timer5|full]" >&2
+        exit 1
+        ;;
+esac
+
+if [ -s "$OUT" ]; then
+    copy_img "$OUT"
+    notify "Screenshot saved" "$(basename "$OUT")"
+else
+    rm -f "$OUT"
+    exit 1
+fi

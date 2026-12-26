@@ -71,15 +71,18 @@ Idempotent patcher targeting upstream Progressive (`85ff702`).
 | `Super+Arrows` | Focus neighbor window by screen direction |
 | `Super+Shift+Arrows` | Resize focused window (`±50 px`) |
 | `Super+Ctrl+Left/Right` | Cycle workspaces |
-| `Super+Alt+M` | Toggle 2D / 3D mode |
+| `Super+Alt+M` | Toggle 2D / 3D mode (replaces upstream `Super+Shift+S`) |
 | `Super+Alt+D` | Detach / re-attach orbit (`toggleattach`) |
 | `Super+Alt+Return` | Promote selected window to orbit center (`makecenter`) |
+| `Super+Shift+S` / `Print` | Area screenshot (`fioren-shot area`) |
+| `Super+Ctrl+S` | 5s delayed fullscreen screenshot (`fioren-shot timer5`; removes upstream `flydown`) |
 | `Super+Left-Drag` | Move window (orbit-attach on contact) |
 | `Super+Alt+Left-Drag` | Pan canvas |
 | `Super+Alt+2fg Scroll` | Zoom in / out |
 
 ### System Helpers (`bin/`, `etc/`)
 - `bin/start-progressive`: `dbus-run-session` + `seatd` wrapper; starts `pipewire`, `wireplumber`, and `pipewire-pulse` if present and cleans them up on exit.
+- `bin/fioren-shot`: Wayland screenshot helper (`area`, `timer5`, `full`) over `grim`, `slurp`, optional `wl-copy`, and `notify-send`; saves to `${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots/`.
 - `bin/wifi-tui`: `curses` front-end over `iw`, `wpa_supplicant`, and `dhcpcd`.
 - `bin/wl-run`: launches Electron/Chromium apps with `--ozone-platform=wayland --no-sandbox` (kernel lacks `CONFIG_USER_NS`).
 - `etc/doas.conf`: `OpenDoas v6.8.2` (`--with-shadow --with-timestamp`, no PAM, `permit persist :wheel`).
@@ -98,6 +101,7 @@ assets/
   05-clipboard.png                 Clipboard gallery (3x2) and full preview states
   06-control.png                   Control Center and grouped notification stacks
 bin/
+  fioren-shot                      grim/slurp screenshot helper
   start-progressive                Wayland + PipeWire session wrapper
   wifi-tui                         curses WiFi manager
   wl-run                           Wayland --no-sandbox launcher helper
@@ -126,7 +130,7 @@ snapshot-from-ssd.sh               Read-only pull of live configs from SSD
 - **Host**: `git`, `python3` (plus `curl` when using `--with-doas` / `--with-nix`).
 - **LFS build/dev**: `cc`, `make`, `pkg-config`, `wayland-scanner`, `python3`, `tic` (`ncurses`), `wlroots-0.20`, `scenefx-0.5`, `wayland-server`, `wayland-client`, `wayland-cursor`, `xkbcommon`, `libinput`, `pixman-1`, `libdrm`, `cairo`, `pangocairo`, `pango`, `gobject-2.0`, `gio-2.0`, `alsa`, `fontconfig`, `freetype2`, `harfbuzz`, `libpng`, `zlib`.
 - **Runtime**: `seatd`, `dbus-run-session` (`dbus`), and JetBrainsMono Nerd Font (for crisp icons).
-- **Optional runtime**: `playerctl`, `cava`, `pipewire`, `wireplumber`, `pipewire-pulse`, `notify-send`, `iw`, `wpa_supplicant`, `dhcpcd`.
+- **Optional runtime**: `playerctl`, `cava`, `pipewire`, `wireplumber`, `pipewire-pulse`, `notify-send`, `grim`, `slurp`, `wl-clipboard` (`wl-copy`), `iw`, `wpa_supplicant`, `dhcpcd`.
 
 ## Usage
 
