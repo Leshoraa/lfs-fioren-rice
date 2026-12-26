@@ -56,6 +56,7 @@ typedef enum {
     HIT_CLOCK,
     HIT_WS,
     HIT_SOUND,
+    HIT_MIC,
     HIT_MEDIA,
     HIT_NET,
     HIT_BAT,
@@ -91,6 +92,9 @@ typedef struct {
 typedef struct {
     bool muted;
     int vol;        /* 0..100 if available, -1 if no audio backend */
+    bool mic_present;
+    bool mic_muted;
+    int mic_vol;    /* 0..100 if available, -1 if no capture control */
 } SoundState;
 
 typedef struct {
@@ -173,6 +177,7 @@ typedef struct {
 
 static AnimScalar g_ws_act[MAX_TAGS];
 static AnimScalar g_ws_hov[MAX_TAGS];
+static AnimScalar g_snd_anim = {0};
 static AnimScalar g_net_anim = {0};
 static AnimScalar g_bat_anim = {0};
 
@@ -221,7 +226,7 @@ static Color lerp_color(Color a, Color b, double t) {
 }
 
 static bool ui_anims_active(void) {
-    if (g_net_anim.anim || g_bat_anim.anim) return true;
+    if (g_snd_anim.anim || g_net_anim.anim || g_bat_anim.anim) return true;
     for (int i = 0; i < MAX_TAGS; i++)
         if (g_ws_act[i].anim || g_ws_hov[i].anim) return true;
     return false;
@@ -229,6 +234,7 @@ static bool ui_anims_active(void) {
 
 static bool ui_anims_tick(void) {
     bool ch = false;
+    ch |= anim_tick(&g_snd_anim);
     ch |= anim_tick(&g_net_anim);
     ch |= anim_tick(&g_bat_anim);
     for (int i = 0; i < MAX_TAGS; i++) {
@@ -244,12 +250,14 @@ static bool g_sound_hover = false;
 static bool g_net_hover = false;
 static bool g_bat_hover = false;
 static double g_scroll_acc_vol = 0.0;
+static double g_scroll_acc_mic = 0.0;
 static double g_scroll_acc_bl = 0.0;
 static bool g_clock_alt = false;
 static bool g_dirty = true;
 
 /* Forward declarations for notify.h (included after g_frac_listener) */
 static void osd_show_volume(int vol, bool muted);
+static void osd_show_mic(int vol, bool muted);
 static void osd_show_brightness(int pct);
 static void osd_show_profile(const char *prof);
 static bool nt_is_toast_surface(struct wl_surface *surf);
@@ -277,7 +285,7 @@ static time_t g_ipc_retry_at = 0;
 /* Bar data */
 static TagInfo g_tags[MAX_TAGS];
 static int g_num_tags = 5;
-static SoundState g_sound = { .muted = false, .vol = -1 };
+static SoundState g_sound = { .muted = false, .vol = -1, .mic_present = false, .mic_muted = false, .mic_vol = -1 };
 static MediaState g_media;
 static bool g_media_hover = false;
 static int g_cava_bars[CAVA_BARS];
@@ -773,6 +781,7 @@ static void update_net(void) {
 
 static snd_mixer_t *g_alsa_mx = NULL;
 static snd_mixer_elem_t *g_alsa_elem = NULL;
+static snd_mixer_elem_t *g_alsa_cap_elem = NULL;
 static time_t g_alsa_retry_at = 0;
 
 static void alsa_close(void) {
@@ -780,6 +789,7 @@ static void alsa_close(void) {
         snd_mixer_close(g_alsa_mx);
         g_alsa_mx = NULL;
         g_alsa_elem = NULL;
+        g_alsa_cap_elem = NULL;
     }
 }
 
@@ -807,6 +817,27 @@ static bool alsa_read_state(void) {
     if (g_sound.vol < 0) g_sound.vol = 0;
     if (g_sound.vol > 100) g_sound.vol = 100;
     g_sound.muted = has_sw ? (sw == 0) : (g_sound.vol == 0);
+
+    if (g_alsa_cap_elem) {
+        long cmin = 0, cmax = 100, ccur = 0;
+        bool has_cv = snd_mixer_selem_has_capture_volume(g_alsa_cap_elem);
+        bool has_cs = snd_mixer_selem_has_capture_switch(g_alsa_cap_elem);
+        int csw = 1;
+        if (has_cv) {
+            snd_mixer_selem_get_capture_volume_range(g_alsa_cap_elem, &cmin, &cmax);
+            if (snd_mixer_selem_get_capture_volume(g_alsa_cap_elem, SND_MIXER_SCHN_FRONT_LEFT, &ccur) == 0 && cmax > cmin) {
+                g_sound.mic_vol = (int)lround((double)(ccur - cmin) * 100.0 / (double)(cmax - cmin));
+                if (g_sound.mic_vol < 0) g_sound.mic_vol = 0;
+                if (g_sound.mic_vol > 100) g_sound.mic_vol = 100;
+            }
+        }
+        if (has_cs)
+            snd_mixer_selem_get_capture_switch(g_alsa_cap_elem, SND_MIXER_SCHN_FRONT_LEFT, &csw);
+        g_sound.mic_muted = has_cs ? (csw == 0) : (g_sound.mic_vol == 0);
+        g_sound.mic_present = (has_cv || has_cs);
+    } else {
+        g_sound.mic_present = false;
+    }
     return true;
 }
 
@@ -816,6 +847,7 @@ static bool alsa_open(void) {
     if (now < g_alsa_retry_at) return false;
 
     const char *names[] = { "Master", "Speaker", "PCM", NULL };
+    const char *cap_names[] = { "Capture", "Mic", "Internal Mic", NULL };
     for (int card = 0; card < 6; card++) {
         char idp[64], cid[64] = "";
         snprintf(idp, sizeof(idp), "/proc/asound/card%d/id", card);
@@ -848,8 +880,18 @@ static bool alsa_open(void) {
             snd_mixer_close(mx);
             continue;
         }
+        snd_mixer_elem_t *celem = NULL;
+        for (int i = 0; cap_names[i]; i++) {
+            snd_mixer_selem_id_set_index(sid, 0);
+            snd_mixer_selem_id_set_name(sid, cap_names[i]);
+            celem = snd_mixer_find_selem(mx, sid);
+            if (celem && (snd_mixer_selem_has_capture_volume(celem) || snd_mixer_selem_has_capture_switch(celem)))
+                break;
+            celem = NULL;
+        }
         g_alsa_mx = mx;
         g_alsa_elem = elem;
+        g_alsa_cap_elem = celem;
         alsa_read_state();
         return true;
     }
@@ -868,8 +910,8 @@ static int alsa_fill_pollfds(struct pollfd *dst, int cap) {
 
 static void alsa_handle_events(void) {
     if (!g_alsa_mx) return;
-    int old_vol = g_sound.vol;
-    bool old_muted = g_sound.muted;
+    int old_vol = g_sound.vol, old_mv = g_sound.mic_vol;
+    bool old_muted = g_sound.muted, old_mm = g_sound.mic_muted;
     if (snd_mixer_handle_events(g_alsa_mx) < 0 || !alsa_read_state()) {
         alsa_close();
         g_alsa_retry_at = time(NULL) + 2;
@@ -878,6 +920,9 @@ static void alsa_handle_events(void) {
     if (g_sound.vol != old_vol || g_sound.muted != old_muted) {
         g_dirty = true;
         osd_show_volume(g_sound.vol, g_sound.muted);
+    } else if (g_sound.mic_present && (g_sound.mic_vol != old_mv || g_sound.mic_muted != old_mm)) {
+        if (g_sound_hover) g_dirty = true;
+        osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
     }
 }
 
@@ -935,6 +980,53 @@ static void adjust_sound_vol(int delta_pct) {
     } else if (access("/usr/bin/wpctl", X_OK) == 0) {
         char cmd[96];
         snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%%s",
+                 delta_pct < 0 ? -delta_pct : delta_pct, delta_pct < 0 ? "-" : "+");
+        spawn_cmd(cmd);
+    }
+}
+
+static void toggle_mic_mute(void) {
+    if (alsa_open() && g_alsa_cap_elem && snd_mixer_selem_has_capture_switch(g_alsa_cap_elem)) {
+        int sw = 1;
+        snd_mixer_selem_get_capture_switch(g_alsa_cap_elem, SND_MIXER_SCHN_FRONT_LEFT, &sw);
+        sw = !sw;
+        snd_mixer_selem_set_capture_switch_all(g_alsa_cap_elem, sw);
+        alsa_read_state();
+        g_dirty = true;
+        osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
+    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
+        spawn_cmd("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle");
+        g_sound.mic_muted = !g_sound.mic_muted;
+        g_dirty = true;
+        osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
+    }
+}
+
+static void adjust_mic_vol(int delta_pct) {
+    if (alsa_open() && g_alsa_cap_elem && snd_mixer_selem_has_capture_volume(g_alsa_cap_elem)) {
+        long vmin = 0, vmax = 100, vcur = 0;
+        snd_mixer_selem_get_capture_volume_range(g_alsa_cap_elem, &vmin, &vmax);
+        snd_mixer_selem_get_capture_volume(g_alsa_cap_elem, SND_MIXER_SCHN_FRONT_LEFT, &vcur);
+        int sw = 1;
+        bool has_sw = snd_mixer_selem_has_capture_switch(g_alsa_cap_elem);
+        if (has_sw)
+            snd_mixer_selem_get_capture_switch(g_alsa_cap_elem, SND_MIXER_SCHN_FRONT_LEFT, &sw);
+        if (vmax > vmin) {
+            long step = (long)llround((double)(vmax - vmin) * (double)delta_pct / 100.0);
+            if (step == 0) step = delta_pct > 0 ? 1 : -1;
+            long nv = vcur + step;
+            if (nv < vmin) nv = vmin;
+            if (nv > vmax) nv = vmax;
+            snd_mixer_selem_set_capture_volume_all(g_alsa_cap_elem, nv);
+            if (delta_pct > 0 && has_sw && !sw)
+                snd_mixer_selem_set_capture_switch_all(g_alsa_cap_elem, 1);
+        }
+        alsa_read_state();
+        g_dirty = true;
+        osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
+    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
+        char cmd[96];
+        snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SOURCE@ %d%%%s",
                  delta_pct < 0 ? -delta_pct : delta_pct, delta_pct < 0 ? "-" : "+");
         spawn_cmd(cmd);
     }
@@ -1708,8 +1800,34 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             media_txt_w += g_cfg.media_cava_gap + cava_w;
     }
 
+    double snd_e = g_media.active ? 0.0 : ease_out_cubic(g_snd_anim.cur);
     double net_e = ease_out_cubic(g_net_anim.cur);
     double bat_e = ease_out_cubic(g_bat_anim.cur);
+
+    char vol_txt[16] = "", mic_txt[24] = "";
+    int vol_dw = 0, mic_dw = 0;
+    PangoLayout *l_vol_d = NULL, *l_mic_d = NULL;
+    if (snd_e > 0.001) {
+        if (g_sound.muted)
+            snprintf(vol_txt, sizeof(vol_txt), "\U000f0e08");
+        else if (g_sound.vol >= 0)
+            snprintf(vol_txt, sizeof(vol_txt), "%d", g_sound.vol);
+        if (vol_txt[0])
+            l_vol_d = make_layout(cr, vol_txt, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.drawer_font_px, &vol_dw, NULL);
+        if (g_sound.mic_present) {
+            if (g_sound.mic_muted)
+                snprintf(mic_txt, sizeof(mic_txt), "\uf131");
+            else if (g_sound.mic_vol >= 0)
+                snprintf(mic_txt, sizeof(mic_txt), "\uf130 %d", g_sound.mic_vol);
+            else
+                snprintf(mic_txt, sizeof(mic_txt), "\uf130");
+            l_mic_d = make_layout(cr, mic_txt, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.drawer_font_px, &mic_dw, NULL);
+        }
+    }
+    double snd_drawer_full = 0.0;
+    if (l_vol_d) snd_drawer_full += g_cfg.drawer_val_gap + vol_dw;
+    if (l_mic_d) snd_drawer_full += g_cfg.drawer_gap + mic_dw;
+    double snd_mod_w = snd_w + snd_drawer_full * snd_e;
 
     PangoLayout *l_net = make_layout(cr, net_ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.icon_font_px, &net_w, NULL);
     PangoLayout *l_net_d = (net_e > 0.001) ? make_layout(cr, g_net.speed, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.drawer_font_px, &net_dw, NULL) : NULL;
@@ -1754,7 +1872,7 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
                      + g_cfg.sep_gap_l + g_cfg.sep_w + g_cfg.sep_gap_r
                      + ws_total_w
                      + g_cfg.sep_gap_l + g_cfg.sep_w + g_cfg.sep2_gap_r
-                     + snd_w
+                     + snd_mod_w
                      + media_tail_w
                      + net_mod_w;
     if (g_bat.present)
@@ -1848,11 +1966,32 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
         cairo_fill(cr);
         x += g_cfg.sep_w + g_cfg.sep2_gap_r;
 
-        /* Sound icon */
-        if (g_nhits < 64)
-            g_hits[g_nhits++] = (HitBox){ x - 4.0, 0, snd_w + 8.0, hdr_h, HIT_SOUND, 0 };
+        /* Sound icon + slide-open volume/mic drawer when idle */
+        double sx0 = x;
         draw_layout_left_vcenter(cr, l_snd, x, cy, (g_sound_hover || g_media_hover) ? g_pal.color12 : g_pal.fg);
-        x += snd_w;
+        if (!g_media.active && snd_e > 0.001) {
+            Color dc = with_alpha(g_pal.fg, 0.78 * snd_e);
+            double dx = sx0 + snd_w;
+            cairo_save(cr);
+            cairo_rectangle(cr, sx0 + snd_w, 0, snd_drawer_full * snd_e, hdr_h);
+            cairo_clip(cr);
+            if (l_vol_d) {
+                dx += g_cfg.drawer_val_gap;
+                draw_layout_left_vcenter(cr, l_vol_d, dx, cy, dc);
+                dx += vol_dw;
+            }
+            if (l_mic_d) {
+                dx += g_cfg.drawer_gap;
+                if (snd_e > 0.35 && g_nhits < MAX_HITS)
+                    g_hits[g_nhits++] = (HitBox){ dx - 3.0, 0, mic_dw + 6.0, hdr_h, HIT_MIC, 0 };
+                draw_layout_left_vcenter(cr, l_mic_d, dx, cy, g_sound.mic_muted ? with_alpha(g_pal.secondary, snd_e) : dc);
+                dx += mic_dw;
+            }
+            cairo_restore(cr);
+        }
+        if (g_nhits < MAX_HITS)
+            g_hits[g_nhits++] = (HitBox){ sx0 - 4.0, 0, snd_mod_w + 8.0, hdr_h, HIT_SOUND, 0 };
+        x += snd_mod_w;
 
         if (g_media.active) {
             double mx0 = x;
@@ -1991,6 +2130,8 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     if (l_art) g_object_unref(l_art);
     if (l_dash) g_object_unref(l_dash);
     if (l_ttl) g_object_unref(l_ttl);
+    if (l_vol_d) g_object_unref(l_vol_d);
+    if (l_mic_d) g_object_unref(l_mic_d);
     if (l_net_d) g_object_unref(l_net_d);
     if (l_bat) g_object_unref(l_bat);
     if (l_bat_d) g_object_unref(l_bat_d);
@@ -2070,7 +2211,7 @@ static HitBox *find_hit(double x, double y) {
 static void update_hover(void) {
     HitBox *h = (g_ptr_x >= 0 && g_ptr_y >= 0) ? find_hit(g_ptr_x, g_ptr_y) : NULL;
     int new_ws = (h && h->kind == HIT_WS) ? h->arg - 1 : -1;
-    bool new_snd = (h && h->kind == HIT_SOUND);
+    bool new_snd = (h && (h->kind == HIT_SOUND || h->kind == HIT_MIC));
     bool new_med = (h && h->kind == HIT_MEDIA);
     bool new_net = (h && h->kind == HIT_NET);
     bool new_bat = (h && (h->kind == HIT_BAT || h->kind == HIT_BL || h->kind == HIT_PROFILE));
@@ -2079,6 +2220,12 @@ static void update_hover(void) {
         for (int i = 0; i < MAX_TAGS; i++)
             anim_set_target_dur(&g_ws_hov[i], i == new_ws ? 1.0 : 0.0,
                                 i == new_ws ? g_cfg.ws_anim_open : g_cfg.ws_anim_close);
+        g_dirty = true;
+    }
+    if (new_snd != g_sound_hover) {
+        g_sound_hover = new_snd;
+        anim_set_target_dur(&g_snd_anim, (new_snd && !g_media.active) ? 1.0 : 0.0,
+                            new_snd ? g_cfg.drawer_anim_open : g_cfg.drawer_anim_close);
         g_dirty = true;
     }
     if (new_net != g_net_hover) {
@@ -2093,8 +2240,7 @@ static void update_hover(void) {
                             new_bat ? g_cfg.drawer_anim_open : g_cfg.drawer_anim_close);
         g_dirty = true;
     }
-    if (new_snd != g_sound_hover || new_med != g_media_hover) {
-        g_sound_hover = new_snd;
+    if (new_med != g_media_hover) {
         g_media_hover = new_med;
         g_dirty = true;
     }
@@ -2158,6 +2304,8 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             ipc_send_cmd(cmd);
         } else if (h->kind == HIT_SOUND) {
             toggle_sound_mute();
+        } else if (h->kind == HIT_MIC) {
+            toggle_mic_mute();
         } else if (h->kind == HIT_MEDIA) {
             toggle_media_playpause();
         } else if (h->kind == HIT_NET) {
@@ -2203,6 +2351,13 @@ static void ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t
             int steps = (int)(g_scroll_acc_vol / g_cfg.scroll_threshold);
             g_scroll_acc_vol -= steps * g_cfg.scroll_threshold;
             adjust_sound_vol(steps > 0 ? -g_cfg.vol_step_pct : g_cfg.vol_step_pct);
+        }
+    } else if (h->kind == HIT_MIC) {
+        g_scroll_acc_mic += v;
+        if (fabs(g_scroll_acc_mic) >= g_cfg.scroll_threshold) {
+            int steps = (int)(g_scroll_acc_mic / g_cfg.scroll_threshold);
+            g_scroll_acc_mic -= steps * g_cfg.scroll_threshold;
+            adjust_mic_vol(steps > 0 ? -g_cfg.vol_step_pct : g_cfg.vol_step_pct);
         }
     } else if (h->kind == HIT_BL) {
         g_scroll_acc_bl += v;

@@ -30,7 +30,7 @@ Pure C client over `wlr-layer-shell`, `viewporter`, `fractional-scale-v1`, Cairo
 |---|---|---|
 | Config | `/etc/fioren-bar/config.conf` (optional `~/.config/fioren-bar/config.conf` override) | 98 keys; `stat()` mtime hot-reload every 500 ms or immediate on `SIGUSR2` |
 | Workspaces | Progressive PIPC/1 `watch tag` socket | Event-driven, alphabetical `A..E+`, click/scroll to switch |
-| Audio | Persistent `snd_mixer_t` via `snd_mixer_poll_descriptors()` | `< 1 ms`; skips `acp`/HDMI, unmutes `Speaker`/`Headphone` |
+| Audio | Persistent `snd_mixer_t` via `snd_mixer_poll_descriptors()` | `< 1 ms`; `Master` + `Capture` hover drawer (`vol` / `mic`), click to mute, scroll ±5%, skips `acp`/HDMI |
 | Backlight & Profile | Cached `max_brightness` + `/sys/firmware/acpi/platform_profile` | 80 ms sysfs poll; profile persisted in `/etc/fioren-power-profile` |
 | Network, Battery, Temp, Weather | `/proc/net/{wireless,dev}`, `/sys/class/power_supply`, `hwmon`, async Open-Meteo | 2 s poll (30 min weather cache) |
 | Media & Visualizer | `playerctl -F` pipe; on-demand `cava` child | `cava` runs only while `Playing`, killed on pause/stop |

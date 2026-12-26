@@ -9,6 +9,7 @@
 typedef enum {
     OSD_NONE = 0,
     OSD_VOLUME,
+    OSD_MIC,
     OSD_BRIGHTNESS,
     OSD_PROFILE,
 } OsdKind;
@@ -236,6 +237,14 @@ static void osd_show_volume(int vol, bool muted) {
     if (muted) snprintf(lbl, sizeof(lbl), "Mute");
     else snprintf(lbl, sizeof(lbl), "%d%%", vol);
     osd_show(OSD_VOLUME, ico, muted ? 0 : vol, muted, lbl);
+}
+
+static void osd_show_mic(int vol, bool muted) {
+    const char *ico = muted ? "\uf131" : "\uf130";
+    char lbl[24];
+    if (muted) snprintf(lbl, sizeof(lbl), "Mute");
+    else snprintf(lbl, sizeof(lbl), "%d%%", vol);
+    osd_show(OSD_MIC, ico, muted ? 0 : vol, muted, lbl);
 }
 
 static void osd_show_brightness(int pct) {
@@ -515,6 +524,7 @@ static bool nt_has_critical_toast(void) {
 static const char *nt_osd_title(void) {
     switch (g_osd.kind) {
         case OSD_VOLUME: return g_osd.muted ? "Muted" : "Volume";
+        case OSD_MIC: return g_osd.muted ? "Mic Muted" : "Mic";
         case OSD_BRIGHTNESS: return "Brightness";
         case OSD_PROFILE: return "Profile";
         default: return "";
