@@ -7,7 +7,12 @@
 #define TOAST_MAX_CAP 8
 
 typedef struct {
-    /* Colors */
+    /* Colors & dynamic wallpaper palette */
+    bool auto_palette;
+    double palette_saturation;
+    char palette_export_underterm[256];
+    char palette_export_css[256];
+
     Color bg;
     Color fg;
     Color color0;
@@ -141,6 +146,11 @@ static int g_cava_fps_cur = 20;
 
 static void cfg_set_defaults(void) {
     memset(&g_cfg, 0, sizeof(g_cfg));
+
+    g_cfg.auto_palette = true;
+    g_cfg.palette_saturation = 1.0;
+    snprintf(g_cfg.palette_export_underterm, sizeof(g_cfg.palette_export_underterm), "/tmp/fioren-theme/colors");
+    snprintf(g_cfg.palette_export_css, sizeof(g_cfg.palette_export_css), "/tmp/fioren-theme/colors-waybar.css");
 
     g_cfg.bg = hex_color("#0B0B0C", 1.0);
     g_cfg.fg = hex_color("#DBDCDE", 1.0);
@@ -289,8 +299,12 @@ static bool cfg_parse_bool(const char *v) {
 }
 
 static void cfg_apply_kv(const char *k, const char *v) {
-    /* Colors */
-    if (!strcmp(k, "bg") || !strcmp(k, "background")) g_cfg.bg = hex_color(v, 1.0);
+    /* Colors & dynamic wallpaper palette */
+    if (!strcmp(k, "auto_palette")) g_cfg.auto_palette = cfg_parse_bool(v);
+    else if (!strcmp(k, "palette_saturation")) g_cfg.palette_saturation = cfg_clamp_d(atof(v), 0.0, 1.5);
+    else if (!strcmp(k, "palette_export_underterm")) snprintf(g_cfg.palette_export_underterm, sizeof(g_cfg.palette_export_underterm), "%s", v);
+    else if (!strcmp(k, "palette_export_css")) snprintf(g_cfg.palette_export_css, sizeof(g_cfg.palette_export_css), "%s", v);
+    else if (!strcmp(k, "bg") || !strcmp(k, "background")) g_cfg.bg = hex_color(v, 1.0);
     else if (!strcmp(k, "fg") || !strcmp(k, "foreground")) g_cfg.fg = hex_color(v, 1.0);
     else if (!strcmp(k, "color0")) g_cfg.color0 = hex_color(v, 1.0);
     else if (!strcmp(k, "color1")) g_cfg.color1 = hex_color(v, 1.0);

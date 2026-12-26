@@ -8,6 +8,9 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
 fi
 export XDG_SESSION_TYPE=wayland
 export LIBSEAT_BACKEND=seatd
+export UNDERTERM_COLORS=/tmp/fioren-theme/colors
+mkdir -p /tmp/fioren-theme
+[ -e "$UNDERTERM_COLORS" ] || : > "$UNDERTERM_COLORS"
 
 exec dbus-run-session sh -c '
     PWS=""

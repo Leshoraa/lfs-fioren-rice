@@ -28,7 +28,8 @@ Pure C client over `wlr-layer-shell`, `viewporter`, `fractional-scale-v1`, Cairo
 
 | Subsystem | Mechanism | Latency / Behavior |
 |---|---|---|
-| Config | `/etc/fioren-bar/config.conf` (optional `~/.config/fioren-bar/config.conf` override) | 98 keys; `stat()` mtime hot-reload every 500 ms or immediate on `SIGUSR2` |
+| Config | `/etc/fioren-bar/config.conf` (optional `~/.config/fioren-bar/config.conf` override) | 102 keys; `stat()` mtime hot-reload every 500 ms or immediate on `SIGUSR2` |
+| Dynamic Palette | Built-in `palette.h` (salience dark extraction via `stb_image.h`) | Watches `rootimage` in `/etc/progressive/config.py`; updates bar + exports `/tmp/fioren-theme/colors` (`$UNDERTERM_COLORS` live `inotify` reload) and `colors-waybar.css` |
 | Workspaces | Progressive PIPC/1 `watch tag` socket | Event-driven, alphabetical `A..E+`, click/scroll to switch |
 | Audio | Persistent `snd_mixer_t` via `snd_mixer_poll_descriptors()` | `< 1 ms`; `Master` + `Capture` hover drawer (`vol` / `mic`), click to mute, scroll ±5%, skips `acp`/HDMI |
 | Backlight & Profile | Cached `max_brightness` + `/sys/firmware/acpi/platform_profile` | 80 ms sysfs poll; profile persisted in `/etc/fioren-power-profile` |
@@ -81,12 +82,12 @@ bin/
   wl-run                           Wayland --no-sandbox launcher helper
 etc/
   doas.conf
-  fioren-bar/config.conf           Runtime config (98 keys, hot-reloaded)
+  fioren-bar/config.conf           Runtime config (102 keys, hot-reloaded)
   local.d/vivobook-sysfs.start     Boot sysfs permissions and profile restore
   nix/nix.conf
   profile.d/{nix,wayland-apps}.sh
   udev/rules.d/{50-amd-epp,90-backlight}.rules
-fioren-bar/                        C source (config.h, launcher.h, notify.h, Makefile)
+fioren-bar/                        C source (config.h, launcher.h, notify.h, palette.h, Makefile)
 fonts/NotoSerif-SemiBoldItalic.ttf
 progressive/
   patch-config.py                  Idempotent /etc/progressive/config.py patcher

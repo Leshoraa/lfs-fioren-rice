@@ -371,8 +371,11 @@ static void load_palette_file(const char *path, Color *bg, Color *fg, Color *c0,
 
 #include "config.h"
 
+static void pal_refresh(void);
+static bool pal_sources_changed(void);
 static void load_palette(void) {
     cfg_load_all();
+    pal_refresh();
 }
 
 static void spawn_cmd(const char *cmd) {
@@ -1647,6 +1650,7 @@ static void draw_layout_left_vcenter(cairo_t *cr, PangoLayout *l, double x, doub
 }
 
 #include "launcher.h"
+#include "palette.h"
 
 static const char *net_icon(void) {
     static const char *wifi_icons[5] = {
@@ -2567,14 +2571,15 @@ int main(void) {
         double now_mono = anim_now_sec();
         if (now_mono - last_cfg >= 0.5) {
             last_cfg = now_mono;
-            if (cfg_files_changed()) g_reload = 1;
+            if (cfg_files_changed() || pal_sources_changed()) g_reload = 1;
         }
         if (g_reload) {
             g_reload = 0;
             int old_bh = g_cfg.bar_height, old_mt = g_cfg.margin_top, old_mlr = g_cfg.margin_lr;
             int old_fps = g_cfg.cava_fps;
-            char old_wp[384];
+            char old_wp[384], old_src_wp[384];
             snprintf(old_wp, sizeof(old_wp), "%s", g_cfg.ln_wallpaper);
+            snprintf(old_src_wp, sizeof(old_src_wp), "%s", g_pal_watch.wp_path);
             load_palette();
             if (g_layer && (old_mt != g_cfg.margin_top || old_mlr != g_cfg.margin_lr))
                 zwlr_layer_surface_v1_set_margin(g_layer, g_cfg.margin_top, g_cfg.margin_lr, 0, g_cfg.margin_lr);
@@ -2583,7 +2588,7 @@ int main(void) {
                 zwlr_layer_surface_v1_set_exclusive_zone(g_layer, g_cfg.bar_height);
             }
             if (old_fps != g_cfg.cava_fps && g_cava_fd >= 0) cava_stop();
-            if (strcmp(old_wp, g_cfg.ln_wallpaper) != 0) ln_free_wp();
+            if (strcmp(old_wp, g_cfg.ln_wallpaper) != 0 || strcmp(old_src_wp, g_pal_watch.wp_path) != 0) ln_free_wp();
             nt_apply_config_geom();
             g_dirty = true;
         }
