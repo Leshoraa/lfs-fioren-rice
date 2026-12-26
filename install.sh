@@ -172,6 +172,7 @@ install -m 755 "$REPO/bin/start-progressive" "$TARGET/usr/local/bin/start-progre
 install -m 755 "$REPO/bin/fioren-shot"       "$TARGET/usr/local/bin/fioren-shot"
 install -m 755 "$REPO/bin/wl-run"            "$TARGET/usr/local/bin/wl-run"
 install -m 755 "$REPO/bin/wifi-tui"          "$TARGET/usr/local/sbin/wifi-tui"
+install -m 755 "$REPO/bin/fioren-suspend"    "$TARGET/usr/local/sbin/fioren-suspend"
 
 # 3. Fonts & wallpapers
 echo "=== [3/8] Installing font & wallpapers ==="
@@ -233,8 +234,8 @@ fi
 echo "=== [6/8] Building & installing fioren-bar ==="
 rm -rf "$BAR_WORK"
 mkdir -p "$BAR_WORK"
-cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$BAR_WORK/"
-cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$TARGET/usr/src/fioren-bar/"
+cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$BAR_WORK/"
+cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$TARGET/usr/src/fioren-bar/"
 chroot "$TARGET" /bin/bash -c '
 set -euo pipefail
 cd /tmp/fioren-bar-build

@@ -31,6 +31,11 @@ Triggered exclusively via `Super+N` (`pkill -RTMIN+3 -x fioren-bar`, no tab insi
 
 ![Control Center](assets/06-control.png)
 
+### Power Menu (`power.h`)
+Triggered via `Alt+P` (`pkill -RTMIN+4 -x fioren-bar`). Bar-docked horizontal strip (`396x124 px` body) with live wallpaper-accent solid active fill (`g_pal.color12`), `/proc/uptime` + battery status, quick keys (`s` Suspend, `e` Logout, `r` Reboot, `p` Poweroff), and inline confirmation for `Logout`, `Reboot`, and `Poweroff`. Uses passwordless scoped `doas` rules (`/sbin/poweroff`, `/sbin/reboot`, `/usr/local/sbin/fioren-suspend` with empty `args`) and falls back to `underterm -e su -c`.
+
+![Power Menu](assets/07-power.png)
+
 ### Bar-Docked OSD & Notifications (`notify.h`)
 `dock_mode = true` renders volume/mute, brightness, and power profile sliders plus `org.freedesktop.Notifications` toasts inside the bar capsule with timeout drain bars and left-click dismissal. Setting `dock_mode = false` switches to detached overlay surfaces without rebuilding.
 
@@ -67,6 +72,7 @@ Idempotent patcher targeting upstream Progressive (`85ff702`).
 | `Super+Alt+W` | Toggle `Walls` filmstrip selector (`pkill -RTMIN+1 -x fioren-bar`) |
 | `Super+V` | Toggle `Clip` clipboard history gallery (`pkill -RTMIN+2 -x fioren-bar`) |
 | `Super+N` | Toggle Control Center & grouped notifications (`pkill -RTMIN+3 -x fioren-bar`) |
+| `Alt+P` | Toggle Power Menu (`pkill -RTMIN+4 -x fioren-bar`) |
 | `Super+Return` | Fit camera to selected window (`world_fly_to_window`) |
 | `Super+Arrows` | Focus neighbor window by screen direction |
 | `Super+Shift+Arrows` | Resize focused window (`±50 px`) |
@@ -85,7 +91,8 @@ Idempotent patcher targeting upstream Progressive (`85ff702`).
 - `bin/fioren-shot`: Wayland screenshot helper (`area`, `timer5`, `full`) over `grim`, `slurp`, optional `wl-copy`, and `notify-send`; saves to `${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots/`.
 - `bin/wifi-tui`: `curses` front-end over `iw`, `wpa_supplicant`, and `dhcpcd`.
 - `bin/wl-run`: launches Electron/Chromium apps with `--ozone-platform=wayland --no-sandbox` (kernel lacks `CONFIG_USER_NS`).
-- `etc/doas.conf`: `OpenDoas v6.8.2` (`--with-shadow --with-timestamp`, no PAM, `permit persist :wheel`).
+- `bin/fioren-suspend`: root-owned `sync && echo mem > /sys/power/state` helper invoked via passwordless `doas` (`args` locked empty).
+- `etc/doas.conf`: `OpenDoas v6.8.2` (`--with-shadow --with-timestamp`, no PAM, `permit persist :wheel` plus `nopass` strictly for `/sbin/poweroff`, `/sbin/reboot`, and `/usr/local/sbin/fioren-suspend`).
 - `etc/nix/nix.conf` + `etc/profile.d/nix.sh`: single-user Nix (`build-users-group =`, `sandbox = false`, `filter-syscalls = true`, `max-jobs = 4`, `cores = 3`, `download-buffer-size = 134217728`, `auto-optimise-store = true`, `nix-command flakes`).
 - `etc/profile.d/wayland-apps.sh`: global native Wayland environment variables.
 - `etc/local.d/vivobook-sysfs.start` + `etc/udev/rules.d/`: grants `video` group write access to backlight, `platform_profile`, AMD EPP, and CPU boost, and restores `/etc/fioren-power-profile` on boot.
@@ -100,8 +107,10 @@ assets/
   04-walls.png                     Walls filmstrip and dynamic palette states
   05-clipboard.png                 Clipboard gallery (3x2) and full preview states
   06-control.png                   Control Center and grouped notification stacks
+  07-power.png                     Alt+P power menu and inline confirm states
 bin/
   fioren-shot                      grim/slurp screenshot helper
+  fioren-suspend                   Root-only suspend helper for doas
   start-progressive                Wayland + PipeWire session wrapper
   wifi-tui                         curses WiFi manager
   wl-run                           Wayland --no-sandbox launcher helper
@@ -112,7 +121,7 @@ etc/
   nix/nix.conf
   profile.d/{nix,wayland-apps}.sh
   udev/rules.d/{50-amd-epp,90-backlight}.rules
-fioren-bar/                        C source (config.h, launcher.h, notify.h, control.h, palette.h, wallpaper.h, clipboard.h, Makefile)
+fioren-bar/                        C source (config.h, launcher.h, notify.h, control.h, power.h, palette.h, wallpaper.h, clipboard.h, Makefile)
 fonts/NotoSerif-SemiBoldItalic.ttf
 progressive/
   config.py                        Exact patched Progressive configuration

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Root-only suspend helper invoked via doas with no arguments.
+set -eu
+sync
+echo mem > /sys/power/state

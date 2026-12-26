@@ -1,0 +1,251 @@
+#ifndef FIOREN_POWER_H
+#define FIOREN_POWER_H
+
+#define PWR_PANEL_W 396.0
+#define PWR_PANEL_H 124.0
+
+static int g_pwr_sel = 0;      /* 0=Suspend, 1=Logout, 2=Reboot, 3=Poweroff */
+static int g_pwr_confirm = -1; /* -1=menu, 1..3=awaiting confirmation */
+
+static const char *const PWR_ICOS[4]  = { "\uf186", "\uf08b", "\uf021", "\uf011" };
+static const char *const PWR_NAMES[4] = { "Suspend", "Logout", "Reboot", "Poweroff" };
+static const char *const PWR_KEYS[4]  = { "s", "e", "r", "p" };
+static const char *const PWR_PROMPTS[4] = {
+    "",
+    "Exit compositor now?",
+    "Reboot system now?",
+    "Poweroff system now?",
+};
+
+static void pwr_on_open(void) {
+    g_pwr_confirm = -1;
+    if (g_pwr_sel < 0 || g_pwr_sel > 3) g_pwr_sel = 0;
+}
+
+static void pwr_exec(int idx) {
+    ln_close();
+    switch (idx) {
+    case 0:
+        spawn_cmd(
+            "if [ -w /sys/power/state ]; then sync && echo mem > /sys/power/state; "
+            "elif command -v doas >/dev/null 2>&1 && doas -n /usr/local/sbin/fioren-suspend 2>/dev/null; then :; "
+            "else exec underterm -e su -c 'sync && echo mem > /sys/power/state'; fi"
+        );
+        break;
+    case 1:
+        spawn_cmd("progressivectl quit");
+        break;
+    case 2:
+        spawn_cmd(
+            "if command -v doas >/dev/null 2>&1 && doas -n /sbin/reboot 2>/dev/null; then :; "
+            "else exec underterm -e su -c /sbin/reboot; fi"
+        );
+        break;
+    case 3:
+        spawn_cmd(
+            "if command -v doas >/dev/null 2>&1 && doas -n /sbin/poweroff 2>/dev/null; then :; "
+            "else exec underterm -e su -c /sbin/poweroff; fi"
+        );
+        break;
+    default:
+        break;
+    }
+}
+
+static void pwr_activate(int idx) {
+    if (idx < 0 || idx > 3) return;
+    g_pwr_sel = idx;
+    if (idx == 0) {
+        pwr_exec(0);
+    } else {
+        g_pwr_confirm = idx;
+        g_dirty = true;
+    }
+}
+
+static void pwr_handle_keysym(xkb_keysym_t sym) {
+    if (g_pwr_confirm >= 0) {
+        if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter ||
+            sym == XKB_KEY_y || sym == XKB_KEY_Y) {
+            pwr_exec(g_pwr_confirm);
+        } else if (sym == XKB_KEY_n || sym == XKB_KEY_N ||
+                   sym == XKB_KEY_BackSpace) {
+            g_pwr_confirm = -1;
+            g_dirty = true;
+        }
+        return;
+    }
+
+    if (sym == XKB_KEY_Left || sym == XKB_KEY_h || sym == XKB_KEY_Up || sym == XKB_KEY_k) {
+        g_pwr_sel = (g_pwr_sel + 3) % 4;
+        g_dirty = true;
+    } else if (sym == XKB_KEY_Right || sym == XKB_KEY_l || sym == XKB_KEY_Down || sym == XKB_KEY_j) {
+        g_pwr_sel = (g_pwr_sel + 1) % 4;
+        g_dirty = true;
+    } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) {
+        pwr_activate(g_pwr_sel);
+    } else if (sym == XKB_KEY_s || sym == XKB_KEY_S) {
+        pwr_activate(0);
+    } else if (sym == XKB_KEY_e || sym == XKB_KEY_E) {
+        pwr_activate(1);
+    } else if (sym == XKB_KEY_r || sym == XKB_KEY_R) {
+        pwr_activate(2);
+    } else if (sym == XKB_KEY_p || sym == XKB_KEY_P) {
+        pwr_activate(3);
+    }
+}
+
+static void pwr_format_meta(char *out, size_t cap) {
+    char up[32] = "";
+    FILE *fp = fopen("/proc/uptime", "r");
+    if (fp) {
+        double secs = 0.0;
+        if (fscanf(fp, "%lf", &secs) == 1 && secs >= 0.0) {
+            unsigned long mins = (unsigned long)(secs / 60.0);
+            unsigned long hrs = mins / 60;
+            mins %= 60;
+            if (hrs > 0) snprintf(up, sizeof(up), "up %luh %lum", hrs, mins);
+            else snprintf(up, sizeof(up), "up %lum", mins);
+        }
+        fclose(fp);
+    }
+    if (g_bat.present && up[0])
+        snprintf(out, cap, "%s  \xc2\xb7  %d%%", up, g_bat.cap);
+    else if (g_bat.present)
+        snprintf(out, cap, "%d%%", g_bat.cap);
+    else if (up[0])
+        snprintf(out, cap, "%s", up);
+    else
+        out[0] = 0;
+}
+
+static void draw_pwr_txt_r(cairo_t *cr, const char *s, const char *fam, PangoWeight w,
+                           double px, double rx, double cy, Color c) {
+    PangoLayout *l = make_layout(cr, s, fam, w, px, NULL, NULL);
+    PangoRectangle ink;
+    pango_layout_get_extents(l, &ink, NULL);
+    set_color(cr, c);
+    cairo_move_to(cr, rx - ((double)ink.x + ink.width) / PANGO_SCALE,
+                  cy - ((double)ink.y + ink.height * 0.5) / PANGO_SCALE);
+    pango_cairo_show_layout(cr, l);
+    g_object_unref(l);
+}
+
+static void draw_power_body(cairo_t *cr, double x, double y, double w, double h, double a) {
+    if (a <= 0.01) return;
+    double px = x + 16.0;
+    double py = y + 12.0;
+    double iw = w - 32.0;
+    Color acc = g_pal.color12;
+    Color on_acc = g_pal.color0;
+
+    set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
+    cairo_rectangle(cr, x + 14.0, y, w - 28.0, 1.0);
+    cairo_fill(cr);
+
+    draw_ln_text_l(cr, "Power", g_cfg.font_serif, PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC,
+                   13.0, px, py, with_alpha(g_pal.fg, a));
+
+    char meta[64];
+    pwr_format_meta(meta, sizeof(meta));
+    if (meta[0]) {
+        draw_pwr_txt_r(cr, meta, g_cfg.font_main, PANGO_WEIGHT_NORMAL, 7.2,
+                       x + w - 16.0, py, with_alpha(g_pal.fg, 0.46 * a));
+    }
+
+    if (g_pwr_confirm < 0) {
+        double gap = 8.0;
+        double cw = (iw - gap * 3.0) / 4.0;
+        double ch = 66.0;
+        double cy0 = y + 29.0;
+
+        for (int i = 0; i < 4; i++) {
+            double cx = px + i * (cw + gap);
+            bool act = (i == g_pwr_sel);
+            rounded_rect(cr, cx, cy0, cw, ch, 7.5);
+            if (act) {
+                set_color(cr, with_alpha(acc, a));
+                cairo_fill(cr);
+            } else {
+                set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
+                cairo_set_line_width(cr, 0.9);
+                cairo_stroke(cr);
+            }
+
+            draw_ln_text_c(cr, PWR_ICOS[i], g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                           15.0, cx + cw * 0.5, cy0 + 23.0,
+                           act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.76 * a));
+            draw_ln_text_c(cr, PWR_NAMES[i], g_cfg.font_main,
+                           act ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                           8.0, cx + cw * 0.5, cy0 + 44.5,
+                           act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.66 * a));
+            draw_ln_text_c(cr, PWR_KEYS[i], g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                           6.4, cx + cw * 0.5, cy0 + 56.5,
+                           act ? with_alpha(on_acc, 0.62 * a) : with_alpha(g_pal.fg, 0.32 * a));
+
+            if (a > 0.5 && g_nhits < MAX_HITS)
+                g_hits[g_nhits++] = (HitBox){ cx, cy0, cw, ch, HIT_PWR_CARD, i };
+        }
+
+        double fy = y + h - 13.5;
+        draw_ln_text_l(cr, "\xe2\x86\x90 \xe2\x86\x92 select   enter run   s/e/r/p",
+                       g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                       6.6, px, fy, with_alpha(g_pal.fg, 0.36 * a));
+        draw_pwr_txt_r(cr, "esc close", g_cfg.font_main, PANGO_WEIGHT_NORMAL, 6.6,
+                       x + w - 16.0, fy, with_alpha(g_pal.fg, 0.36 * a));
+    } else {
+        int idx = g_pwr_confirm;
+        double cy0 = y + 29.0;
+        double ch = 66.0;
+
+        rounded_rect(cr, px, cy0, iw, ch, 7.5);
+        set_color(cr, with_alpha(acc, 0.06 * a));
+        cairo_fill_preserve(cr);
+        set_color(cr, with_alpha(acc, 0.58 * a));
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+
+        rounded_rect(cr, px + 1.0, cy0 + 13.0, 2.5, ch - 26.0, 1.2);
+        set_color(cr, with_alpha(acc, a));
+        cairo_fill(cr);
+
+        draw_ln_text_l(cr, "\uf071", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                       12.0, px + 16.0, cy0 + 24.0, with_alpha(acc, a));
+        draw_ln_text_l(cr, PWR_PROMPTS[idx], g_cfg.font_main, PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_NORMAL,
+                       9.4, px + 34.0, cy0 + 24.0, with_alpha(g_pal.fg, a));
+        draw_ln_text_l(cr, "Open windows will be closed.", g_cfg.font_main, PANGO_WEIGHT_NORMAL,
+                       PANGO_STYLE_NORMAL, 7.2, px + 34.0, cy0 + 42.0, with_alpha(g_pal.fg, 0.52 * a));
+
+        double bw = 74.0, bh = 22.0, by = cy0 + 22.0;
+        double bx2 = x + w - 16.0 - 12.0 - bw;
+        double bx1 = bx2 - 8.0 - 62.0;
+
+        rounded_rect(cr, bx1, by, 62.0, bh, 5.5);
+        set_color(cr, with_alpha(g_pal.fg, 0.22 * a));
+        cairo_set_line_width(cr, 0.9);
+        cairo_stroke(cr);
+        draw_ln_text_c(cr, "Cancel", g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                       7.6, bx1 + 31.0, by + bh * 0.5, with_alpha(g_pal.fg, 0.78 * a));
+
+        rounded_rect(cr, bx2, by, bw, bh, 5.5);
+        set_color(cr, with_alpha(acc, a));
+        cairo_fill(cr);
+        draw_ln_text_c(cr, PWR_NAMES[idx], g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
+                       7.6, bx2 + bw * 0.5, by + bh * 0.5, with_alpha(on_acc, a));
+
+        if (a > 0.5) {
+            if (g_nhits < MAX_HITS)
+                g_hits[g_nhits++] = (HitBox){ bx1, by, 62.0, bh, HIT_PWR_CANCEL, 0 };
+            if (g_nhits < MAX_HITS)
+                g_hits[g_nhits++] = (HitBox){ bx2, by, bw, bh, HIT_PWR_CONFIRM, idx };
+        }
+
+        double fy = y + h - 13.5;
+        draw_ln_text_l(cr, "enter / y confirm   n cancel", g_cfg.font_main, PANGO_WEIGHT_NORMAL,
+                       PANGO_STYLE_NORMAL, 6.6, px, fy, with_alpha(g_pal.fg, 0.36 * a));
+        draw_pwr_txt_r(cr, "esc back", g_cfg.font_main, PANGO_WEIGHT_NORMAL, 6.6,
+                       x + w - 16.0, fy, with_alpha(g_pal.fg, 0.36 * a));
+    }
+}
+
+#endif

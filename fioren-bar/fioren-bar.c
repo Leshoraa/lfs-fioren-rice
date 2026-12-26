@@ -90,6 +90,9 @@ typedef enum {
     HIT_CC_NT_GROUP,
     HIT_CC_NT_COLLAPSE,
     HIT_CC_NT_DEL,
+    HIT_PWR_CARD,
+    HIT_PWR_CANCEL,
+    HIT_PWR_CONFIRM,
     HIT_TOAST,
 } HitKind;
 
@@ -173,6 +176,7 @@ static volatile sig_atomic_t g_toggle_launcher = 0;
 static volatile sig_atomic_t g_toggle_walls = 0;
 static volatile sig_atomic_t g_toggle_clip = 0;
 static volatile sig_atomic_t g_toggle_control = 0;
+static volatile sig_atomic_t g_toggle_power = 0;
 static bool g_cc_3d_mode = true;
 static char g_ipc_wp_path[384] = "";
 static bool g_wp_restored_once = false;
@@ -356,6 +360,8 @@ static void on_sig(int sig) {
         g_toggle_clip = 1;
     else if (sig == SIGRTMIN + 3)
         g_toggle_control = 1;
+    else if (sig == SIGRTMIN + 4)
+        g_toggle_power = 1;
     else
         g_running = 0;
 }
@@ -1802,6 +1808,11 @@ static bool cc_is_notif_col(double x);
 static void nt_hist_remove_id(uint32_t id);
 static void nt_hist_clear_app(const char *app);
 static void nt_hist_clear_all(void);
+#define PWR_PANEL_W 396.0
+#define PWR_PANEL_H 124.0
+static void draw_power_body(cairo_t *cr, double x, double y, double w, double h, double a);
+static void pwr_activate(int idx);
+static void pwr_exec(int idx);
 #include "launcher.h"
 #include "palette.h"
 #include "wallpaper.h"
@@ -2048,8 +2059,8 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     if (g_ln_prog > 0.001) {
         double p = g_ln_prog > 1.0 ? 1.0 : g_ln_prog;
         lt = 1.0 - pow(1.0 - p, 3.0);
-        double panel_w = (g_ln_mode == 4) ? CC_PANEL_W : ((g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width));
-        double panel_h = (g_ln_mode == 4) ? CC_PANEL_H : ((g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h));
+        double panel_w = (g_ln_mode == 5) ? PWR_PANEL_W : ((g_ln_mode == 4) ? CC_PANEL_W : ((g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width)));
+        double panel_h = (g_ln_mode == 5) ? PWR_PANEL_H : ((g_ln_mode == 4) ? CC_PANEL_H : ((g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h)));
         double target_w = fmax((double)compact_w, panel_w);
         bar_w = (int)ceil(compact_w + (target_w - compact_w) * lt);
         bar_h = (int)ceil(g_cfg.bar_height + (panel_h + 2.0) * lt);
@@ -2264,13 +2275,15 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             double ba = (lt - 0.18) / 0.82;
             if (ba < 0.0) ba = 0.0;
             if (ba > 1.0) ba = 1.0;
-            double panel_w = (g_ln_mode == 4) ? CC_PANEL_W : ((g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width));
-            double panel_h = (g_ln_mode == 4) ? CC_PANEL_H : ((g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h));
+            double panel_w = (g_ln_mode == 5) ? PWR_PANEL_W : ((g_ln_mode == 4) ? CC_PANEL_W : ((g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width)));
+            double panel_h = (g_ln_mode == 5) ? PWR_PANEL_H : ((g_ln_mode == 4) ? CC_PANEL_H : ((g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h)));
             double lw_full = fmax((double)compact_w, panel_w);
             cairo_save(cr);
             rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
             cairo_clip(cr);
-            if (g_ln_mode == 4)
+            if (g_ln_mode == 5)
+                draw_power_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
+            else if (g_ln_mode == 4)
                 draw_control_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
             else if (g_ln_mode == 3)
                 draw_clip_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
@@ -2569,6 +2582,13 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             cc_expand_group(h->arg);
         } else if (h->kind == HIT_CC_NT_DEL) {
             nt_hist_remove_id((uint32_t)h->arg);
+        } else if (h->kind == HIT_PWR_CARD) {
+            pwr_activate(h->arg);
+        } else if (h->kind == HIT_PWR_CANCEL) {
+            g_pwr_confirm = -1;
+            g_dirty = true;
+        } else if (h->kind == HIT_PWR_CONFIRM) {
+            pwr_exec(h->arg);
         } else if (h->kind == HIT_TOAST) {
             nt_remove_toast_at(h->arg, 2);
         }
@@ -2749,6 +2769,7 @@ static const struct wp_fractional_scale_v1_listener g_frac_listener = {
 
 #include "notify.h"
 #include "control.h"
+#include "power.h"
 
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
                        const char *iface, uint32_t ver) {
@@ -2789,6 +2810,7 @@ int main(void) {
     signal(SIGRTMIN + 1, on_sig);
     signal(SIGRTMIN + 2, on_sig);
     signal(SIGRTMIN + 3, on_sig);
+    signal(SIGRTMIN + 4, on_sig);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, on_sigchld);
 
@@ -2893,6 +2915,10 @@ int main(void) {
         if (g_toggle_control) {
             g_toggle_control = 0;
             ln_toggle_control();
+        }
+        if (g_toggle_power) {
+            g_toggle_power = 0;
+            ln_toggle_power();
         }
         ln_tick_anim();
         if (anim_tick(&g_wp_scroll)) g_dirty = true;

@@ -38,14 +38,16 @@ if anchor in s:
         ("RTMIN+1", '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'),
         ("RTMIN+2", '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'),
         ("RTMIN+3", '    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],\n'),
+        ("RTMIN+4", '    ["ALT", "p", "spawn", "pkill -RTMIN+4 -x fioren-bar"],\n'),
         ('["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"]', '    ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],\n'),
         ('["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"]', '    ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],\n'),
         ('["NONE", "Print", "spawn", "fioren-shot area"]', '    ["NONE", "Print", "spawn", "fioren-shot area"],\n'),
     ]:
         if key not in s:
             s = s.replace(ins_at, ins_at + line, 1)
-            ins_at = line
             changed += 1
+        if line in s:
+            ins_at = line
 
 if 'autostart = [' in s and '"fioren-bar"' not in s:
     s2, n = re.subn(

@@ -365,12 +365,17 @@ static int g_cc_scroll;
 static int g_cc_drag_slider;
 static int g_cc_ngroups;
 
+static void pwr_on_open(void);
+static void pwr_handle_keysym(xkb_keysym_t sym);
+static int g_pwr_confirm;
+
 static void ln_load_entries(void) {
     if (g_ln_mode == 0) ln_scan_apps();
     else if (g_ln_mode == 1) ln_scan_run();
     else if (g_ln_mode == 2) { wp_scan_and_start(); return; }
     else if (g_ln_mode == 3) { clip_on_open(); return; }
-    else { cc_on_open(); return; }
+    else if (g_ln_mode == 4) { cc_on_open(); return; }
+    else { pwr_on_open(); return; }
     ln_refilter();
 }
 
@@ -602,6 +607,12 @@ static void ln_toggle_control(void) {
     else ln_open_mode(4);
 }
 
+static void ln_toggle_power(void) {
+    if (g_ln_open && g_ln_mode == 5) ln_close();
+    else if (g_ln_open) ln_switch_mode(5);
+    else ln_open_mode(5);
+}
+
 static void ln_tick_anim(void) {
     if (g_ln_animating) {
         double elapsed = ln_now_sec() - g_ln_anim_t0;
@@ -696,6 +707,11 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
     bool shift = g_xkb_state &&
         xkb_state_mod_name_is_active(g_xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
     if (sym == XKB_KEY_Escape || (ctrl && (sym == XKB_KEY_c || sym == XKB_KEY_C))) {
+        if (g_ln_mode == 5 && g_pwr_confirm >= 0) {
+            g_pwr_confirm = -1;
+            g_dirty = true;
+            return;
+        }
         if (g_ln_mode == 4 && g_cc_expanded_app[0]) {
             g_cc_expanded_app[0] = 0;
             g_cc_scroll = 0;
@@ -708,6 +724,10 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
             return;
         }
         ln_close();
+        return;
+    }
+    if (g_ln_mode == 5) {
+        pwr_handle_keysym(sym);
         return;
     }
     if (g_ln_mode == 4) {
