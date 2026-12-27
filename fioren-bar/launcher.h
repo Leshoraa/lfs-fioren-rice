@@ -34,6 +34,9 @@ static double g_ln_anim_dur = 0.15;
 static double g_ln_anim_from = 0.0;
 static double g_ln_anim_to = 0.0;
 static bool g_ln_animating = false;
+static AnimScalar g_ln_w_anim = {0};
+static AnimScalar g_ln_h_anim = {0};
+static AnimScalar g_ln_content_a = { .cur = 1.0, .from = 1.0, .to = 1.0, .anim = false };
 
 static int g_ln_mode = 0; /* 0 = Apps (.desktop), 1 = Run ($PATH), 2 = Walls (filmstrip) */
 static char g_ln_query[128] = "";
@@ -560,6 +563,13 @@ static void ln_open(void) {
     g_ln_anim_dur = g_cfg.ln_anim_open;
     g_ln_anim_t0 = ln_now_sec();
     g_ln_animating = true;
+    double tw = ln_mode_w(g_ln_mode), th = ln_mode_h(g_ln_mode);
+    g_ln_w_anim.cur = g_ln_w_anim.from = g_ln_w_anim.to = tw;
+    g_ln_w_anim.anim = false;
+    g_ln_h_anim.cur = g_ln_h_anim.from = g_ln_h_anim.to = th;
+    g_ln_h_anim.anim = false;
+    g_ln_content_a.cur = g_ln_content_a.from = g_ln_content_a.to = 1.0;
+    g_ln_content_a.anim = false;
     ln_set_kbd_interactivity(true);
     g_dirty = true;
 }
@@ -648,6 +658,9 @@ static void ln_tick_anim(void) {
         }
         g_dirty = true;
     }
+    if (anim_tick(&g_ln_w_anim)) g_dirty = true;
+    if (anim_tick(&g_ln_h_anim)) g_dirty = true;
+    if (anim_tick(&g_ln_content_a)) g_dirty = true;
 }
 
 static void ln_launch_selected(void) {
@@ -669,6 +682,8 @@ static void ln_launch_selected(void) {
 
 static void ln_switch_mode(int mode) {
     if (g_ln_mode == mode) return;
+    double cur_w = (g_ln_w_anim.cur > 0.5) ? g_ln_w_anim.cur : ln_mode_w(g_ln_mode);
+    double cur_h = (g_ln_h_anim.cur > 0.5) ? g_ln_h_anim.cur : ln_mode_h(g_ln_mode);
     g_ln_mode = mode;
     ln_reset_cursor();
     g_ln_sel = 0;
@@ -679,6 +694,14 @@ static void ln_switch_mode(int mode) {
     if (mode != 3) clip_free_surfaces();
     g_ln_query[0] = 0;
     ln_load_entries();
+
+    g_ln_w_anim.cur = cur_w;
+    g_ln_h_anim.cur = cur_h;
+    anim_set_target_dur(&g_ln_w_anim, ln_mode_w(mode), g_cfg.ln_anim_open);
+    anim_set_target_dur(&g_ln_h_anim, ln_mode_h(mode), g_cfg.ln_anim_open);
+    g_ln_content_a.cur = 0.0;
+    g_ln_content_a.to = -1.0;
+    anim_set_target_dur(&g_ln_content_a, 1.0, 0.18);
     g_dirty = true;
 }
 
@@ -744,7 +767,8 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
     }
     if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
         if (g_ln_mode == 3 && g_clip_preview) clip_free_preview();
-        ln_switch_mode((g_ln_mode + 1) % 4);
+        bool back = (sym == XKB_KEY_ISO_Left_Tab) || shift;
+        ln_switch_mode((g_ln_mode + (back ? 3 : 1)) % 4);
         return;
     }
     if (g_ln_mode == 3) {

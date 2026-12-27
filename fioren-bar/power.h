@@ -2,7 +2,7 @@
 #define FIOREN_POWER_H
 
 #define PWR_PANEL_W 396.0
-#define PWR_PANEL_H 124.0
+#define PWR_PANEL_H 108.0
 
 static int g_pwr_sel = 0;         /* 0=Suspend, 1=Logout, 2=Reboot, 3=Poweroff */
 static int g_pwr_confirm = -1;    /* -1=menu, 1..3=awaiting confirmation */
@@ -196,13 +196,6 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
             if (a > 0.5 && g_nhits < MAX_HITS)
                 g_hits[g_nhits++] = (HitBox){ cx, cy0, cw, ch, HIT_PWR_CARD, i };
         }
-
-        double fy = y + h - 13.5;
-        draw_ln_text_l(cr, "\xe2\x86\x90 \xe2\x86\x92 select   enter run   s/e/r/p",
-                       g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                       6.6, px, fy, with_alpha(g_pal.fg, 0.36 * a));
-        draw_pwr_txt_r(cr, "esc close", g_cfg.font_main, PANGO_WEIGHT_NORMAL, 6.6,
-                       x + w - 16.0, fy, with_alpha(g_pal.fg, 0.36 * a));
     } else {
         int idx = g_pwr_confirm;
         double cy0 = y + 29.0;
@@ -258,12 +251,6 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
             if (g_nhits < MAX_HITS)
                 g_hits[g_nhits++] = (HitBox){ bx2, by, bw, bh, HIT_PWR_CONFIRM, idx };
         }
-
-        double fy = y + h - 13.5;
-        draw_ln_text_l(cr, "\xe2\x86\x90 \xe2\x86\x92 switch   enter select   y/n", g_cfg.font_main, PANGO_WEIGHT_NORMAL,
-                       PANGO_STYLE_NORMAL, 6.6, px, fy, with_alpha(g_pal.fg, 0.36 * a));
-        draw_pwr_txt_r(cr, "esc back", g_cfg.font_main, PANGO_WEIGHT_NORMAL, 6.6,
-                       x + w - 16.0, fy, with_alpha(g_pal.fg, 0.36 * a));
     }
 }
 

@@ -1800,6 +1800,10 @@ static void ln_close(void);
 static void nt_wake_main(void);
 static void ipc_send_cmd(const char *cmd);
 static void pal_refresh(void);
+#define WP_PANEL_W 648.0
+#define WP_PANEL_H 184.0
+#define CLIP_PANEL_W 680.0
+#define CLIP_PANEL_H 344.0
 #define CC_PANEL_W 620.0
 #define CC_PANEL_H 318.0
 static void draw_control_body(cairo_t *cr, double x, double y, double w, double h, double a);
@@ -1810,10 +1814,16 @@ static void nt_hist_remove_id(uint32_t id);
 static void nt_hist_clear_app(const char *app);
 static void nt_hist_clear_all(void);
 #define PWR_PANEL_W 396.0
-#define PWR_PANEL_H 124.0
+#define PWR_PANEL_H 108.0
 static void draw_power_body(cairo_t *cr, double x, double y, double w, double h, double a);
 static void pwr_activate(int idx);
 static void pwr_exec(int idx);
+static double ln_mode_w(int mode) {
+    return (mode == 5) ? PWR_PANEL_W : ((mode == 4) ? CC_PANEL_W : ((mode == 3) ? CLIP_PANEL_W : ((mode == 2) ? WP_PANEL_W : g_cfg.ln_width)));
+}
+static double ln_mode_h(int mode) {
+    return (mode == 5) ? PWR_PANEL_H : ((mode == 4) ? CC_PANEL_H : ((mode == 3) ? CLIP_PANEL_H : ((mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h)));
+}
 #include "launcher.h"
 #include "palette.h"
 #include "wallpaper.h"
@@ -2059,8 +2069,8 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     bool dock_crit = false;
     if (g_ln_prog > 0.001) {
         lt = g_ln_prog > 1.0 ? 1.0 : g_ln_prog;
-        double panel_w = (g_ln_mode == 5) ? PWR_PANEL_W : ((g_ln_mode == 4) ? CC_PANEL_W : ((g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width)));
-        double panel_h = (g_ln_mode == 5) ? PWR_PANEL_H : ((g_ln_mode == 4) ? CC_PANEL_H : ((g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h)));
+        double panel_w = (g_ln_w_anim.cur > 0.5) ? g_ln_w_anim.cur : ln_mode_w(g_ln_mode);
+        double panel_h = (g_ln_h_anim.cur > 0.5) ? g_ln_h_anim.cur : ln_mode_h(g_ln_mode);
         double target_w = fmax((double)compact_w, panel_w);
         bar_w = (int)ceil(compact_w + (target_w - compact_w) * lt);
         bar_h = (int)ceil(g_cfg.bar_height + (panel_h + 2.0) * lt);
@@ -2275,8 +2285,9 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             double ba = (lt - 0.18) / 0.82;
             if (ba < 0.0) ba = 0.0;
             if (ba > 1.0) ba = 1.0;
-            double panel_w = (g_ln_mode == 5) ? PWR_PANEL_W : ((g_ln_mode == 4) ? CC_PANEL_W : ((g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width)));
-            double panel_h = (g_ln_mode == 5) ? PWR_PANEL_H : ((g_ln_mode == 4) ? CC_PANEL_H : ((g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h)));
+            ba *= g_ln_content_a.cur;
+            double panel_w = ln_mode_w(g_ln_mode);
+            double panel_h = ln_mode_h(g_ln_mode);
             double lw_full = fmax((double)compact_w, panel_w);
             cairo_save(cr);
             rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
@@ -3009,7 +3020,7 @@ int main(void) {
             nfds += n_alsa;
         }
 
-        int poll_ms = (g_ln_animating || g_ln_sel_anim || g_wp_scroll.anim || ui_anims_active()) ? 8
+        int poll_ms = (g_ln_animating || g_ln_w_anim.anim || g_ln_h_anim.anim || g_ln_content_a.anim || g_ln_sel_anim || g_wp_scroll.anim || ui_anims_active()) ? 8
                     : (g_ln_open ? (g_kbd_rep_key ? 15 : g_cfg.fast_poll_ms) : g_cfg.fast_poll_ms);
         int np = nt_poll_ms();
         if (np < poll_ms) poll_ms = np;

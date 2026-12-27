@@ -2,6 +2,8 @@
 
 System-wide Wayland desktop stack for **Linux From Scratch 13.0-openrc** (AMD Ryzen 5 5600H, 14 GiB RAM, ASUS Vivobook TN3402QA), running **Progressive** (no XWayland) and **underterm**. Zero dotfiles are created under `/home/fioren`; configuration lives under `/etc/`.
 
+![fioren-bar showcase collage](assets/00-collage.png)
+
 ## Previews
 
 All sheets below are rendered directly by `fioren-bar`'s own `draw_capsule()` code against `wallhaven-jedpzw.jpg` with sample runtime state.
@@ -32,7 +34,7 @@ Triggered exclusively via `Super+N` (`pkill -RTMIN+3 -x fioren-bar`, no tab insi
 ![Control Center](assets/06-control.png)
 
 ### Power Menu (`power.h`)
-Triggered via `Alt+P` (`pkill -RTMIN+4 -x fioren-bar`). Bar-docked horizontal strip (`396x124 px` body) with live wallpaper-accent solid active fill (`g_pal.color12`), `/proc/uptime` + battery status, quick keys (`s` Suspend, `e` Logout, `r` Reboot, `p` Poweroff), and inline confirmation for `Logout`, `Reboot`, and `Poweroff`. Uses passwordless scoped `doas` rules (`/sbin/poweroff`, `/sbin/reboot`, `/usr/local/sbin/fioren-suspend` with empty `args`) and falls back to `underterm -e su -c`.
+Triggered via `Alt+P` (`pkill -RTMIN+4 -x fioren-bar`). Bar-docked horizontal strip (`396x108 px` body) with live wallpaper-accent solid active fill (`g_pal.color12`), `/proc/uptime` + battery status, quick keys (`s` Suspend, `e` Logout, `r` Reboot, `p` Poweroff), and inline confirmation for `Logout`, `Reboot`, and `Poweroff`. Uses passwordless scoped `doas` rules (`/sbin/poweroff`, `/sbin/reboot`, `/usr/local/sbin/fioren-suspend` with empty `args`) and falls back to `underterm -e su -c`.
 
 ![Power Menu](assets/07-power.png)
 
@@ -102,6 +104,7 @@ Idempotent patcher targeting upstream Progressive (`85ff702`).
 
 ```text
 assets/
+  00-collage.png                   Layered overview collage (2040x1140)
   01-bar.png                       fioren-bar states
   02-launcher.png                  C2 morph launcher states
   03-notify.png                    Bar-docked OSD and toast states
