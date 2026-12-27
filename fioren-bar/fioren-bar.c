@@ -2223,10 +2223,12 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
         }
     }
 
-    if (out_w) *out_w = bar_w;
-    if (out_h) *out_h = bar_h;
-
-    if (do_paint) {
+    if (!do_paint) {
+        if (out_w) *out_w = bar_w;
+        if (out_h) *out_h = bar_h;
+    } else {
+        if (out_w && *out_w > 0) bar_w = *out_w;
+        if (out_h && *out_h > 0) bar_h = *out_h;
         double ins = g_cfg.border_w * 0.5;
         rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
         set_color(cr, g_pal.bg);
@@ -2490,6 +2492,10 @@ static const struct wl_callback_listener g_frame_listener = {
     .done = on_frame_done,
 };
 
+static double bar_ui_scale(void) {
+    return (g_cfg.force_scale > 0.25) ? g_cfg.force_scale : 1.0;
+}
+
 static void render(void) {
     if (!g_configured || !g_shm || !g_surface) return;
     double now_ts = anim_now_sec();
@@ -2501,18 +2507,23 @@ static void render(void) {
     g_dirty = false;
     g_last_render_ts = now_ts;
 
+    double ui_sc = bar_ui_scale();
+    bool use_frac = (g_frac_scale > 0.0 && g_viewport != NULL);
+    double dev_sc = use_frac ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1);
+    double sc = ui_sc * dev_sc;
+
     int bar_w = 1, bar_h = g_cfg.bar_height;
     cairo_surface_t *msurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
     cairo_t *mcr = cairo_create(msurf);
+    cairo_scale(mcr, sc, sc);
     draw_capsule(mcr, &bar_w, &bar_h, false);
     cairo_destroy(mcr);
     cairo_surface_destroy(msurf);
 
-    bool use_frac = (g_cfg.force_scale <= 0.25 && g_frac_scale > 0.0 && g_viewport != NULL);
-    double sc = g_cfg.force_scale > 0.25 ? g_cfg.force_scale
-              : (use_frac ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
-    int buf_w = (int)lround(bar_w * sc);
-    int buf_h = (int)lround(bar_h * sc);
+    int surf_w = (int)lround(bar_w * ui_sc);
+    int surf_h = (int)lround(bar_h * ui_sc);
+    int buf_w = (int)lround(surf_w * dev_sc);
+    int buf_h = (int)lround(surf_h * dev_sc);
     ShmBuf *sb = create_shm_buf(buf_w, buf_h);
     if (!sb) return;
 
@@ -2520,30 +2531,31 @@ static void render(void) {
         sb->data, CAIRO_FORMAT_ARGB32, sb->w, sb->h,
         cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, sb->w));
     cairo_t *cr = cairo_create(surf);
-    cairo_scale(cr, sc, sc);
+    cairo_scale(cr, (double)buf_w / (double)bar_w, (double)buf_h / (double)bar_h);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
-    draw_capsule(cr, NULL, NULL, true);
+    draw_capsule(cr, &bar_w, &bar_h, true);
 
     cairo_destroy(cr);
     cairo_surface_flush(surf);
     cairo_surface_destroy(surf);
 
-    if (bar_w != g_cur_w || bar_h != g_cur_h) {
-        g_cur_w = bar_w;
-        g_cur_h = bar_h;
-        zwlr_layer_surface_v1_set_size(g_layer, (uint32_t)bar_w, (uint32_t)bar_h);
-        if (!g_ln_open && g_ln_prog <= 0.001 && !g_cfg.dock_mode && g_excl_h != g_cfg.bar_height) {
-            g_excl_h = g_cfg.bar_height;
-            zwlr_layer_surface_v1_set_exclusive_zone(g_layer, g_cfg.bar_height);
+    int excl_h = (int)lround(g_cfg.bar_height * ui_sc);
+    if (surf_w != g_cur_w || surf_h != g_cur_h) {
+        g_cur_w = surf_w;
+        g_cur_h = surf_h;
+        zwlr_layer_surface_v1_set_size(g_layer, (uint32_t)surf_w, (uint32_t)surf_h);
+        if (!g_ln_open && g_ln_prog <= 0.001 && !g_cfg.dock_mode && g_excl_h != excl_h) {
+            g_excl_h = excl_h;
+            zwlr_layer_surface_v1_set_exclusive_zone(g_layer, excl_h);
         }
     }
     if (use_frac) {
         wl_surface_set_buffer_scale(g_surface, 1);
-        wp_viewport_set_destination(g_viewport, bar_w, bar_h);
+        wp_viewport_set_destination(g_viewport, surf_w, surf_h);
     } else {
         wl_surface_set_buffer_scale(g_surface, g_output_scale > 0 ? g_output_scale : 1);
     }
@@ -2617,6 +2629,9 @@ static void ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
     double y = wl_fixed_to_double(sy);
     nt_set_ptr_surface(surface, x, y);
     if (nt_is_toast_surface(surface)) return;
+    double ui_sc = bar_ui_scale();
+    x /= ui_sc;
+    y /= ui_sc;
     g_ptr_x = x;
     g_ptr_y = y;
     if (g_ln_open && g_ln_mode == 4 && g_cc_drag_slider >= 0) {
@@ -2642,6 +2657,9 @@ static void ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, wl_fix
         nt_toast_motion(x, y);
         return;
     }
+    double ui_sc = bar_ui_scale();
+    x /= ui_sc;
+    y /= ui_sc;
     g_ptr_x = x;
     g_ptr_y = y;
     if (g_ln_open && g_ln_mode == 4 && g_cc_drag_slider >= 0) {
@@ -3034,11 +3052,15 @@ int main(void) {
     }
     g_layer = zwlr_layer_shell_v1_get_layer_surface(
         g_layer_shell, g_surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "fioren-bar");
+    double init_sc = bar_ui_scale();
+    int init_excl = (int)lround(g_cfg.bar_height * init_sc);
     zwlr_layer_surface_v1_set_anchor(g_layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP);
-    zwlr_layer_surface_v1_set_margin(g_layer, g_cfg.margin_top, g_cfg.margin_lr, 0, g_cfg.margin_lr);
-    zwlr_layer_surface_v1_set_size(g_layer, 160, (uint32_t)g_cfg.bar_height);
-    zwlr_layer_surface_v1_set_exclusive_zone(g_layer, g_cfg.bar_height);
-    g_excl_h = g_cfg.bar_height;
+    zwlr_layer_surface_v1_set_margin(g_layer, (int)lround(g_cfg.margin_top * init_sc),
+                                     (int)lround(g_cfg.margin_lr * init_sc), 0,
+                                     (int)lround(g_cfg.margin_lr * init_sc));
+    zwlr_layer_surface_v1_set_size(g_layer, (uint32_t)lround(160 * init_sc), (uint32_t)init_excl);
+    zwlr_layer_surface_v1_set_exclusive_zone(g_layer, init_excl);
+    g_excl_h = init_excl;
     zwlr_layer_surface_v1_set_keyboard_interactivity(g_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
     zwlr_layer_surface_v1_add_listener(g_layer, &g_layer_listener, NULL);
     wl_surface_commit(g_surface);
@@ -3065,16 +3087,21 @@ int main(void) {
         if (g_reload) {
             g_reload = 0;
             int old_bh = g_cfg.bar_height, old_mt = g_cfg.margin_top, old_mlr = g_cfg.margin_lr;
+            double old_sc = g_cfg.force_scale;
             int old_fps = g_cfg.cava_fps;
             char old_wp[384], old_src_wp[384];
             snprintf(old_wp, sizeof(old_wp), "%s", g_cfg.ln_wallpaper);
             snprintf(old_src_wp, sizeof(old_src_wp), "%s", g_pal_watch.wp_path);
             load_palette();
-            if (g_layer && (old_mt != g_cfg.margin_top || old_mlr != g_cfg.margin_lr))
-                zwlr_layer_surface_v1_set_margin(g_layer, g_cfg.margin_top, g_cfg.margin_lr, 0, g_cfg.margin_lr);
-            if (g_layer && old_bh != g_cfg.bar_height && !g_ln_open && g_ln_prog <= 0.001) {
-                g_excl_h = g_cfg.bar_height;
-                zwlr_layer_surface_v1_set_exclusive_zone(g_layer, g_cfg.bar_height);
+            double new_sc = bar_ui_scale();
+            int new_excl = (int)lround(g_cfg.bar_height * new_sc);
+            if (g_layer && (old_mt != g_cfg.margin_top || old_mlr != g_cfg.margin_lr || fabs(old_sc - g_cfg.force_scale) > 0.001))
+                zwlr_layer_surface_v1_set_margin(g_layer, (int)lround(g_cfg.margin_top * new_sc),
+                                                 (int)lround(g_cfg.margin_lr * new_sc), 0,
+                                                 (int)lround(g_cfg.margin_lr * new_sc));
+            if (g_layer && (old_bh != g_cfg.bar_height || g_excl_h != new_excl) && !g_ln_open && g_ln_prog <= 0.001) {
+                g_excl_h = new_excl;
+                zwlr_layer_surface_v1_set_exclusive_zone(g_layer, new_excl);
             }
             if (old_fps != g_cfg.cava_fps && g_cava_fd >= 0) cava_stop();
             if (strcmp(old_wp, g_cfg.ln_wallpaper) != 0 || strcmp(old_src_wp, g_pal_watch.wp_path) != 0) ln_free_wp();

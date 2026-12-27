@@ -4,3 +4,4 @@ export GTK_A11Y=none
 export MALLOC_ARENA_MAX=2
 export MALLOC_MMAP_THRESHOLD_=131072
 export BROWSER=firefox
+export XCURSOR_SIZE=24

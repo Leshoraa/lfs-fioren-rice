@@ -70,7 +70,7 @@ class Blur:
 class Border_Details:
     # base border (borderpx), "start" ring (outer) and "end" ring (inner)
     borderpx = 0
-    borderspx = 3
+    borderspx = 4
     borderepx = 2
     borderspx_offset = 2
     borderepx_negative_offset = 0
@@ -130,7 +130,7 @@ class Input:
     keyboard_options = "grp:win_space_toggle"
     repeat_rate = 25
     repeat_delay = 600
-    cursor_size = 20
+    cursor_size = 24
     cursor_theme = ""
     tap_to_click = True
     tap_and_drag = True
@@ -155,8 +155,8 @@ class Orbital:
     star_kepler = 1.0               # stars: outer orbits are slower by (R1/Rk)^kepler
     inclination = 0.0               # tilt of the orbit planes in degrees (visible in 3D)
     orbit_settle_rate = 5.0         # how fast radii and spacing ease after a change
-    window_width = 900              # size requested for new windows
-    window_height = 580
+    window_width = 1080             # size requested for new windows
+    window_height = 696
 
     # ---- orbit rings ------------------------------------------------------
     orbit_visible = True
@@ -225,7 +225,7 @@ rules = [
 
 # Outputs: [name substring or None, scale, transform, x, y]  (x/y -1: automatic)
 monrules = [
-    [None, 1.2, "WL_OUTPUT_TRANSFORM_NORMAL", -1, -1],
+    [None, 1.0, "WL_OUTPUT_TRANSFORM_NORMAL", -1, -1],
 ]
 
 # Keyboard: [modifiers, keysym, action, argument]

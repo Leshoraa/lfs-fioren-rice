@@ -1476,8 +1476,22 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    zoom_step = 1.09'
         ),
         (
+            '    borderspx = 3',
+            '    borderspx = 4'
+        ),
+        (
+            '    cursor_size = 20',
+            '    cursor_size = 24'
+        ),
+        (
+            '    window_width = 900              # size requested for new windows\n'
+            '    window_height = 580',
+            '    window_width = 1080             # size requested for new windows\n'
+            '    window_height = 696'
+        ),
+        (
             'monrules = [\n    [None, 1.0, "WL_OUTPUT_TRANSFORM_NORMAL", -1, -1],\n]',
-            'monrules = [\n    [None, 1.2, "WL_OUTPUT_TRANSFORM_NORMAL", -1, -1],\n]'
+            'monrules = [\n    [None, 1.0, "WL_OUTPUT_TRANSFORM_NORMAL", -1, -1],\n]'
         ),
         (
             '    ["MODKEY|SHIFT", "s", "togglemode", None],      # 2D <-> 3D\n',
