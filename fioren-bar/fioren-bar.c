@@ -226,6 +226,7 @@ static AnimScalar g_ws_hov[MAX_TAGS];
 static AnimScalar g_snd_anim = {0};
 static AnimScalar g_net_anim = {0};
 static AnimScalar g_bat_anim = {0};
+static AnimScalar g_rec_anim = {0};
 
 static double anim_now_sec(void) {
     struct timespec ts;
@@ -273,7 +274,7 @@ static Color lerp_color(Color a, Color b, double t) {
 }
 
 static bool ui_anims_active(void) {
-    if (g_snd_anim.anim || g_net_anim.anim || g_bat_anim.anim) return true;
+    if (g_snd_anim.anim || g_net_anim.anim || g_bat_anim.anim || g_rec_anim.anim) return true;
     for (int i = 0; i < MAX_TAGS; i++)
         if (g_ws_act[i].anim || g_ws_hov[i].anim) return true;
     return false;
@@ -284,6 +285,7 @@ static bool ui_anims_tick(void) {
     ch |= anim_tick(&g_snd_anim);
     ch |= anim_tick(&g_net_anim);
     ch |= anim_tick(&g_bat_anim);
+    ch |= anim_tick(&g_rec_anim);
     for (int i = 0; i < MAX_TAGS; i++) {
         ch |= anim_tick(&g_ws_act[i]);
         ch |= anim_tick(&g_ws_hov[i]);
@@ -383,46 +385,6 @@ static void on_sig(int sig) {
         g_rec_check = 1;
     else
         g_running = 0;
-}
-
-static void update_rec_state(void) {
-    char sp[384];
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (rt && rt[0])
-        snprintf(sp, sizeof(sp), "%s/fioren-rec.state", rt);
-    else
-        snprintf(sp, sizeof(sp), "/tmp/fioren-rec-%u.state", (unsigned)getuid());
-
-    bool active = false;
-    pid_t pid = 0;
-    int64_t start_ms = 0;
-    int sec = 0;
-    FILE *f = fopen(sp, "r");
-    if (f) {
-        char line[256];
-        if (fgets(line, sizeof(line), f)) {
-            long p = 0;
-            long long sm = 0;
-            if (sscanf(line, "%ld\t%lld", &p, &sm) == 2 && p > 1 && kill((pid_t)p, 0) == 0) {
-                active = true;
-                pid = (pid_t)p;
-                start_ms = (int64_t)sm;
-                struct timespec ts;
-                clock_gettime(CLOCK_REALTIME, &ts);
-                int64_t now_ms = (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
-                sec = (int)((now_ms - start_ms) / 1000LL);
-                if (sec < 0) sec = 0;
-            }
-        }
-        fclose(f);
-    }
-    if (active != g_rec.active || (active && sec != g_rec.elapsed_sec)) {
-        g_rec.active = active;
-        g_rec.pid = pid;
-        g_rec.start_wall_ms = start_ms;
-        g_rec.elapsed_sec = sec;
-        g_dirty = true;
-    }
 }
 
 static void on_sigchld(int sig) {
@@ -2254,6 +2216,50 @@ static void bar_shm_release_all(void) {
     }
 }
 
+static void update_rec_state(void) {
+    char sp[384];
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0])
+        snprintf(sp, sizeof(sp), "%s/fioren-rec.state", rt);
+    else
+        snprintf(sp, sizeof(sp), "/tmp/fioren-rec-%u.state", (unsigned)getuid());
+
+    bool active = false;
+    pid_t pid = 0;
+    int64_t start_ms = 0;
+    int sec = 0;
+    FILE *f = fopen(sp, "r");
+    if (f) {
+        char line[256];
+        if (fgets(line, sizeof(line), f)) {
+            long p = 0;
+            long long sm = 0;
+            if (sscanf(line, "%ld\t%lld", &p, &sm) == 2 && p > 1 && kill((pid_t)p, 0) == 0) {
+                active = true;
+                pid = (pid_t)p;
+                start_ms = (int64_t)sm;
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                int64_t now_ms = (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+                sec = (int)((now_ms - start_ms) / 1000LL);
+                if (sec < 0) sec = 0;
+            }
+        }
+        fclose(f);
+    }
+    if (active != g_rec.active || (active && sec != g_rec.elapsed_sec)) {
+        if (active != g_rec.active) {
+            anim_set_target_dur(&g_rec_anim, active ? 1.0 : 0.0,
+                                active ? g_cfg.drawer_anim_open : g_cfg.drawer_anim_close);
+        }
+        g_rec.active = active;
+        g_rec.pid = pid;
+        g_rec.start_wall_ms = start_ms;
+        if (active) g_rec.elapsed_sec = sec;
+        g_dirty = true;
+    }
+}
+
 static int visible_tag_count(void) {
     int n = g_cfg.persistent_tags;
     for (int i = g_cfg.persistent_tags; i < g_num_tags && i < MAX_TAGS; i++) {
@@ -2447,17 +2453,18 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     if (g_bat.present)
         content_w += g_cfg.icon_gap + bat_mod_w;
 
+    double rec_e = g_rec_anim.cur;
     char rec_txt[20] = "";
     int rec_tw = 0;
     PangoLayout *l_rec = NULL;
-    double rec_w = 0.0;
-    if (g_rec.active) {
+    double rec_full_w = 0.0;
+    if (rec_e > 0.001) {
         int s = g_rec.elapsed_sec;
         if (s >= 3600) snprintf(rec_txt, sizeof(rec_txt), "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60);
         else snprintf(rec_txt, sizeof(rec_txt), "%02d:%02d", s / 60, s % 60);
         l_rec = make_layout(cr, rec_txt, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.clk_font_px, &rec_tw, NULL);
-        rec_w = 5.5 + 5.0 + rec_tw;
-        content_w += g_cfg.sep_gap_l + g_cfg.sep_w + g_cfg.sep_gap_r + rec_w;
+        rec_full_w = g_cfg.sep_gap_l + g_cfg.sep_w + g_cfg.sep_gap_r + 5.5 + 5.0 + rec_tw;
+        content_w += rec_full_w * rec_e;
     }
 
     int compact_w = (int)ceil(g_cfg.pad_l + content_w + g_cfg.pad_r + g_cfg.border_w * 2.0);
@@ -2684,22 +2691,30 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             x += bat_mod_w;
         }
 
-        if (g_rec.active && l_rec) {
-            x += g_cfg.sep_gap_l;
-            set_color(cr, with_alpha(g_pal.fg, 0.55));
-            cairo_rectangle(cr, x, cy - g_cfg.sep_h * 0.5, g_cfg.sep_w, g_cfg.sep_h);
-            cairo_fill(cr);
-            x += g_cfg.sep_w + g_cfg.sep_gap_r;
+        if (rec_e > 0.001 && l_rec) {
+            double rx0 = x;
+            double vis_w = rec_full_w * rec_e;
+            cairo_save(cr);
+            cairo_rectangle(cr, rx0, 0, vis_w, hdr_h);
+            cairo_clip(cr);
 
-            double dot_a = (g_rec.elapsed_sec % 2 == 0) ? 1.0 : 0.35;
-            cairo_arc(cr, x + 2.75, cy, 2.75, 0, 2.0 * M_PI);
+            double dx = rx0 + g_cfg.sep_gap_l;
+            set_color(cr, with_alpha(g_pal.fg, 0.55 * rec_e));
+            cairo_rectangle(cr, dx, cy - g_cfg.sep_h * 0.5, g_cfg.sep_w, g_cfg.sep_h);
+            cairo_fill(cr);
+            dx += g_cfg.sep_w + g_cfg.sep_gap_r;
+
+            double dot_a = ((g_rec.elapsed_sec % 2 == 0) ? 1.0 : 0.35) * rec_e;
+            cairo_arc(cr, dx + 2.75, cy, 2.75, 0, 2.0 * M_PI);
             set_color(cr, with_alpha(g_pal.color12, dot_a));
             cairo_fill(cr);
 
-            draw_layout_left_vcenter(cr, l_rec, x + 10.5, cy, g_pal.fg);
-            if (g_nhits < MAX_HITS)
-                g_hits[g_nhits++] = (HitBox){ x - 4.0, 0, rec_w + 8.0, hdr_h, HIT_REC, 0 };
-            x += rec_w;
+            draw_layout_left_vcenter(cr, l_rec, dx + 10.5, cy, with_alpha(g_pal.fg, rec_e));
+            cairo_restore(cr);
+
+            if (g_rec.active && rec_e > 0.35 && g_nhits < MAX_HITS)
+                g_hits[g_nhits++] = (HitBox){ rx0 + g_cfg.sep_gap_l, 0, vis_w, hdr_h, HIT_REC, 0 };
+            x += vis_w;
         }
 
         if (g_ln_prog > 0.001) {
