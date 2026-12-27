@@ -1,30 +1,22 @@
 add_newline = true
 
 format = """
-[╭─](10)[](12)\
+[╭─](8)[](12)\
 $os\
-[](bg:10 fg:12)\
+[](bg:8 fg:12)\
 $directory\
-[](fg:10)\
-$fill\
-$status[─╮](10)
-[╰─](10)$character"""
-
-# Right-hand closing line on prompt input
-right_format = """[─╯](10)"""
-
-[fill]
-symbol = " "
+[](fg:8)$status
+[╰─](8)$character"""
 
 [os]
 disabled = false
 style = "bg:12 fg:0"
-symbols.Arch = "   "
-symbols.Linux = "   "
-symbols.Unknown = "   "
+symbols.Arch = "  "
+symbols.Linux = "  "
+symbols.Unknown = "  "
 
 [directory]
-style = "bg:10 fg:15"
+style = "bg:8 fg:15"
 format = "[ $path ]($style)"
 truncation_length = 5
 truncation_symbol = "…/"
@@ -37,11 +29,11 @@ read_only = " 󰌾 "
 success_symbol = "[❯](bold 12)"
 error_symbol = "[❯](bold red)"
 
-# Right status capsule
+# Inline status capsule (keeps layout clean on terminal resize under bash)
 [status]
 disabled = false
-style = "bg:10 fg:15"
-format = "[](10)[ $symbol ]($style)[](10)"
+style = "bg:8 fg:15"
+format = " [](8)[ $symbol ]($style)[](8)"
 success_symbol = ""
 symbol = ""
 not_executable_symbol = ""
@@ -52,9 +44,9 @@ map_symbol = true
 
 [profiles]
 transient = """
-[╭─](10)[](12)\
+[╭─](8)[](12)\
 $os\
-[](bg:10 fg:12)\
+[](bg:8 fg:12)\
 $directory\
-[](fg:10)
-[╰─](10)$character"""
+[](fg:8)
+[╰─](8)$character"""

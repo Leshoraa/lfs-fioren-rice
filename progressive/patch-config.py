@@ -8,6 +8,21 @@ s = open(path, "r", encoding="utf-8").read()
 
 WALL_HELPER = (
     'def _fioren_initial_wall():\n'
+    '    try:\n'
+    '        with open("/etc/fioren-wallpaper", "r", encoding="utf-8") as f:\n'
+    '            p = f.readline().strip()\n'
+    '        if p:\n'
+    '            with open(p, "rb"):\n'
+    '                return p\n'
+    '    except Exception:\n'
+    '        pass\n'
+    '    return "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"\n'
+    '\n'
+    '\n'
+)
+
+OLD_WALL_HELPER = (
+    'def _fioren_initial_wall():\n'
     '    import os\n'
     '    try:\n'
     '        with open("/etc/fioren-wallpaper", "r", encoding="utf-8") as f:\n'
@@ -22,7 +37,10 @@ WALL_HELPER = (
 )
 
 changed = 0
-if 'def _fioren_initial_wall():' not in s and 'class Appearance:' in s:
+if OLD_WALL_HELPER in s:
+    s = s.replace(OLD_WALL_HELPER, WALL_HELPER, 1)
+    changed += 1
+elif 'def _fioren_initial_wall():' not in s and 'class Appearance:' in s:
     s = s.replace('class Appearance:', WALL_HELPER + 'class Appearance:', 1)
     changed += 1
 

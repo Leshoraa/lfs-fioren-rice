@@ -266,7 +266,7 @@ static bool pal_finish_from_bins(double b_wt[24], double b_sin[24], double b_cos
     ansi[4]  = pal_ensure_contrast(h1, pal_clamp(sat1 * 0.74, 0.26, 0.70), 0.56, bg, 4.3);
     ansi[6]  = pal_ensure_contrast(pal_pull_hue(h2, h1, 0.32), pal_clamp(sat2 * 0.72, 0.24, 0.68), 0.58, bg, 4.4);
     ansi[7]  = pal_ensure_contrast(h1, 0.06, 0.78, bg, 7.5);
-    ansi[8]  = pal_hsl_to_rgb(h1, pal_clamp(sat1 * 0.16, 0.05, 0.18), 0.36);
+    ansi[8]  = pal_hsl_to_rgb(h1, pal_clamp(sat1 * 0.16, 0.05, 0.18), 0.28);
     ansi[12] = accent;
     ansi[13] = sec;
     ansi[14] = pal_ensure_contrast(pal_pull_hue(h2, h1, 0.25), pal_clamp(sat2 * 0.84, 0.28, 0.76), 0.70, bg, 5.5);

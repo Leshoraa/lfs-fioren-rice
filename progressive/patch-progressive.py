@@ -174,10 +174,15 @@ def main():
             "\t\t\t\tif (event->delta_discrete == 0 && b->action &&\n"
             "\t\t\t\t\t\t(!strcmp(b->action, \"zoomin\") || !strcmp(b->action, \"zoomout\")) && selmon) {\n"
             "\t\t\t\t\tdouble ad = fabs(event->delta);\n"
-            "\t\t\t\t\tdouble f;\n"
-            "\t\t\t\t\tif (ad > 120.0) ad = 120.0;\n"
-            "\t\t\t\t\tf = exp(ad * 0.0045);\n"
-            "\t\t\t\t\tworld_zoom(selmon, !strcmp(b->action, \"zoomin\") ? f : 1.0 / f, mono_ms());\n"
+            "\t\t\t\t\tdouble f, nz;\n"
+            "\t\t\t\t\tif (ad > 80.0) ad = 80.0;\n"
+            "\t\t\t\t\tf = exp(ad * 0.011);\n"
+            "\t\t\t\t\tnz = clampd(selmon->cam.cur.zoom * (!strcmp(b->action, \"zoomin\") ? f : 1.0 / f),\n"
+            "\t\t\t\t\t\t\tcfg.zoom_min, cfg.zoom_max);\n"
+            "\t\t\t\t\tselmon->cam.cur.zoom = selmon->cam.to.zoom = nz;\n"
+            "\t\t\t\t\tif (selmon->cam.tweening)\n"
+            "\t\t\t\t\t\tselmon->cam.from.zoom = nz;\n"
+            "\t\t\t\t\twake_monitor(selmon);\n"
             "\t\t\t\t\treturn;\n"
             "\t\t\t\t}\n"
             "\t\t\t\trun_button_action(b, c);\n"
@@ -419,8 +424,10 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             "\t\t\tcolor_fade_to(&root_fade, cfg.rootcolor, mono_ms());\n"
             "\t\t\tapply_orbit_params();\n"
             "\t\t\twl_list_for_each(cc, &clients, link) {\n"
-            "\t\t\t\tif (cc->scene && cc->scene_surface && !client_is_unmanaged(cc))\n"
+            "\t\t\t\tif (cc->scene && cc->scene_surface && !client_is_unmanaged(cc)) {\n"
             "\t\t\t\t\tdecor_colors(cc);\n"
+            "\t\t\t\t\tcc->k_dirty = true;\n"
+            "\t\t\t\t}\n"
             "\t\t\t}\n"
             "\t\t\twake_all();\n"
             "\t\t\tsnprintf(out, cap, \"{\\\"ok\\\":true}\");\n"
@@ -479,13 +486,13 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
         (
             'class Appearance:',
             'def _fioren_initial_wall():\n'
-            '    import os\n'
             '    try:\n'
             '        with open("/etc/fioren-wallpaper", "r", encoding="utf-8") as f:\n'
-            '            p = os.path.expanduser(f.readline().strip())\n'
-            '        if p and os.path.isfile(p):\n'
-            '            return p\n'
-            '    except OSError:\n'
+            '            p = f.readline().strip()\n'
+            '        if p:\n'
+            '            with open(p, "rb"):\n'
+            '                return p\n'
+            '    except Exception:\n'
             '        pass\n'
             '    return "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"\n'
             '\n'

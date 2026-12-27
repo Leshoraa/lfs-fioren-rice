@@ -202,8 +202,6 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
         double ch = 66.0;
 
         rounded_rect(cr, px, cy0, iw, ch, 7.5);
-        set_color(cr, with_alpha(acc, 0.06 * a));
-        cairo_fill_preserve(cr);
         set_color(cr, with_alpha(acc, 0.58 * a));
         cairo_set_line_width(cr, 1.0);
         cairo_stroke(cr);

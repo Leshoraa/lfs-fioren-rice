@@ -1706,8 +1706,12 @@ static void ipc_send_cmd(const char *cmd) {
         char tmp[512];
         struct pollfd p = { .fd = fd, .events = POLLIN };
         if (poll(&p, 1, 100) > 0) {
-            ignored = read(fd, tmp, sizeof(tmp));
-            (void)ignored;
+            ssize_t rn = read(fd, tmp, sizeof(tmp) - 1);
+            if (rn > 0) {
+                tmp[rn] = 0;
+                if (strstr(tmp, "\"ok\":false"))
+                    fprintf(stderr, "fioren-bar: ipc error: %s -> %s\n", cmd, tmp);
+            }
         }
     }
     close(fd);

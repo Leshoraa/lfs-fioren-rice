@@ -344,6 +344,8 @@ static void wp_save_state(const char *path) {
     if (f) {
         fprintf(f, "%s\n", path);
         fclose(f);
+    } else {
+        fprintf(stderr, "fioren-bar: cannot save %s: %s\n", WP_STATE_FILE, strerror(errno));
     }
 }
 
@@ -368,9 +370,9 @@ static void wp_apply_selected(void) {
         used_thumb = true;
     }
     pthread_mutex_unlock(&g_wp_lock);
-    ln_close();
     if (!used_thumb)
         pal_refresh();
+    g_dirty = true;
 }
 
 static cairo_surface_t *wp_item_surface(int i) {
