@@ -74,6 +74,7 @@ anchor = '    ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],\n'
 if anchor in s:
     ins_at = anchor
     for key, line in [
+        ('["MODKEY", "e", "spawn", "fioren-fm"]', '    ["MODKEY", "e", "spawn", "fioren-fm"],\n'),
         ("RTMIN+1", '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'),
         ("RTMIN+2", '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'),
         ("RTMIN+3", '    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],\n'),

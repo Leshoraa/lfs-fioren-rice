@@ -55,6 +55,7 @@ TARGET="/mnt/lfs-install"
 PG_WORK="$TARGET/tmp/progressive-build"
 UT_WORK="$TARGET/tmp/underterm-build"
 BAR_WORK="$TARGET/tmp/fioren-bar-build"
+FM_WORK="$TARGET/tmp/fioren-fm-build"
 DOAS_WORK="$TARGET/tmp/opendoas-build"
 NIX_WORK="$TARGET/tmp/nix-install"
 RES_BAK=""
@@ -69,7 +70,7 @@ cleanup() {
         fi
         rm -f "$RES_BAK"
     fi
-    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$DOAS_WORK" "$NIX_WORK"
+    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$DOAS_WORK" "$NIX_WORK"
     for d in dev/pts dev sys proc; do
         mountpoint -q "$TARGET/$d" && umount "$TARGET/$d"
     done
@@ -116,7 +117,7 @@ for b in $req_bins; do
     command -v "$b" >/dev/null 2>&1 || missing="$missing bin:$b"
 done
 
-req_pkgs="wayland-client cairo pangocairo pango gobject-2.0 gio-2.0 alsa xkbcommon"
+req_pkgs="wayland-client cairo pangocairo pango gobject-2.0 gio-2.0 alsa xkbcommon zlib libpng16"
 [ "${SKIP_PG:-0}" -eq 0 ] && req_pkgs="$req_pkgs wlroots-0.20 scenefx-0.5 wayland-server libinput pixman-1 libdrm"
 [ "${SKIP_UT:-0}" -eq 0 ] && req_pkgs="$req_pkgs wayland-cursor pixman-1 fontconfig freetype2 harfbuzz libpng zlib"
 for p in $req_pkgs; do
@@ -141,12 +142,13 @@ echo "PREREQ_OK"
 echo "=== [2/8] Installing /etc configs & /usr/local helpers ==="
 install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d" \
     "$TARGET/etc/udev/rules.d" "$TARGET/etc/fioren-bar" "$TARGET/etc/progressive" \
-    "$TARGET/etc/underterm" \
+    "$TARGET/etc/underterm" "$TARGET/etc/fioren-fm" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar"
+    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm"
 
 install -m 644 "$REPO/etc/fioren-bar/config.conf"       "$TARGET/etc/fioren-bar/config.conf"
+install -m 644 "$REPO/etc/fioren-fm/config.conf"        "$TARGET/etc/fioren-fm/config.conf"
 install -m 644 "$REPO/etc/underterm/config"             "$TARGET/etc/underterm/config"
 install -m 644 "$REPO/etc/starship.toml"                "$TARGET/etc/starship.toml"
 install -m 644 "$REPO/etc/profile.d/starship.sh"        "$TARGET/etc/profile.d/starship.sh"
@@ -185,6 +187,7 @@ install -m 755 "$REPO/bin/wl-run"            "$TARGET/usr/local/bin/wl-run"
 install -m 755 "$REPO/bin/wifi-tui"          "$TARGET/usr/local/sbin/wifi-tui"
 install -m 755 "$REPO/bin/fioren-suspend"    "$TARGET/usr/local/sbin/fioren-suspend"
 install -m 644 "$REPO/share/applications/wifi-tui.desktop" "$TARGET/usr/share/applications/wifi-tui.desktop"
+install -m 644 "$REPO/share/applications/fioren-fm.desktop" "$TARGET/usr/share/applications/fioren-fm.desktop"
 
 # 3. Fonts & wallpapers
 echo "=== [3/8] Installing font & wallpapers ==="
@@ -255,6 +258,21 @@ make clean && make
 install -m 755 fioren-bar /usr/bin/fioren-bar
 strip --strip-unneeded /usr/bin/fioren-bar 2>/dev/null || true
 ldd /usr/bin/fioren-bar | grep "not found" || echo "BAR_LDD_OK"
+'
+
+# 6b. fioren-fm (native Wayland file manager + zip/tar + image compress + D&D)
+echo "=== [6b/8] Building & installing fioren-fm ==="
+rm -rf "$FM_WORK"
+mkdir -p "$FM_WORK"
+cp -a "$REPO/fioren-fm"/{fioren-fm.c,config.h,fs_ops.h,zip_ops.h,img_ops.h,render.h,stb_image.h,Makefile} "$FM_WORK/"
+cp -a "$REPO/fioren-fm"/{fioren-fm.c,config.h,fs_ops.h,zip_ops.h,img_ops.h,render.h,stb_image.h,Makefile} "$TARGET/usr/src/fioren-fm/"
+chroot "$TARGET" /bin/bash -c '
+set -euo pipefail
+cd /tmp/fioren-fm-build
+make clean && make
+install -m 755 fioren-fm /usr/bin/fioren-fm
+strip --strip-unneeded /usr/bin/fioren-fm 2>/dev/null || true
+ldd /usr/bin/fioren-fm | grep "not found" || echo "FM_LDD_OK"
 '
 
 # 7. Optional: OpenDoas v6.8.2 (no PAM)

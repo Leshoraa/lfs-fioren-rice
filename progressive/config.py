@@ -249,6 +249,7 @@ keys = [
     ["MODKEY", "Return", "cameracenter", None],
     ["MODKEY", "t", "spawn", "underterm"],
     ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],
+    ["MODKEY", "e", "spawn", "fioren-fm"],
     ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],
     ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],
     ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],

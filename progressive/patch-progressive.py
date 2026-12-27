@@ -1460,6 +1460,7 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["MODKEY", "Return", "cameracenter", None],\n'
             '    ["MODKEY", "t", "spawn", "underterm"],\n'
             '    ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],\n'
+            '    ["MODKEY", "e", "spawn", "fioren-fm"],\n'
             '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'
             '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'
             '    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],\n'
