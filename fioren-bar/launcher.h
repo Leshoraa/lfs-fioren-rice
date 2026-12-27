@@ -630,7 +630,7 @@ static void ln_tick_anim(void) {
         } else if (p <= 0.0) {
             g_ln_prog = g_ln_anim_from;
         } else {
-            g_ln_prog = g_ln_anim_from + (g_ln_anim_to - g_ln_anim_from) * p;
+            g_ln_prog = g_ln_anim_from + (g_ln_anim_to - g_ln_anim_from) * ease_out_cubic(p);
         }
         g_dirty = true;
     }

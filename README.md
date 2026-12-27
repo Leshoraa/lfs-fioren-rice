@@ -12,7 +12,7 @@ Solid opaque `#0B0B0C` capsule, `25 px` logical height (`30 px` device height at
 ![fioren-bar states](assets/01-bar.png)
 
 ### C2 Morph Launcher (`launcher.h`)
-Triggered via `Super+D` (`pkill -USR1 -x fioren-bar`). The bar surface expands downward (`150 ms` open / `100 ms` close `easeOutCubic`) while `exclusive_zone` stays fixed at `bar_height`.
+Triggered via `Super+D` (`pkill -USR1 -x fioren-bar`). The bar surface expands downward (`230 ms` open / `180 ms` close symmetric `easeOutCubic`) while `exclusive_zone` stays fixed at `bar_height`.
 
 ![C2 Morph Launcher](assets/02-launcher.png)
 

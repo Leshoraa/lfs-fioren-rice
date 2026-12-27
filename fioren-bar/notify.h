@@ -506,9 +506,9 @@ static void nt_render_toasts(void) {
     for (int i = 0; i < g_ntoasts; i++) {
         ToastItem *t = &g_toasts[i];
         double age = now - t->born_at;
-        double a = age < 0.12 ? ease_out_cubic(age / 0.12) : 1.0;
+        double a = age < 0.20 ? ease_out_cubic(age / 0.20) : 1.0;
         double rem = t->expire_at - now;
-        if (rem < 0.14) a = fmin(a, rem > 0.0 ? rem / 0.14 : 0.0);
+        if (rem < 0.20) a = fmin(a, rem > 0.0 ? ease_out_cubic(rem / 0.20) : 0.0);
         double y = t->y0;
         double h = card_h[i];
         double ins = g_cfg.border_w * 0.5;
@@ -683,7 +683,7 @@ static void nt_dock_sync_geom(int compact_w, int target_w, int target_h,
 
     if (want) {
         if (g_dock_prog.to < 0.5)
-            anim_set_target_dur(&g_dock_prog, 1.0, 0.15);
+            anim_set_target_dur(&g_dock_prog, 1.0, 0.24);
         if (g_dock_last_h <= 0.0) {
             g_dock_h_anim.cur = g_dock_h_anim.from = g_dock_h_anim.to = want_h;
             g_dock_h_anim.anim = false;
@@ -691,22 +691,22 @@ static void nt_dock_sync_geom(int compact_w, int target_w, int target_h,
             g_dock_w_anim.anim = false;
         } else {
             if (fabs(want_h - g_dock_last_h) > 0.5)
-                anim_set_target_dur(&g_dock_h_anim, want_h, 0.14);
+                anim_set_target_dur(&g_dock_h_anim, want_h, 0.22);
             if (fabs(want_w - g_dock_last_w) > 0.5)
-                anim_set_target_dur(&g_dock_w_anim, want_w, 0.14);
+                anim_set_target_dur(&g_dock_w_anim, want_w, 0.22);
         }
         g_dock_last_h = want_h;
         g_dock_last_w = want_w;
     } else {
         if (g_dock_prog.to > 0.5)
-            anim_set_target_dur(&g_dock_prog, 0.0, 0.11);
+            anim_set_target_dur(&g_dock_prog, 0.0, 0.20);
         if (!g_dock_prog.anim && g_dock_prog.cur <= 0.001) {
             g_dock_last_h = 0.0;
             g_dock_last_w = 0.0;
         }
     }
 
-    double pe = ease_out_cubic(g_dock_prog.cur);
+    double pe = g_dock_prog.cur;
     if (pe <= 0.001) {
         *out_bar_w = compact_w;
         *out_bar_h = g_cfg.bar_height;

@@ -315,7 +315,7 @@ static void wp_scan_and_start(void) {
 
 static double wp_scroll_eased(void) {
     if (!g_wp_scroll.anim) return g_wp_scroll.cur;
-    double dur = g_wp_scroll.dur > 0.001 ? g_wp_scroll.dur : 0.18;
+    double dur = g_wp_scroll.dur > 0.001 ? g_wp_scroll.dur : 0.22;
     double p = fmax(0.0, fmin(1.0, (anim_now_sec() - g_wp_scroll.t0) / dur));
     return g_wp_scroll.from + (g_wp_scroll.to - g_wp_scroll.from) * ease_out_cubic(p);
 }
@@ -329,7 +329,7 @@ static void wp_set_sel(int idx) {
     g_wp_scroll.cur = cur;
     g_wp_scroll.from = cur;
     g_wp_scroll.to = (double)idx;
-    g_wp_scroll.dur = 0.18;
+    g_wp_scroll.dur = 0.22;
     g_wp_scroll.t0 = anim_now_sec();
     g_wp_scroll.anim = fabs((double)idx - cur) > 1e-4;
     g_dirty = true;

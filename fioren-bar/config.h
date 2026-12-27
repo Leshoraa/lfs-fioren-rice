@@ -219,18 +219,18 @@ static void cfg_set_defaults(void) {
     g_cfg.cava_min_h = 1.5;
     g_cfg.cava_fps = 20;
 
-    g_cfg.ws_anim_open = 0.18;
-    g_cfg.ws_anim_close = 0.13;
-    g_cfg.drawer_anim_open = 0.20;
-    g_cfg.drawer_anim_close = 0.12;
+    g_cfg.ws_anim_open = 0.25;
+    g_cfg.ws_anim_close = 0.21;
+    g_cfg.drawer_anim_open = 0.27;
+    g_cfg.drawer_anim_close = 0.22;
 
     g_cfg.ln_width = 524.0;
     g_cfg.ln_body_h = 228.0;
     g_cfg.ln_left_w = 178.0;
     g_cfg.ln_rows = 5;
-    g_cfg.ln_anim_open = 0.15;
-    g_cfg.ln_anim_close = 0.10;
-    g_cfg.ln_sel_anim = 0.11;
+    g_cfg.ln_anim_open = 0.23;
+    g_cfg.ln_anim_close = 0.18;
+    g_cfg.ln_sel_anim = 0.15;
     g_cfg.ln_cursor_blink = 0.53;
     g_cfg.ln_wallpaper[0] = 0;
     snprintf(g_cfg.wall_dir, sizeof(g_cfg.wall_dir), "/usr/share/wallpapers/Walls");
@@ -247,7 +247,7 @@ static void cfg_set_defaults(void) {
     g_cfg.osd_dock_h = 34;
     g_cfg.osd_margin_top = 8;
     g_cfg.osd_hold_sec = 1.45;
-    g_cfg.osd_fade_sec = 0.13;
+    g_cfg.osd_fade_sec = 0.20;
 
     g_cfg.toast_enabled = true;
     g_cfg.toast_max = 4;

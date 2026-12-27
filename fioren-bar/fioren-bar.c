@@ -232,9 +232,16 @@ static void anim_set_target_dur(AnimScalar *a, double target, double dur) {
     a->anim = true;
 }
 
+static double ease_out_cubic(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    double inv = 1.0 - t;
+    return 1.0 - inv * inv * inv;
+}
+
 static bool anim_tick(AnimScalar *a) {
     if (!a->anim) return false;
-    double dur = a->dur > 0.001 ? a->dur : 0.14;
+    double dur = a->dur > 0.001 ? a->dur : 0.22;
     double p = (anim_now_sec() - a->t0) / dur;
     if (p >= 1.0) {
         a->cur = a->to;
@@ -242,15 +249,9 @@ static bool anim_tick(AnimScalar *a) {
         return true;
     }
     if (p < 0.0) p = 0.0;
-    a->cur = a->from + (a->to - a->from) * p;
+    /* Ease per transition so both open and close decelerate cleanly to zero velocity. */
+    a->cur = a->from + (a->to - a->from) * ease_out_cubic(p);
     return true;
-}
-
-static double ease_out_cubic(double t) {
-    if (t <= 0.0) return 0.0;
-    if (t >= 1.0) return 1.0;
-    double inv = 1.0 - t;
-    return 1.0 - inv * inv * inv;
 }
 
 static Color lerp_color(Color a, Color b, double t) {
@@ -1930,8 +1931,8 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
         l_ws[i] = make_layout(cr, letter, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.ws_font_px, NULL, NULL);
         double ap = g_tags[i].urgent ? 1.0 : g_ws_act[i].cur;
         double hp = g_ws_hov[i].cur;
-        ws_act_e[i] = g_tags[i].urgent ? 1.0 : ease_out_cubic(ap);
-        ws_hov_e[i] = ease_out_cubic(hp);
+        ws_act_e[i] = g_tags[i].urgent ? 1.0 : ap;
+        ws_hov_e[i] = hp;
         double t = ws_act_e[i] + ws_hov_e[i] * (1.0 - fmax(0.0, fmin(1.0, ap)));
         ws_pill_t[i] = fmax(0.0, fmin(1.0, t));
         ws_w[i] = g_cfg.ws_slot_w + (g_cfg.ws_pill_w - g_cfg.ws_slot_w) * ws_pill_t[i];
@@ -1939,7 +1940,7 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     }
     for (int i = 0; i < nws - 1; i++) {
         double gp = fmax(ws_pill_t[i], ws_pill_t[i + 1]);
-        ws_total_w += g_cfg.ws_pill_gap * ease_out_cubic(gp);
+        ws_total_w += g_cfg.ws_pill_gap * gp;
     }
 
     double snd_px = g_media.active ? g_cfg.media_note_px : g_cfg.sound_font_px;
@@ -1970,9 +1971,9 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             media_txt_w += g_cfg.media_cava_gap + cava_w;
     }
 
-    double snd_e = g_media.active ? 0.0 : ease_out_cubic(g_snd_anim.cur);
-    double net_e = ease_out_cubic(g_net_anim.cur);
-    double bat_e = ease_out_cubic(g_bat_anim.cur);
+    double snd_e = g_media.active ? 0.0 : g_snd_anim.cur;
+    double net_e = g_net_anim.cur;
+    double bat_e = g_bat_anim.cur;
 
     char vol_txt[16] = "", mic_txt[24] = "";
     int vol_dw = 0, mic_dw = 0;
@@ -2057,8 +2058,7 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     double rad = g_cfg.radius;
     bool dock_crit = false;
     if (g_ln_prog > 0.001) {
-        double p = g_ln_prog > 1.0 ? 1.0 : g_ln_prog;
-        lt = 1.0 - pow(1.0 - p, 3.0);
+        lt = g_ln_prog > 1.0 ? 1.0 : g_ln_prog;
         double panel_w = (g_ln_mode == 5) ? PWR_PANEL_W : ((g_ln_mode == 4) ? CC_PANEL_W : ((g_ln_mode == 3) ? CLIP_PANEL_W : ((g_ln_mode == 2) ? WP_PANEL_W : g_cfg.ln_width)));
         double panel_h = (g_ln_mode == 5) ? PWR_PANEL_H : ((g_ln_mode == 4) ? CC_PANEL_H : ((g_ln_mode == 3) ? CLIP_PANEL_H : ((g_ln_mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h)));
         double target_w = fmax((double)compact_w, panel_w);
@@ -2112,9 +2112,9 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             if (pt > 0.01) {
                 double hp = g_ws_hov[i].cur;
                 Color bgc = urg ? g_pal.secondary
-                          : lerp_color(g_pal.color12, g_pal.secondary, g_tags[i].active ? 0.0 : (hp > 0.0 ? 1.0 : 0.0));
+                          : lerp_color(g_pal.color12, g_pal.secondary, g_tags[i].active ? 0.0 : hp);
                 if (hov && !g_tags[i].active && !urg)
-                    bgc = g_pal.secondary;
+                    bgc = lerp_color(g_pal.color12, g_pal.secondary, hp);
                 rounded_rect(cr, x, cy - g_cfg.ws_pill_h * 0.5, w, g_cfg.ws_pill_h, urg ? g_cfg.ws_urg_radius : g_cfg.ws_radius);
                 set_color(cr, with_alpha(bgc, pt));
                 cairo_fill(cr);
@@ -2125,7 +2125,7 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
 
             double gap_next = 0.0;
             if (i + 1 < nws)
-                gap_next = g_cfg.ws_pill_gap * ease_out_cubic(fmax(ws_pill_t[i], ws_pill_t[i + 1]));
+                gap_next = g_cfg.ws_pill_gap * fmax(ws_pill_t[i], ws_pill_t[i + 1]);
             if (g_nhits < 64)
                 g_hits[g_nhits++] = (HitBox){ x, 0, w + gap_next * 0.5, hdr_h, HIT_WS, i + 1 };
             x += w + gap_next;
@@ -3009,7 +3009,7 @@ int main(void) {
             nfds += n_alsa;
         }
 
-        int poll_ms = (g_ln_animating || g_ln_sel_anim || g_wp_scroll.anim || ui_anims_active()) ? 12
+        int poll_ms = (g_ln_animating || g_ln_sel_anim || g_wp_scroll.anim || ui_anims_active()) ? 8
                     : (g_ln_open ? (g_kbd_rep_key ? 15 : g_cfg.fast_poll_ms) : g_cfg.fast_poll_ms);
         int np = nt_poll_ms();
         if (np < poll_ms) poll_ms = np;
