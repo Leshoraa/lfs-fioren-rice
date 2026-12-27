@@ -1367,7 +1367,7 @@ static void open_entry_ctx_menu(double x, double y, int entry_idx) {
             add_ctx(CTX_COPY, "\uf0c5", "Copy", "Ctrl+C", true);
             add_ctx(CTX_CUT, "\uf0c4", "Cut", "Ctrl+X", false);
             add_ctx(CTX_COPY_PATH, "\uf0ea", "Copy Path", "", false);
-            if (sel == 1) add_ctx(CTX_RENAME, "\uf303", "Rename", "F2", true);
+            if (sel == 1) add_ctx(CTX_RENAME, "\uf040", "Rename", "F2", true);
             add_ctx(CTX_TRASH, "\uf1f8", "Move to Trash", "Del", sel != 1);
             add_ctx(CTX_DELETE, "\uf00d", "Delete Permanently", "Shift+Del", false);
             add_ctx(CTX_PROPS, "\uf05a", "Properties", "", true);
