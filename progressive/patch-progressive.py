@@ -13,7 +13,7 @@ Fixes every requirement strictly on top of upstream Progressive:
   - Super+Arrows -> focus_dir: flies & zooms smoothly onto neighbor window (like clicking it)
   - Super+Shift+Arrows -> resize (+/- 50px)
   - Super+d -> pkill -USR1 -x fioren-bar (C2 morph launcher), Super+t -> underterm
-  - autostart = ["fioren-bar"], rootimage = wallhaven-jedpzw.jpg
+  - autostart = ["fioren-bar"], rootimage read from /etc/fioren-wallpaper at startup
 """
 import os
 import re
@@ -430,8 +430,24 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
     # 6. default/config.py: Arch scale 1.2, natural sliding, exact shortcuts, fioren-bar C2 launcher
     patch_file(root, "default/config.py", [
         (
+            'class Appearance:',
+            'def _fioren_initial_wall():\n'
+            '    import os\n'
+            '    try:\n'
+            '        with open("/etc/fioren-wallpaper", "r", encoding="utf-8") as f:\n'
+            '            p = os.path.expanduser(f.readline().strip())\n'
+            '        if p and os.path.isfile(p):\n'
+            '            return p\n'
+            '    except OSError:\n'
+            '        pass\n'
+            '    return "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"\n'
+            '\n'
+            '\n'
+            'class Appearance:'
+        ),
+        (
             '    rootimage = ""',
-            '    rootimage = "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"'
+            '    rootimage = _fioren_initial_wall()'
         ),
         (
             '    drag_lock = True',

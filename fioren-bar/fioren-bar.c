@@ -1738,16 +1738,6 @@ static void ipc_connect_watch(void) {
     }
     g_ipc_fd = fd;
     g_ipc_len = 0;
-    if (!g_wp_restored_once) {
-        g_wp_restored_once = true;
-        char saved[384];
-        if (read_small_file("/etc/fioren-wallpaper", saved, sizeof(saved)) && saved[0] && access(saved, R_OK) == 0) {
-            snprintf(g_ipc_wp_path, sizeof(g_ipc_wp_path), "%s", saved);
-            char cmd[420];
-            snprintf(cmd, sizeof(cmd), "rootimage %s\n", saved);
-            ipc_send_cmd(cmd);
-        }
-    }
     if (g_pal_ipc_cmd[0])
         ipc_send_cmd(g_pal_ipc_cmd);
 }
@@ -1768,8 +1758,25 @@ static void ipc_handle_line(const char *line) {
         return;
     }
     if (!strcmp(ev, "rootimage")) {
-        char wp[384];
-        if (pipc_json_get(line, "path", wp, sizeof(wp)) && wp[0] && strcmp(wp, g_ipc_wp_path) != 0) {
+        char wp[384] = "";
+        bool got = pipc_json_get(line, "path", wp, sizeof(wp));
+        if (!g_wp_restored_once) {
+            g_wp_restored_once = true;
+            char saved[384];
+            if (read_small_file("/etc/fioren-wallpaper", saved, sizeof(saved)) &&
+                saved[0] && access(saved, R_OK) == 0) {
+                if (!got || strcmp(saved, wp) != 0) {
+                    snprintf(g_ipc_wp_path, sizeof(g_ipc_wp_path), "%s", saved);
+                    char cmd[420];
+                    snprintf(cmd, sizeof(cmd), "rootimage %s\n", saved);
+                    ipc_send_cmd(cmd);
+                    return;
+                }
+                snprintf(g_ipc_wp_path, sizeof(g_ipc_wp_path), "%s", wp);
+                return;
+            }
+        }
+        if (got && wp[0] && strcmp(wp, g_ipc_wp_path) != 0) {
             snprintf(g_ipc_wp_path, sizeof(g_ipc_wp_path), "%s", wp);
             g_reload = 1;
         }

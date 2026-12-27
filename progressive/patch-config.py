@@ -6,8 +6,29 @@ import sys
 path = sys.argv[1]
 s = open(path, "r", encoding="utf-8").read()
 
+WALL_HELPER = (
+    'def _fioren_initial_wall():\n'
+    '    import os\n'
+    '    try:\n'
+    '        with open("/etc/fioren-wallpaper", "r", encoding="utf-8") as f:\n'
+    '            p = os.path.expanduser(f.readline().strip())\n'
+    '        if p and os.path.isfile(p):\n'
+    '            return p\n'
+    '    except OSError:\n'
+    '        pass\n'
+    '    return "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"\n'
+    '\n'
+    '\n'
+)
+
+changed = 0
+if 'def _fioren_initial_wall():' not in s and 'class Appearance:' in s:
+    s = s.replace('class Appearance:', WALL_HELPER + 'class Appearance:', 1)
+    changed += 1
+
 repls = [
-    ('    rootimage = ""', '    rootimage = "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"'),
+    ('    rootimage = ""', '    rootimage = _fioren_initial_wall()'),
+    ('    rootimage = "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"', '    rootimage = _fioren_initial_wall()'),
     ('["MODKEY", "Return", "spawn", "foot"]', '["MODKEY", "Return", "spawn", "underterm"]'),
     ('["MODKEY", "t", "spawn", "foot"]', '["MODKEY", "t", "spawn", "underterm"]'),
     ('["MODKEY", "d", "spawn", "wmenu-run"]', '["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"]'),
@@ -15,7 +36,6 @@ repls = [
     ('    zoom_step = 1.15', '    zoom_step = 1.09'),
 ]
 
-changed = 0
 for old, new in repls:
     if new in s:
         continue

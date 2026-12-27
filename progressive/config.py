@@ -15,12 +15,24 @@
 # Durations are milliseconds. Animations are always enabled.
 
 
+def _fioren_initial_wall():
+    import os
+    try:
+        with open("/etc/fioren-wallpaper", "r", encoding="utf-8") as f:
+            p = os.path.expanduser(f.readline().strip())
+        if p and os.path.isfile(p):
+            return p
+    except OSError:
+        pass
+    return "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"
+
+
 class Appearance:
     sloppyfocus = True                    # focus follows the mouse
     bypass_surface_visibility = False     # keep idle inhibitors working when hidden
     rootcolor = "0x05060aff"              # the void behind everything (fades to a new value on reload)
     fullscreen_bg = "0x000000ff"
-    rootimage = "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"                        # wallpaper, e.g. "~/Pictures/wall.jpg"; "" = none. An unreadable or
+    rootimage = _fioren_initial_wall()                        # wallpaper, e.g. "~/Pictures/wall.jpg"; "" = none. An unreadable or
                                           # broken image is not applied. It fades in on reload as well.
     rootimage_zoom = 1.35                 # wallpaper magnification at zoom_max relative to zoom_min (1.0 = never zooms)
     rootimage_pan = 0.3                   # share of the camera movement the wallpaper follows (0 = fixed)
