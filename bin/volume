@@ -1,0 +1,48 @@
+#!/bin/sh
+# Volume control: prefers PipeWire (wpctl), falls back to ALSA (amixer)
+set -u
+export PATH="$HOME/.nix-profile/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-$(id -u)}"
+
+if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && command -v wpctl >/dev/null 2>&1; then
+    case "${1:-get}" in
+        up)
+            wpctl set-mute @DEFAULT_AUDIO_SINK@ 0
+            wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+
+            ;;
+        down)
+            wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-
+            ;;
+        mute)
+            wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+            ;;
+        micmute)
+            wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle
+            ;;
+        get)
+            wpctl get-volume @DEFAULT_AUDIO_SINK@
+            ;;
+        *)
+            echo "usage: volume up|down|mute|micmute|get" >&2
+            exit 1
+            ;;
+    esac
+    exit 0
+fi
+
+card=""
+for c in 0 1 2 3; do
+    if amixer -c "$c" sget Master >/dev/null 2>&1; then
+        card="$c"
+        break
+    fi
+done
+[ -n "$card" ] || { echo "no Master mixer control" >&2; exit 1; }
+case "${1:-get}" in
+    up)      amixer -c "$card" -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -q sset Master 5%+ ;;
+    down)    amixer -c "$card" -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -q sset Master 5%- ;;
+    mute)    amixer -c "$card" -q sset Master toggle ;;
+    micmute) amixer -c "$card" -q sset Capture toggle ;;
+    get)     amixer -c "$card" sget Master | awk -F'[][]' '/%/ {print $2, $4; exit}' ;;
+    *)       echo "usage: volume up|down|mute|micmute|get" >&2; exit 1 ;;
+esac

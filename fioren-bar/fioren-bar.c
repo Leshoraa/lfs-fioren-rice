@@ -314,6 +314,11 @@ static void nt_dock_sync_geom(int compact_w, int target_w, int target_h,
                               int *out_bar_w, int *out_bar_h, double *out_alpha);
 static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
                          double osd_h, const double card_h[8]);
+static bool nt_dock_needs_frame(void);
+
+/* Wayland VSync frame callback for smooth animations & drain bar */
+static struct wl_callback *g_frame_cb = NULL;
+static double g_last_render_ts = 0.0;
 
 /* Progressive IPC */
 static int g_ipc_fd = -1;
@@ -2467,9 +2472,34 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     for (int i = 0; i < nws; i++) g_object_unref(l_ws[i]);
 }
 
+static bool bar_needs_continuous_redraw(void) {
+    return g_ln_animating || g_ln_w_anim.anim || g_ln_h_anim.anim ||
+           g_ln_content_a.anim || g_ln_sel_anim || g_wp_scroll.anim ||
+           ui_anims_active() || nt_dock_needs_frame();
+}
+
+static void on_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
+    (void)data;
+    (void)time;
+    wl_callback_destroy(cb);
+    if (g_frame_cb == cb) g_frame_cb = NULL;
+    if (bar_needs_continuous_redraw()) g_dirty = true;
+}
+
+static const struct wl_callback_listener g_frame_listener = {
+    .done = on_frame_done,
+};
+
 static void render(void) {
     if (!g_configured || !g_shm || !g_surface) return;
+    double now_ts = anim_now_sec();
+    if (g_frame_cb && (now_ts - g_last_render_ts) < 0.05) return;
+    if (g_frame_cb) {
+        wl_callback_destroy(g_frame_cb);
+        g_frame_cb = NULL;
+    }
     g_dirty = false;
+    g_last_render_ts = now_ts;
 
     int bar_w = 1, bar_h = g_cfg.bar_height;
     cairo_surface_t *msurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
@@ -2519,6 +2549,10 @@ static void render(void) {
     }
     wl_surface_attach(g_surface, sb->buf, 0, 0);
     wl_surface_damage_buffer(g_surface, 0, 0, sb->w, sb->h);
+    if (bar_needs_continuous_redraw() && !g_frame_cb) {
+        g_frame_cb = wl_surface_frame(g_surface);
+        wl_callback_add_listener(g_frame_cb, &g_frame_listener, NULL);
+    }
     wl_surface_commit(g_surface);
 }
 
@@ -3182,8 +3216,8 @@ int main(void) {
                 g_dirty = true;
         }
 
-        if (g_dirty) render();
         nt_tick_and_render();
+        if (g_dirty) render();
         if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) break;
 
         struct pollfd fds[12];
@@ -3213,8 +3247,9 @@ int main(void) {
             nfds += n_alsa;
         }
 
-        int poll_ms = (g_ln_animating || g_ln_w_anim.anim || g_ln_h_anim.anim || g_ln_content_a.anim || g_ln_sel_anim || g_wp_scroll.anim || ui_anims_active()) ? 8
-                    : (g_ln_open ? (g_kbd_rep_key ? 15 : g_cfg.fast_poll_ms) : g_cfg.fast_poll_ms);
+        int poll_ms = g_frame_cb ? 50
+                    : (bar_needs_continuous_redraw() ? 8
+                    : (g_ln_open ? (g_kbd_rep_key ? 15 : g_cfg.fast_poll_ms) : g_cfg.fast_poll_ms));
         int np = nt_poll_ms();
         if (np < poll_ms) poll_ms = np;
         if (g_ln_open && ln_cursor_tick()) g_dirty = true;
@@ -3264,6 +3299,7 @@ int main(void) {
     if (g_viewport) wp_viewport_destroy(g_viewport);
     if (g_frac_mgr) wp_fractional_scale_manager_v1_destroy(g_frac_mgr);
     if (g_viewporter) wp_viewporter_destroy(g_viewporter);
+    if (g_frame_cb) wl_callback_destroy(g_frame_cb);
     if (g_surface) wl_surface_destroy(g_surface);
     if (g_ptr) wl_pointer_destroy(g_ptr);
     if (g_seat) wl_seat_destroy(g_seat);

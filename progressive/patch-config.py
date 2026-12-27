@@ -52,6 +52,8 @@ repls = [
     ('["MODKEY", "d", "spawn", "wmenu-run"]', '["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"]'),
     ('["MODKEY", "d", "spawn", "mew-run"]', '["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"]'),
     ('    zoom_step = 1.15', '    zoom_step = 1.09'),
+    ('    scenefx_corner_radius = 12', '    scenefx_corner_radius = 0'),
+    ('["NONE", "Print", "spawn", "fioren-shot area"]', '["NONE", "Print", "spawn", "fioren-shot full"]'),
 ]
 
 for old, new in repls:
@@ -81,7 +83,15 @@ if anchor in s:
         ("RTMIN+4", '    ["ALT", "p", "spawn", "pkill -RTMIN+4 -x fioren-bar"],\n'),
         ('["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"]', '    ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],\n'),
         ('["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"]', '    ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],\n'),
-        ('["NONE", "Print", "spawn", "fioren-shot area"]', '    ["NONE", "Print", "spawn", "fioren-shot area"],\n'),
+        ('["NONE", "Print", "spawn", "fioren-shot full"]', '    ["NONE", "Print", "spawn", "fioren-shot full"],\n'),
+        ('XF86MonBrightnessUp', '    ["NONE", "XF86MonBrightnessUp", "spawn", "/usr/local/bin/brightness up"],\n'),
+        ('XF86MonBrightnessDown', '    ["NONE", "XF86MonBrightnessDown", "spawn", "/usr/local/bin/brightness down"],\n'),
+        ('XF86AudioRaiseVolume', '    ["NONE", "XF86AudioRaiseVolume", "spawn", "/usr/local/bin/volume up"],\n'),
+        ('XF86AudioLowerVolume', '    ["NONE", "XF86AudioLowerVolume", "spawn", "/usr/local/bin/volume down"],\n'),
+        ('XF86AudioMute', '    ["NONE", "XF86AudioMute", "spawn", "/usr/local/bin/volume mute"],\n'),
+        ('XF86AudioMicMute', '    ["NONE", "XF86AudioMicMute", "spawn", "/usr/local/bin/volume micmute"],\n'),
+        ('XF86KbdBrightnessUp', '    ["NONE", "XF86KbdBrightnessUp", "spawn", "sh -c \'f=/sys/class/leds/asus::kbd_backlight/brightness; m=/sys/class/leds/asus::kbd_backlight/max_brightness; [ -w \\"$f\\" ] && { v=$(( $(cat \\"$f\\") + 1 )); mx=$(cat \\"$m\\"); [ \\"$v\\" -gt \\"$mx\\" ] && v=$mx; echo \\"$v\\" > \\"$f\\"; }\'"],\n'),
+        ('XF86KbdBrightnessDown', '    ["NONE", "XF86KbdBrightnessDown", "spawn", "sh -c \'f=/sys/class/leds/asus::kbd_backlight/brightness; [ -w \\"$f\\" ] && { v=$(( $(cat \\"$f\\") - 1 )); [ \\"$v\\" -lt 0 ] && v=0; echo \\"$v\\" > \\"$f\\"; }\'"],\n'),
     ]:
         if key not in s:
             s = s.replace(ins_at, ins_at + line, 1)

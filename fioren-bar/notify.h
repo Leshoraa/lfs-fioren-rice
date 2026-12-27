@@ -149,7 +149,6 @@ static AnimScalar g_dock_h_anim = {0};
 static AnimScalar g_dock_w_anim = {0};
 static double g_dock_last_h = 0.0;
 static double g_dock_last_w = 0.0;
-static double g_dock_drain_ts = 0.0;
 static struct wl_surface *g_toast_surface = NULL;
 static struct zwlr_layer_surface_v1 *g_toast_layer = NULL;
 static struct wp_viewport *g_toast_viewport = NULL;
@@ -1004,34 +1003,47 @@ static void nt_drain_queue(void) {
     }
 }
 
+static bool nt_dock_has_drain(void) {
+    if (!g_cfg.dock_mode || !g_cfg.notify_drain_bar || g_ntoasts <= 0) return false;
+    for (int i = 0; i < g_ntoasts; i++) {
+        if (g_toasts[i].duration > 0.0 && g_toasts[i].duration < 3600.0)
+            return true;
+    }
+    return false;
+}
+
+static bool nt_dock_needs_frame(void) {
+    if (!g_cfg.dock_mode) return false;
+    if (g_dock_prog.anim || g_dock_h_anim.anim || g_dock_w_anim.anim) return true;
+    if (g_osd.active && fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05) return true;
+    return nt_dock_has_drain();
+}
+
 static int nt_poll_ms(void) {
     double now = anim_now_sec();
     if (g_cfg.dock_mode) {
+        if (g_frame_cb) return 50;
         if (g_dock_prog.anim || g_dock_h_anim.anim || g_dock_w_anim.anim)
-            return 14;
+            return 8;
         if (g_osd.active && (fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05 || now >= g_osd.hide_at))
-            return 14;
-        if (g_ntoasts > 0 && g_cfg.notify_drain_bar) {
-            for (int i = 0; i < g_ntoasts; i++) {
-                if (g_toasts[i].duration > 0.0 && g_toasts[i].duration < 3600.0)
-                    return 33;
-            }
-        }
+            return 8;
+        if (nt_dock_has_drain())
+            return 16;
         return g_cfg.fast_poll_ms;
     }
     if (g_osd.surface != NULL) {
         if (g_osd.dirty || fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05 || now >= g_osd.hide_at)
-            return 14;
+            return 8;
         double wait_s = g_osd.hide_at - now;
         int ms = (int)ceil(wait_s * 1000.0);
-        if (ms < 14) ms = 14;
+        if (ms < 8) ms = 8;
         if (ms > g_cfg.fast_poll_ms) ms = g_cfg.fast_poll_ms;
         return ms;
     }
     if (g_ntoasts > 0) {
         for (int i = 0; i < g_ntoasts; i++) {
             if (now - g_toasts[i].born_at < 0.16 || g_toasts[i].expire_at - now < 0.18)
-                return 16;
+                return 8;
         }
         return g_cfg.fast_poll_ms;
     }
@@ -1065,8 +1077,7 @@ static void nt_tick_and_render(void) {
             for (int i = g_ntoasts - 1; i >= 0; i--) {
                 if (now >= g_toasts[i].expire_at) nt_remove_toast_at(i, 1);
             }
-            if (g_ntoasts > 0 && g_cfg.notify_drain_bar && now - g_dock_drain_ts >= 0.032) {
-                g_dock_drain_ts = now;
+            if (nt_dock_has_drain() && (!g_frame_cb || now - g_last_render_ts >= 0.05)) {
                 g_dirty = true;
             }
         }

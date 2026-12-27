@@ -48,7 +48,7 @@ class Appearance:
     scenefx_shadow_color_focus = "0x000000b0"
     scenefx_shadow_blur_sigma = 20
     scenefx_shadow_blur_sigma_focus = 30
-    scenefx_corner_radius = 12
+    scenefx_corner_radius = 0
 
 
 # Number of tags (workspaces) of every monitor, 1..32. Every tag keeps its own windows,
@@ -256,7 +256,15 @@ keys = [
     ["ALT", "p", "spawn", "pkill -RTMIN+4 -x fioren-bar"],
     ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],
     ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],
-    ["NONE", "Print", "spawn", "fioren-shot area"],
+    ["NONE", "Print", "spawn", "fioren-shot full"],
+    ["NONE", "XF86MonBrightnessUp", "spawn", "/usr/local/bin/brightness up"],
+    ["NONE", "XF86MonBrightnessDown", "spawn", "/usr/local/bin/brightness down"],
+    ["NONE", "XF86AudioRaiseVolume", "spawn", "/usr/local/bin/volume up"],
+    ["NONE", "XF86AudioLowerVolume", "spawn", "/usr/local/bin/volume down"],
+    ["NONE", "XF86AudioMute", "spawn", "/usr/local/bin/volume mute"],
+    ["NONE", "XF86AudioMicMute", "spawn", "/usr/local/bin/volume micmute"],
+    ["NONE", "XF86KbdBrightnessUp", "spawn", "sh -c 'f=/sys/class/leds/asus::kbd_backlight/brightness; m=/sys/class/leds/asus::kbd_backlight/max_brightness; [ -w \"$f\" ] && { v=$(( $(cat \"$f\") + 1 )); mx=$(cat \"$m\"); [ \"$v\" -gt \"$mx\" ] && v=$mx; echo \"$v\" > \"$f\"; }'"],
+    ["NONE", "XF86KbdBrightnessDown", "spawn", "sh -c 'f=/sys/class/leds/asus::kbd_backlight/brightness; [ -w \"$f\" ] && { v=$(( $(cat \"$f\") - 1 )); [ \"$v\" -lt 0 ] && v=0; echo \"$v\" > \"$f\"; }'"],
     ["MODKEY", "q", "killclient", None],
     ["MODKEY|SHIFT", "q", "quit", None],
     ["MODKEY", "f", "togglefullscreen", None],

@@ -6,8 +6,13 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
     chmod 0700 "$XDG_RUNTIME_DIR"
     export XDG_RUNTIME_DIR
 fi
+export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin"
 export XDG_SESSION_TYPE=wayland
 export LIBSEAT_BACKEND=seatd
+export NO_AT_BRIDGE=1
+export GTK_A11Y=none
+export MALLOC_ARENA_MAX=2
+export MALLOC_MMAP_THRESHOLD_=131072
 export UNDERTERM_CONFIG=/etc/underterm/config
 export UNDERTERM_COLORS=/tmp/fioren-theme/colors
 mkdir -p /tmp/fioren-theme
@@ -18,7 +23,7 @@ exec dbus-run-session sh -c '
     if command -v pipewire >/dev/null 2>&1; then
         pipewire &
         PWS="$PWS $!"
-        sleep 0.15
+        sleep 0.25
         if command -v wireplumber >/dev/null 2>&1; then
             wireplumber &
             PWS="$PWS $!"

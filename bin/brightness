@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+bl=""
+for d in /sys/class/backlight/amdgpu_bl* /sys/class/backlight/*; do
+    [ -e "$d/brightness" ] && { bl="$d"; break; }
+done
+[ -n "$bl" ] || { echo "no backlight device" >&2; exit 1; }
+cur=$(cat "$bl/brightness")
+max=$(cat "$bl/max_brightness")
+step=$(( max / 20 ))
+[ "$step" -lt 1 ] && step=1
+case "${1:-get}" in
+    up)   val=$(( cur + step )); [ "$val" -gt "$max" ] && val="$max"; echo "$val" > "$bl/brightness" ;;
+    down) val=$(( cur - step )); [ "$val" -lt 1 ] && val=1; echo "$val" > "$bl/brightness" ;;
+    get)  echo "$(( cur * 100 / max ))%" ;;
+    *)    echo "usage: brightness up|down|get" >&2; exit 1 ;;
+esac

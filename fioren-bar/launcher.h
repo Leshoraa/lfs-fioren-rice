@@ -688,6 +688,7 @@ static void ln_set_kbd_interactivity(bool exclusive) {
         exclusive ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
                   : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
     if (g_surface) wl_surface_commit(g_surface);
+    if (g_dpy) wl_display_flush(g_dpy);
 }
 
 static void ln_reset_cursor(void) {

@@ -884,9 +884,17 @@ def main():
             "\tcam_use_curve(m, cfg.animation_curve_camera);\n"
             "\tcam_follow(&m->cam, f, now, cfg.animation_duration_camera, &to);\n"
             "\twake_monitor(m);\n}",
+            "static bool\nbody_is_filled(Monitor *m, Body *b)\n{\n"
+            "\tif (!m || !b || b->prev_w <= 1.0 || b->prev_h <= 1.0)\n"
+            "\t\treturn false;\n"
+            "\tdouble bw = b->w > 1.0 ? b->w : b->hx * 2.0;\n"
+            "\tdouble bh = b->h > 1.0 ? b->h : b->hz * 2.0;\n"
+            "\treturn bw <= m->w.width && bh <= m->w.height;\n}\n\n"
             "static double\nwindow_fit_zoom(Monitor *m, Body *b)\n{\n"
             "\tdouble bw = MAX(100.0, b->w > 1.0 ? b->w : b->hx * 2.0);\n"
             "\tdouble bh = MAX(80.0, b->h > 1.0 ? b->h : b->hz * 2.0);\n"
+            "\tif (body_is_filled(m, b))\n"
+            "\t\treturn clampd(1.0, cfg.zoom_min, cfg.zoom_max);\n"
             "\tdouble zx = 0.84 * m->w.width / (bw + 48.0);\n"
             "\tdouble zy = 0.84 * m->w.height / (bh + 48.0);\n"
             "\tdouble z = MIN(zx, zy);\n"
@@ -917,6 +925,10 @@ def main():
             "static void\nworld_fly_to(Monitor *m, Body *b, double now, bool refit)\n"
             "{\n\tCamState to = cam_goal(m);\n\tBody *f;\n\n"
             "\tif (!b || !uni_contains(m->uni, b))\n\t\treturn;\n"
+            "\tif (body_is_filled(m, b)) {\n"
+            "\t\tworld_fly_to_exact(m, b, now);\n"
+            "\t\treturn;\n"
+            "\t}\n"
             "\tm->overview = false;\n"
             "\tm->zoom_smoothing = false;\n"
             "\tf = follow_target(m, b);\n"
@@ -934,6 +946,26 @@ def main():
         (
             "\tif (!tag_load(m, t))\n\t\treturn;\n\tnt->seen = true;",
             "\tif (!tag_load(m, t))\n\t\treturn;\n\tm->zoom_smoothing = false;\n\tnt->seen = true;"
+        ),
+    ])
+
+    # 2c. layer_shell.h: restore keyboard focus when a mapped layer drops keyboard_interactive to NONE
+    patch_file(root, "src/shell/layer_shell.h", [
+        (
+            "\tarrangelayers(l->mon);\n}\n\nstatic void\ncreatelayersurface",
+            "\tif (l == exclusive_focus &&\n"
+            "\t\t\tlayer_surface->current.keyboard_interactive ==\n"
+            "\t\t\tZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {\n"
+            "\t\texclusive_focus = NULL;\n"
+            "\t\tarrangelayers(l->mon);\n"
+            "\t\tif (!exclusive_focus &&\n"
+            "\t\t\t\tl->layer_surface->surface == seat->keyboard_state.focused_surface) {\n"
+            "\t\t\tfocusclient(focustop(selmon), 1);\n"
+            "\t\t}\n"
+            "\t\tmotionnotify(0, NULL, 0, 0, 0, 0);\n"
+            "\t\treturn;\n"
+            "\t}\n\n"
+            "\tarrangelayers(l->mon);\n}\n\nstatic void\ncreatelayersurface"
         ),
     ])
 
@@ -1416,6 +1448,10 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    rootimage = _fioren_initial_wall()'
         ),
         (
+            '    scenefx_corner_radius = 12',
+            '    scenefx_corner_radius = 0'
+        ),
+        (
             '    animation_duration_color = 700        # rootcolor / star_color / starfield / rootimage changing after a reload',
             '    animation_duration_color = 420        # rootcolor / star_color / starfield / rootimage changing after a reload'
         ),
@@ -1467,7 +1503,15 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["ALT", "p", "spawn", "pkill -RTMIN+4 -x fioren-bar"],\n'
             '    ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],\n'
             '    ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],\n'
-            '    ["NONE", "Print", "spawn", "fioren-shot area"],'
+            '    ["NONE", "Print", "spawn", "fioren-shot full"],\n'
+            '    ["NONE", "XF86MonBrightnessUp", "spawn", "/usr/local/bin/brightness up"],\n'
+            '    ["NONE", "XF86MonBrightnessDown", "spawn", "/usr/local/bin/brightness down"],\n'
+            '    ["NONE", "XF86AudioRaiseVolume", "spawn", "/usr/local/bin/volume up"],\n'
+            '    ["NONE", "XF86AudioLowerVolume", "spawn", "/usr/local/bin/volume down"],\n'
+            '    ["NONE", "XF86AudioMute", "spawn", "/usr/local/bin/volume mute"],\n'
+            '    ["NONE", "XF86AudioMicMute", "spawn", "/usr/local/bin/volume micmute"],\n'
+            '    ["NONE", "XF86KbdBrightnessUp", "spawn", "sh -c \'f=/sys/class/leds/asus::kbd_backlight/brightness; m=/sys/class/leds/asus::kbd_backlight/max_brightness; [ -w \\"$f\\" ] && { v=$(( $(cat \\"$f\\") + 1 )); mx=$(cat \\"$m\\"); [ \\"$v\\" -gt \\"$mx\\" ] && v=$mx; echo \\"$v\\" > \\"$f\\"; }\'"],\n'
+            '    ["NONE", "XF86KbdBrightnessDown", "spawn", "sh -c \'f=/sys/class/leds/asus::kbd_backlight/brightness; [ -w \\"$f\\" ] && { v=$(( $(cat \\"$f\\") - 1 )); [ \\"$v\\" -lt 0 ] && v=0; echo \\"$v\\" > \\"$f\\"; }\'"],'
         ),
         (
             '    ["MODKEY", "f", "togglefullscreen", None],',
