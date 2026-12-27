@@ -29,7 +29,7 @@ Triggered via `Super+V` (`pkill -RTMIN+2 -x fioren-bar`) or the `Clip` chip. Use
 ![Clipboard History](assets/05-clipboard.png)
 
 ### Control Center & Notifications (`control.h`)
-Triggered exclusively via `Super+N` (`pkill -RTMIN+3 -x fioren-bar`, no tab inside `Apps | Run | Walls | Clip`). Deep `#0B0B0C` outline-only layout (`620x318 px`): `2D`/`3D` mode pill, `Wi-Fi` / `Bluetooth` / `DND` / `CPU Boost` quick tiles, `Quiet | Balanced | Perf` profile bar, live `Hairline Diamond` sliders (click/drag/scroll for Volume, Microphone, Brightness), media controls, and per-app grouped notification stacks with click-to-expand, individual dismiss, app-group clear, and flat `Clear All`.
+Triggered exclusively via `Super+N` (`pkill -RTMIN+3 -x fioren-bar`, no tab inside `Apps | Run | Walls | Clip`). Deep `#0B0B0C` outline-only layout (`620x318 px`): `2D`/`3D` mode pill, `Wi-Fi` / `Bluetooth` / `DND` (filled moon) / `Limit Charge` (portable `80%`/`100%` battery threshold with 2 h AC auto-reset) quick tiles, `Quiet | Balanced | Perf` profile bar, live `Hairline Diamond` sliders (click/drag/scroll for Volume, Microphone, Brightness), media controls, and per-app grouped notification stacks with click-to-expand, individual dismiss, app-group clear, and flat `Clear All`.
 
 ![Control Center](assets/06-control.png)
 
@@ -98,7 +98,7 @@ Idempotent patcher targeting upstream Progressive (`85ff702`).
 - `etc/nix/nix.conf` + `etc/profile.d/nix.sh`: single-user Nix (`build-users-group =`, `sandbox = false`, `filter-syscalls = true`, `max-jobs = 4`, `cores = 3`, `download-buffer-size = 134217728`, `auto-optimise-store = true`, `nix-command flakes`).
 - `etc/profile.d/wayland-apps.sh`: global native Wayland environment variables.
 - `etc/profile.d/zz-auto-progressive.sh`: auto-starts `start-progressive` on interactive non-root `tty1` login (sourced after `nix.sh` and `wayland-apps.sh`); drops back to shell if launch fails, logs out on clean exit, and leaves `tty2` as a plain shell.
-- `etc/local.d/vivobook-sysfs.start` + `etc/udev/rules.d/`: grants `video` group write access to backlight, `platform_profile`, AMD EPP, and CPU boost, and restores `/etc/fioren-power-profile` on boot.
+- `etc/local.d/vivobook-sysfs.start` + `etc/udev/rules.d/`: grants `video` group write access to backlight, `platform_profile`, AMD EPP, Bluetooth rfkill `soft`, and `charge_control_end_threshold` (portable across laptops); persists and restores `/etc/fioren-{power-profile,wallpaper,charge-limit,bluetooth,brightness,audio}` (Wi-Fi stays auto-on).
 
 ## Layout
 
@@ -124,7 +124,7 @@ etc/
   local.d/vivobook-sysfs.start     Boot sysfs permissions, profile and wallpaper state
   nix/nix.conf
   profile.d/{nix,wayland-apps,zz-auto-progressive}.sh
-  udev/rules.d/{50-amd-epp,90-backlight}.rules
+  udev/rules.d/{50-amd-epp,90-backlight,92-bluetooth-rfkill,99-battery-charge-threshold}.rules
 fioren-bar/                        C source (config.h, launcher.h, notify.h, control.h, power.h, palette.h, wallpaper.h, clipboard.h, Makefile)
 fonts/NotoSerif-SemiBoldItalic.ttf
 progressive/

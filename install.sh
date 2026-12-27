@@ -153,6 +153,8 @@ install -m 644 "$REPO/etc/nix/nix.conf"                 "$TARGET/etc/nix/nix.con
 install -m 755 "$REPO/etc/local.d/vivobook-sysfs.start" "$TARGET/etc/local.d/vivobook-sysfs.start"
 install -m 644 "$REPO/etc/udev/rules.d/50-amd-epp.rules"   "$TARGET/etc/udev/rules.d/50-amd-epp.rules"
 install -m 644 "$REPO/etc/udev/rules.d/90-backlight.rules" "$TARGET/etc/udev/rules.d/90-backlight.rules"
+install -m 644 "$REPO/etc/udev/rules.d/92-bluetooth-rfkill.rules" "$TARGET/etc/udev/rules.d/92-bluetooth-rfkill.rules"
+install -m 644 "$REPO/etc/udev/rules.d/99-battery-charge-threshold.rules" "$TARGET/etc/udev/rules.d/99-battery-charge-threshold.rules"
 
 if [ ! -e "$TARGET/etc/fioren-power-profile" ]; then
     echo "balanced" > "$TARGET/etc/fioren-power-profile"
@@ -160,7 +162,11 @@ fi
 if [ ! -e "$TARGET/etc/fioren-wallpaper" ]; then
     echo "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg" > "$TARGET/etc/fioren-wallpaper"
 fi
-for sf in /etc/fioren-power-profile /etc/fioren-wallpaper; do
+if [ ! -e "$TARGET/etc/fioren-charge-limit" ]; then
+    echo "80" > "$TARGET/etc/fioren-charge-limit"
+fi
+for sf in /etc/fioren-power-profile /etc/fioren-wallpaper /etc/fioren-charge-limit /etc/fioren-audio /etc/fioren-brightness /etc/fioren-bluetooth; do
+    [ -e "$TARGET$sf" ] || : > "$TARGET$sf"
     chroot "$TARGET" chgrp video "$sf" 2>/dev/null || true
     chmod 664 "$TARGET$sf"
 done

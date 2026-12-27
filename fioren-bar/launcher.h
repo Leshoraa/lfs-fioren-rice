@@ -369,7 +369,7 @@ static bool g_clip_preview = false;
 
 static void cc_on_open(void);
 static void cc_toggle_bt(void);
-static void cc_toggle_boost(void);
+static void cc_toggle_charge(void);
 static void cc_toggle_mode_3d(void);
 static void nt_toggle_dnd(void);
 static void toggle_sound_mute(void);
@@ -928,7 +928,7 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
     if (g_ln_mode == 4) {
         if (sym == XKB_KEY_d || sym == XKB_KEY_D) nt_toggle_dnd();
         else if (sym == XKB_KEY_m || sym == XKB_KEY_M) toggle_sound_mute();
-        else if (sym == XKB_KEY_b || sym == XKB_KEY_B) cc_toggle_boost();
+        else if (sym == XKB_KEY_b || sym == XKB_KEY_B) cc_toggle_charge();
         else if (sym == XKB_KEY_Up || sym == XKB_KEY_k) {
             if (g_cc_scroll > 0) { g_cc_scroll--; g_dirty = true; }
         } else if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {

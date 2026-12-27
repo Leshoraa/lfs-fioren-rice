@@ -12,13 +12,22 @@ typedef struct {
     int max_urgency;
 } CcNotifGroup;
 
+#define CC_BT_STATE_FILE      "/etc/fioren-bluetooth"
+#define CC_CHG_STATE_FILE     "/etc/fioren-charge-limit"
+#define CC_CHG_LEGACY_FILE    "/etc/asus-battery-charge-threshold"
+#define CC_CHG_SOAK_FILE      "/tmp/fioren-charge-soak"
+#define CC_CHG_SOAK_SEC       7200
+
 /* g_cc_3d_mode, g_cc_expanded_app, g_cc_scroll, g_cc_drag_slider, g_cc_ngroups
  * are declared in launcher.h / fioren-bar.c before this header is included. */
 static bool g_cc_bt_present = false;
 static bool g_cc_bt_on = false;
 static char g_cc_bt_rfkill[160] = "";
-static bool g_cc_boost_present = false;
-static bool g_cc_boost_on = false;
+static bool g_cc_chg_present = false;
+static int g_cc_chg_limit = 80;
+static char g_cc_chg_path[256] = "";
+static char g_cc_chg_bat_dir[200] = "";
+static int64_t g_cc_chg_soak_rem = -1;
 static char g_cc_wifi_ssid[64] = "";
 static double g_cc_state_ts = 0.0;
 
@@ -57,15 +66,133 @@ static void cc_refresh_bt(void) {
         g_cc_bt_present = true;
 }
 
-static void cc_refresh_boost(void) {
-    char v[16];
-    if (read_small_file("/sys/devices/system/cpu/cpufreq/boost", v, sizeof(v))) {
-        g_cc_boost_present = true;
-        g_cc_boost_on = (atoi(v) != 0);
-    } else {
-        g_cc_boost_present = false;
-        g_cc_boost_on = false;
+/* Portable battery charge threshold detection across BAT0/BAT1/BATT sysfs nodes. */
+static void cc_refresh_charge(void) {
+    g_cc_chg_present = false;
+    g_cc_chg_path[0] = 0;
+    g_cc_chg_bat_dir[0] = 0;
+
+    DIR *d = opendir("/sys/class/power_supply");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (de->d_name[0] == '.') continue;
+            if (strncmp(de->d_name, "BAT", 3) != 0) continue;
+            char tp[256], v[16];
+            snprintf(tp, sizeof(tp), "/sys/class/power_supply/%.64s/charge_control_end_threshold", de->d_name);
+            if (read_small_file(tp, v, sizeof(v))) {
+                snprintf(g_cc_chg_bat_dir, sizeof(g_cc_chg_bat_dir), "/sys/class/power_supply/%.64s", de->d_name);
+                snprintf(g_cc_chg_path, sizeof(g_cc_chg_path), "%s", tp);
+                int th = atoi(v);
+                g_cc_chg_limit = (th >= 95) ? 100 : 80;
+                g_cc_chg_present = true;
+                break;
+            }
+        }
+        closedir(d);
     }
+}
+
+static void cc_write_charge_val(int val) {
+    val = (val >= 95) ? 100 : 80;
+    if (g_cc_chg_path[0]) {
+        FILE *f = fopen(g_cc_chg_path, "w");
+        if (f) { fprintf(f, "%d\n", val); fclose(f); }
+    }
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", val);
+    state_save_str(CC_CHG_STATE_FILE, buf);
+    if (access(CC_CHG_LEGACY_FILE, W_OK) == 0)
+        state_save_str(CC_CHG_LEGACY_FILE, buf);
+    if (val == 80) {
+        unlink(CC_CHG_SOAK_FILE);
+        g_cc_chg_soak_rem = -1;
+    }
+    g_cc_chg_limit = val;
+}
+
+static void cc_restore_charge_limit(void) {
+    cc_refresh_charge();
+    if (!g_cc_chg_present) return;
+    char v[16] = "";
+    int want = 80;
+    if (read_small_file(CC_CHG_STATE_FILE, v, sizeof(v)) && v[0])
+        want = (atoi(v) >= 95) ? 100 : 80;
+    else if (read_small_file(CC_CHG_LEGACY_FILE, v, sizeof(v)) && v[0])
+        want = (atoi(v) >= 95) ? 100 : 80;
+    FILE *f = fopen(g_cc_chg_path, "w");
+    if (f) { fprintf(f, "%d\n", want); fclose(f); }
+    g_cc_chg_limit = want;
+}
+
+/* Auto-revert 100% -> 80% after 2h (7200s) soaking at >= 99% on AC (matches Arch/LFS rule). */
+static void cc_tick_charge_soak(void) {
+    if (!g_cc_chg_present || !g_cc_chg_bat_dir[0]) return;
+    if (g_cc_chg_limit != 100) {
+        if (g_cc_chg_soak_rem >= 0) {
+            unlink(CC_CHG_SOAK_FILE);
+            g_cc_chg_soak_rem = -1;
+        }
+        return;
+    }
+    char cp[256], sp[256], cv[16] = "", sv[32] = "";
+    snprintf(cp, sizeof(cp), "%s/capacity", g_cc_chg_bat_dir);
+    snprintf(sp, sizeof(sp), "%s/status", g_cc_chg_bat_dir);
+    int cap = read_small_file(cp, cv, sizeof(cv)) ? atoi(cv) : 0;
+    bool on_ac = read_small_file(sp, sv, sizeof(sv)) && strcmp(sv, "Discharging") != 0;
+    if (cap >= 99 && on_ac) {
+        int64_t now = (int64_t)time(NULL);
+        int64_t start = now;
+        char tv[32] = "";
+        if (read_small_file(CC_CHG_SOAK_FILE, tv, sizeof(tv)) && tv[0]) {
+            start = strtoll(tv, NULL, 10);
+            if (start <= 0 || start > now) start = now;
+        } else {
+            FILE *tf = fopen(CC_CHG_SOAK_FILE, "w");
+            if (tf) { fprintf(tf, "%lld\n", (long long)now); fclose(tf); }
+        }
+        int64_t rem = (int64_t)CC_CHG_SOAK_SEC - (now - start);
+        if (rem <= 0) {
+            cc_write_charge_val(80);
+            g_dirty = true;
+        } else {
+            g_cc_chg_soak_rem = rem;
+        }
+    } else {
+        if (g_cc_chg_soak_rem >= 0) {
+            unlink(CC_CHG_SOAK_FILE);
+            g_cc_chg_soak_rem = -1;
+        }
+    }
+}
+
+static void cc_apply_bt_state(bool on) {
+    if (g_cc_bt_rfkill[0]) {
+        FILE *f = fopen(g_cc_bt_rfkill, "w");
+        if (f) {
+            fprintf(f, "%d\n", on ? 0 : 1);
+            fclose(f);
+            g_cc_bt_on = on;
+            return;
+        }
+    }
+    if (access("/usr/bin/bluetoothctl", X_OK) == 0) {
+        spawn_cmd(on ? "bluetoothctl power on" : "bluetoothctl power off");
+        g_cc_bt_on = on;
+    } else if (access("/usr/sbin/rfkill", X_OK) == 0 || access("/usr/bin/rfkill", X_OK) == 0) {
+        spawn_cmd(on ? "rfkill unblock bluetooth" : "rfkill block bluetooth");
+        g_cc_bt_on = on;
+    }
+}
+
+static void cc_restore_bt(void) {
+    cc_refresh_bt();
+    if (!g_cc_bt_present) return;
+    char v[16] = "";
+    if (!read_small_file(CC_BT_STATE_FILE, v, sizeof(v)) || !v[0]) return;
+    bool want_on = (strcmp(v, "on") == 0 || strcmp(v, "1") == 0);
+    if (want_on != g_cc_bt_on)
+        cc_apply_bt_state(want_on);
 }
 
 static void cc_refresh_ssid(void) {
@@ -105,7 +232,7 @@ static void cc_refresh_state(bool force) {
     if (!force && now - g_cc_state_ts < 2.0) return;
     g_cc_state_ts = now;
     cc_refresh_bt();
-    cc_refresh_boost();
+    cc_refresh_charge();
     cc_refresh_ssid();
 }
 
@@ -118,37 +245,16 @@ static void cc_on_open(void) {
 static void cc_toggle_bt(void) {
     if (!g_cc_bt_present) return;
     bool next = !g_cc_bt_on;
-    if (g_cc_bt_rfkill[0]) {
-        FILE *f = fopen(g_cc_bt_rfkill, "w");
-        if (f) {
-            fprintf(f, "%d\n", next ? 0 : 1);
-            fclose(f);
-            g_cc_bt_on = next;
-            g_dirty = true;
-            return;
-        }
-    }
-    if (access("/usr/bin/bluetoothctl", X_OK) == 0) {
-        spawn_cmd(next ? "bluetoothctl power on" : "bluetoothctl power off");
-        g_cc_bt_on = next;
-        g_dirty = true;
-    } else if (access("/usr/sbin/rfkill", X_OK) == 0 || access("/usr/bin/rfkill", X_OK) == 0) {
-        spawn_cmd(next ? "rfkill unblock bluetooth" : "rfkill block bluetooth");
-        g_cc_bt_on = next;
-        g_dirty = true;
-    }
+    cc_apply_bt_state(next);
+    state_save_str(CC_BT_STATE_FILE, next ? "on" : "off");
+    g_dirty = true;
 }
 
-static void cc_toggle_boost(void) {
-    if (!g_cc_boost_present) return;
-    bool next = !g_cc_boost_on;
-    FILE *f = fopen("/sys/devices/system/cpu/cpufreq/boost", "w");
-    if (f) {
-        fprintf(f, "%d\n", next ? 1 : 0);
-        fclose(f);
-        g_cc_boost_on = next;
-        g_dirty = true;
-    }
+static void cc_toggle_charge(void) {
+    if (!g_cc_chg_present) return;
+    int next = (g_cc_chg_limit == 80) ? 100 : 80;
+    cc_write_charge_val(next);
+    g_dirty = true;
 }
 
 static void cc_toggle_mode_3d(void) {
@@ -462,7 +568,7 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
     draw_ln_text_c(cr, g_cc_3d_mode ? "3D" : "2D", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
                    6.7, lx + lw - 12.0, y + 18.0, with_alpha(g_cc_3d_mode ? g_pal.color0 : g_pal.fg, a));
 
-    /* 2x2 quick tiles: Wi-Fi, Bluetooth, DND, CPU Boost */
+    /* 2x2 quick tiles: Wi-Fi, Bluetooth, DND (filled moon), Limit Charge */
     double tw = (lw - 8.0) * 0.5, th = 38.0;
     bool wifi_on = (g_net.type == 1 || g_net.type == 2);
     cc_draw_tile(cr, lx, y + 36.0, tw, th, "\U000f0928", "Wi-Fi",
@@ -471,11 +577,22 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
     cc_draw_tile(cr, lx + tw + 8.0, y + 36.0, tw, th, "\uf293", "Bluetooth",
                  !g_cc_bt_present ? "N/A" : (g_cc_bt_on ? "On" : "Off"),
                  g_cc_bt_present && g_cc_bt_on, a, HIT_CC_BT, 0);
-    cc_draw_tile(cr, lx, y + 36.0 + th + 7.0, tw, th, "\uf1f6", "DND",
+    cc_draw_tile(cr, lx, y + 36.0 + th + 7.0, tw, th, "\U000f0f65", "DND",
                  g_nt_dnd ? "Active" : "Off", g_nt_dnd, a, HIT_CC_DND, 0);
-    cc_draw_tile(cr, lx + tw + 8.0, y + 36.0 + th + 7.0, tw, th, "\uf0e7", "CPU Boost",
-                 !g_cc_boost_present ? "N/A" : (g_cc_boost_on ? "Enabled" : "Off"),
-                 g_cc_boost_present && g_cc_boost_on, a, HIT_CC_BOOST, 0);
+    char chg_sub[32];
+    if (!g_cc_chg_present) {
+        snprintf(chg_sub, sizeof(chg_sub), "N/A");
+    } else if (g_cc_chg_limit == 80) {
+        snprintf(chg_sub, sizeof(chg_sub), "80%% cap");
+    } else if (g_cc_chg_soak_rem >= 0) {
+        long mins = (long)((g_cc_chg_soak_rem + 59) / 60);
+        snprintf(chg_sub, sizeof(chg_sub), "100%% \xc2\xb7 %ldh%02ldm", mins / 60, mins % 60);
+    } else {
+        snprintf(chg_sub, sizeof(chg_sub), "100%% full");
+    }
+    cc_draw_tile(cr, lx + tw + 8.0, y + 36.0 + th + 7.0, tw, th,
+                 (g_cc_chg_limit == 80) ? "\uf241" : "\uf240", "Limit Charge",
+                 chg_sub, g_cc_chg_present && g_cc_chg_limit == 80, a, HIT_CC_CHARGE, 0);
 
     /* Power profile selector (outline-only container) */
     double py = y + 128.0, ph = 25.0;

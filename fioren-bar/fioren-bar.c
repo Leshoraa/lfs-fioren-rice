@@ -78,7 +78,7 @@ typedef enum {
     HIT_CC_WIFI,
     HIT_CC_BT,
     HIT_CC_DND,
-    HIT_CC_BOOST,
+    HIT_CC_CHARGE,
     HIT_CC_MODE3D,
     HIT_CC_PROFILE,
     HIT_CC_SLIDER,
@@ -963,6 +963,90 @@ static int alsa_fill_pollfds(struct pollfd *dst, int cap) {
     return got > 0 ? got : 0;
 }
 
+static bool g_audio_restored = false;
+static double g_start_mono = 0.0;
+
+static void state_save_str(const char *path, const char *val) {
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "%s\n", val);
+        fclose(f);
+    }
+}
+
+static void save_audio_state(void) {
+    if (g_sound.vol < 0) return;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d %d %d %d",
+             g_sound.vol, g_sound.muted ? 1 : 0,
+             g_sound.mic_vol >= 0 ? g_sound.mic_vol : -1,
+             g_sound.mic_muted ? 1 : 0);
+    state_save_str("/etc/fioren-audio", buf);
+}
+
+static void save_backlight_state(int pct) {
+    if (pct < 1) pct = 1;
+    if (pct > 100) pct = 100;
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", pct);
+    state_save_str("/etc/fioren-brightness", buf);
+}
+
+static void restore_backlight_state(void) {
+    if (!g_bl.present || g_bl.max_raw <= 0) return;
+    char v[16] = "";
+    if (!read_small_file("/etc/fioren-brightness", v, sizeof(v)) || !v[0]) return;
+    int pct = atoi(v);
+    if (pct < 1) pct = 1;
+    if (pct > 100) pct = 100;
+    long nv = (long)llround((double)g_bl.max_raw * (double)pct / 100.0);
+    if (nv < 1) nv = 1;
+    if (nv > g_bl.max_raw) nv = g_bl.max_raw;
+    char bp[384];
+    snprintf(bp, sizeof(bp), "%s/brightness", g_bl.dir);
+    FILE *f = fopen(bp, "w");
+    if (f) {
+        fprintf(f, "%ld\n", nv);
+        fclose(f);
+    }
+}
+
+static void restore_audio_state(void) {
+    if (g_audio_restored || !g_alsa_mx || !g_alsa_elem) return;
+    g_audio_restored = true;
+    char v[64] = "";
+    if (!read_small_file("/etc/fioren-audio", v, sizeof(v)) || !v[0]) return;
+    int vol = -1, muted = 0, mvol = -1, mmuted = 0;
+    int n = sscanf(v, "%d %d %d %d", &vol, &muted, &mvol, &mmuted);
+    if (n < 2) return;
+    if (vol >= 0 && vol <= 100) {
+        long vmin = 0, vmax = 100;
+        snd_mixer_selem_get_playback_volume_range(g_alsa_elem, &vmin, &vmax);
+        if (vmax > vmin) {
+            long nv = vmin + (long)llround((double)(vmax - vmin) * (double)vol / 100.0);
+            snd_mixer_selem_set_playback_volume_all(g_alsa_elem, nv);
+        }
+        if (snd_mixer_selem_has_playback_switch(g_alsa_elem))
+            snd_mixer_selem_set_playback_switch_all(g_alsa_elem, muted ? 0 : 1);
+    }
+    if (n >= 4 && mvol >= 0 && mvol <= 100 && g_alsa_cap_elem &&
+        snd_mixer_selem_has_capture_volume(g_alsa_cap_elem)) {
+        long vmin = 0, vmax = 100;
+        snd_mixer_selem_get_capture_volume_range(g_alsa_cap_elem, &vmin, &vmax);
+        if (vmax > vmin) {
+            long nv = vmin + (long)llround((double)(vmax - vmin) * (double)mvol / 100.0);
+            snd_mixer_selem_set_capture_volume_all(g_alsa_cap_elem, nv);
+        }
+        if (snd_mixer_selem_has_capture_switch(g_alsa_cap_elem))
+            snd_mixer_selem_set_capture_switch_all(g_alsa_cap_elem, mmuted ? 0 : 1);
+    }
+    alsa_read_state();
+}
+
+static void cc_restore_bt(void);
+static void cc_restore_charge_limit(void);
+static void cc_tick_charge_soak(void);
+
 static void alsa_handle_events(void) {
     if (!g_alsa_mx) return;
     int old_vol = g_sound.vol, old_mv = g_sound.mic_vol;
@@ -973,17 +1057,21 @@ static void alsa_handle_events(void) {
         return;
     }
     if (g_sound.vol != old_vol || g_sound.muted != old_muted) {
+        if (g_audio_restored && (anim_now_sec() - g_start_mono) > 3.0) save_audio_state();
         g_dirty = true;
         osd_show_volume(g_sound.vol, g_sound.muted);
     } else if (g_sound.mic_present && (g_sound.mic_vol != old_mv || g_sound.mic_muted != old_mm)) {
+        if (g_audio_restored && (anim_now_sec() - g_start_mono) > 3.0) save_audio_state();
         if (g_sound_hover) g_dirty = true;
         osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
     }
 }
 
 static void update_sound(void) {
-    if (alsa_open())
+    if (alsa_open()) {
+        restore_audio_state();
         alsa_read_state();
+    }
 }
 
 static void toggle_sound_mute(void) {
@@ -997,6 +1085,7 @@ static void toggle_sound_mute(void) {
             alsa_unmute_sub(g_alsa_mx, "Headphone");
         }
         alsa_read_state();
+        save_audio_state();
         g_dirty = true;
         osd_show_volume(g_sound.vol, g_sound.muted);
     } else if (access("/usr/bin/wpctl", X_OK) == 0) {
@@ -1030,6 +1119,7 @@ static void adjust_sound_vol(int delta_pct) {
             }
         }
         alsa_read_state();
+        save_audio_state();
         g_dirty = true;
         osd_show_volume(g_sound.vol, g_sound.muted);
     } else if (access("/usr/bin/wpctl", X_OK) == 0) {
@@ -1047,6 +1137,7 @@ static void toggle_mic_mute(void) {
         sw = !sw;
         snd_mixer_selem_set_capture_switch_all(g_alsa_cap_elem, sw);
         alsa_read_state();
+        save_audio_state();
         g_dirty = true;
         osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
     } else if (access("/usr/bin/wpctl", X_OK) == 0) {
@@ -1077,6 +1168,7 @@ static void adjust_mic_vol(int delta_pct) {
                 snd_mixer_selem_set_capture_switch_all(g_alsa_cap_elem, 1);
         }
         alsa_read_state();
+        save_audio_state();
         g_dirty = true;
         osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
     } else if (access("/usr/bin/wpctl", X_OK) == 0) {
@@ -1113,6 +1205,7 @@ static void adjust_backlight(int delta_pct) {
         fprintf(f, "%ld\n", nv);
         fclose(f);
         g_bl.pct = (int)lround((double)nv * 100.0 / (double)mx);
+        save_backlight_state(g_bl.pct);
         g_dirty = true;
         osd_show_brightness(g_bl.pct);
     } else {
@@ -1136,6 +1229,7 @@ static void set_sound_vol_pct(int pct) {
             }
         }
         alsa_read_state();
+        save_audio_state();
         g_dirty = true;
     } else if (access("/usr/bin/wpctl", X_OK) == 0) {
         char cmd[96];
@@ -1157,6 +1251,7 @@ static void set_mic_vol_pct(int pct) {
                 snd_mixer_selem_set_capture_switch_all(g_alsa_cap_elem, 1);
         }
         alsa_read_state();
+        save_audio_state();
         g_dirty = true;
     } else if (access("/usr/bin/wpctl", X_OK) == 0) {
         char cmd[96];
@@ -1181,6 +1276,7 @@ static void set_backlight_pct(int pct) {
         fprintf(f, "%ld\n", nv);
         fclose(f);
         g_bl.pct = (int)lround((double)nv * 100.0 / (double)mx);
+        save_backlight_state(g_bl.pct);
         g_dirty = true;
     }
 }
@@ -2562,8 +2658,8 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             cc_toggle_bt();
         } else if (h->kind == HIT_CC_DND) {
             nt_toggle_dnd();
-        } else if (h->kind == HIT_CC_BOOST) {
-            cc_toggle_boost();
+        } else if (h->kind == HIT_CC_CHARGE) {
+            cc_toggle_charge();
         } else if (h->kind == HIT_CC_MODE3D) {
             cc_toggle_mode_3d();
         } else if (h->kind == HIT_CC_PROFILE) {
@@ -2825,9 +2921,11 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, on_sigchld);
 
+    g_start_mono = anim_now_sec();
     load_palette();
     detect_battery();
     detect_backlight();
+    restore_backlight_state();
     detect_temp();
     update_battery();
     update_backlight();
@@ -2835,6 +2933,8 @@ int main(void) {
     update_profile();
     update_sound();
     update_net();
+    cc_restore_bt();
+    cc_restore_charge_limit();
     read_weather_cache();
     maybe_refresh_weather();
     g_tags[0].active = true;
@@ -2941,8 +3041,11 @@ int main(void) {
         if (!g_alsa_mx) {
             int old_sv = g_sound.vol;
             bool old_sm = g_sound.muted;
-            if (alsa_open() && (old_sv != g_sound.vol || old_sm != g_sound.muted))
-                g_dirty = true;
+            if (alsa_open()) {
+                restore_audio_state();
+                if (old_sv != g_sound.vol || old_sm != g_sound.muted)
+                    g_dirty = true;
+            }
         }
 
         if (now_mono - last_fast >= (double)g_cfg.fast_poll_ms / 1000.0) {
@@ -2953,6 +3056,7 @@ int main(void) {
             update_backlight();
             update_profile();
             if (old_bl != g_bl.pct) {
+                save_backlight_state(g_bl.pct);
                 if (g_bat_hover) g_dirty = true;
                 osd_show_brightness(g_bl.pct);
             }
@@ -2979,6 +3083,7 @@ int main(void) {
             update_net();
             update_battery();
             update_temp();
+            cc_tick_charge_soak();
             media_recompute_active();
             read_weather_cache();
             maybe_refresh_weather();
