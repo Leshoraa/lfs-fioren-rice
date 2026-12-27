@@ -2286,7 +2286,10 @@ int main(int argc, char **argv) {
 
         while (wl_display_prepare_read(g_dpy) != 0)
             wl_display_dispatch_pending(g_dpy);
-        wl_display_flush(g_dpy);
+        if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(g_dpy);
+            break;
+        }
 
         int timeout = (editing || g_rep_key) ? 60 : (g_st.status_msg[0] ? 200 : 500);
         struct pollfd pfds[2] = {
@@ -2294,9 +2297,18 @@ int main(int argc, char **argv) {
             { .fd = g_wake_fd[0], .events = POLLIN },
         };
         int pr = poll(pfds, 2, timeout);
+        if (pr < 0) {
+            wl_display_cancel_read(g_dpy);
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            wl_display_cancel_read(g_dpy);
+            break;
+        }
         if (pr > 0 && (pfds[0].revents & POLLIN)) {
-            wl_display_read_events(g_dpy);
-            wl_display_dispatch_pending(g_dpy);
+            if (wl_display_read_events(g_dpy) < 0) break;
+            if (wl_display_dispatch_pending(g_dpy) < 0) break;
         } else {
             wl_display_cancel_read(g_dpy);
         }

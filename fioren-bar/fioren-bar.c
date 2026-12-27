@@ -842,6 +842,7 @@ static void update_net(void) {
 
 static snd_mixer_t *g_alsa_mx = NULL;
 static snd_mixer_elem_t *g_alsa_elem = NULL;
+static snd_mixer_elem_t *g_alsa_pcm_elem = NULL;
 static snd_mixer_elem_t *g_alsa_cap_elem = NULL;
 static time_t g_alsa_retry_at = 0;
 
@@ -850,6 +851,7 @@ static void alsa_close(void) {
         snd_mixer_close(g_alsa_mx);
         g_alsa_mx = NULL;
         g_alsa_elem = NULL;
+        g_alsa_pcm_elem = NULL;
         g_alsa_cap_elem = NULL;
     }
 }
@@ -864,6 +866,45 @@ static void alsa_unmute_sub(snd_mixer_t *mx, const char *name) {
         snd_mixer_selem_set_playback_switch_all(el, 1);
 }
 
+static void alsa_set_playback_pct(int pct) {
+    if (!g_alsa_elem) return;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    long vmin = 0, vmax = 100;
+    snd_mixer_selem_get_playback_volume_range(g_alsa_elem, &vmin, &vmax);
+    long db_min = 0, db_max = 0;
+    if (snd_mixer_selem_get_playback_dB_range(g_alsa_elem, &db_min, &db_max) == 0 && db_max > db_min) {
+        if (pct <= 0) {
+            snd_mixer_selem_set_playback_volume_all(g_alsa_elem, vmin);
+            if (g_alsa_pcm_elem) {
+                long pmin = 0, pmax = 100;
+                snd_mixer_selem_get_playback_volume_range(g_alsa_pcm_elem, &pmin, &pmax);
+                snd_mixer_selem_set_playback_volume_all(g_alsa_pcm_elem, pmin);
+            }
+        } else {
+            double want_db = (double)db_max + 6000.0 * log10((double)pct / 100.0);
+            double m_db = want_db;
+            if (m_db < (double)db_min) m_db = (double)db_min;
+            if (m_db > (double)db_max) m_db = (double)db_max;
+            snd_mixer_selem_set_playback_dB_all(g_alsa_elem, (long)llround(m_db), 0);
+            if (g_alsa_pcm_elem) {
+                long pmin = 0, pmax = 0, actual_db = (long)llround(m_db);
+                if (snd_mixer_selem_get_playback_dB_range(g_alsa_pcm_elem, &pmin, &pmax) == 0 &&
+                    snd_mixer_selem_get_playback_dB(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &actual_db) == 0) {
+                    long rem = (long)llround(want_db) - actual_db;
+                    long target_pcm = pmax + rem;
+                    if (target_pcm < pmin) target_pcm = pmin;
+                    if (target_pcm > pmax) target_pcm = pmax;
+                    snd_mixer_selem_set_playback_dB_all(g_alsa_pcm_elem, target_pcm, 0);
+                }
+            }
+        }
+    } else if (vmax > vmin) {
+        long nv = vmin + (long)llround((double)(vmax - vmin) * (double)pct / 100.0);
+        snd_mixer_selem_set_playback_volume_all(g_alsa_elem, nv);
+    }
+}
+
 static bool alsa_read_state(void) {
     if (!g_alsa_elem) return false;
     long vmin = 0, vmax = 100, vcur = 0;
@@ -874,7 +915,33 @@ static bool alsa_read_state(void) {
     bool has_sw = snd_mixer_selem_has_playback_switch(g_alsa_elem);
     if (has_sw)
         snd_mixer_selem_get_playback_switch(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &sw);
-    g_sound.vol = (vmax > vmin) ? (int)lround((double)(vcur - vmin) * 100.0 / (double)(vmax - vmin)) : 0;
+    long db_min = 0, db_max = 0, db_cur = 0;
+    if (snd_mixer_selem_get_playback_dB_range(g_alsa_elem, &db_min, &db_max) == 0 &&
+        db_max > db_min &&
+        snd_mixer_selem_get_playback_dB(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &db_cur) == 0) {
+        bool at_floor = (vcur <= vmin);
+        long db_rel = db_cur - db_max;
+        if (g_alsa_pcm_elem) {
+            long pmin = 0, pmax = 100, pcur = 0;
+            long pdb_min = 0, pdb_max = 0, pdb_cur = 0;
+            snd_mixer_selem_get_playback_volume_range(g_alsa_pcm_elem, &pmin, &pmax);
+            if (snd_mixer_selem_get_playback_volume(g_alsa_pcm_elem, SND_MIXER_SCHN_FRONT_LEFT, &pcur) == 0)
+                at_floor = at_floor && (pcur <= pmin);
+            if (snd_mixer_selem_get_playback_dB_range(g_alsa_pcm_elem, &pdb_min, &pdb_max) == 0 &&
+                snd_mixer_selem_get_playback_dB(g_alsa_pcm_elem, SND_MIXER_SCHN_FRONT_LEFT, &pdb_cur) == 0) {
+                long prel = pdb_cur - pdb_max;
+                if (prel < 0) db_rel += prel;
+            }
+        }
+        if (at_floor) {
+            g_sound.vol = 0;
+        } else {
+            if (db_rel > 0) db_rel = 0;
+            g_sound.vol = (int)lround(pow(10.0, (double)db_rel / 6000.0) * 100.0);
+        }
+    } else {
+        g_sound.vol = (vmax > vmin) ? (int)lround((double)(vcur - vmin) * 100.0 / (double)(vmax - vmin)) : 0;
+    }
     if (g_sound.vol < 0) g_sound.vol = 0;
     if (g_sound.vol > 100) g_sound.vol = 100;
     g_sound.muted = has_sw ? (sw == 0) : (g_sound.vol == 0);
@@ -950,8 +1017,17 @@ static bool alsa_open(void) {
                 break;
             celem = NULL;
         }
+        snd_mixer_elem_t *pelem = NULL;
+        if (strcmp(snd_mixer_selem_get_name(elem), "PCM") != 0) {
+            snd_mixer_selem_id_set_index(sid, 0);
+            snd_mixer_selem_id_set_name(sid, "PCM");
+            pelem = snd_mixer_find_selem(mx, sid);
+            if (pelem && !snd_mixer_selem_has_playback_volume(pelem))
+                pelem = NULL;
+        }
         g_alsa_mx = mx;
         g_alsa_elem = elem;
+        g_alsa_pcm_elem = pelem;
         g_alsa_cap_elem = celem;
         alsa_read_state();
         return true;
@@ -1026,12 +1102,7 @@ static void restore_audio_state(void) {
     int n = sscanf(v, "%d %d %d %d", &vol, &muted, &mvol, &mmuted);
     if (n < 2) return;
     if (vol >= 0 && vol <= 100) {
-        long vmin = 0, vmax = 100;
-        snd_mixer_selem_get_playback_volume_range(g_alsa_elem, &vmin, &vmax);
-        if (vmax > vmin) {
-            long nv = vmin + (long)llround((double)(vmax - vmin) * (double)vol / 100.0);
-            snd_mixer_selem_set_playback_volume_all(g_alsa_elem, nv);
-        }
+        alsa_set_playback_pct(vol);
         if (snd_mixer_selem_has_playback_switch(g_alsa_elem))
             snd_mixer_selem_set_playback_switch_all(g_alsa_elem, muted ? 0 : 1);
     }
@@ -1104,25 +1175,19 @@ static void toggle_sound_mute(void) {
 
 static void adjust_sound_vol(int delta_pct) {
     if (alsa_open()) {
-        long vmin = 0, vmax = 100, vcur = 0;
-        snd_mixer_selem_get_playback_volume_range(g_alsa_elem, &vmin, &vmax);
-        snd_mixer_selem_get_playback_volume(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &vcur);
+        alsa_read_state();
         int sw = 1;
         bool has_sw = snd_mixer_selem_has_playback_switch(g_alsa_elem);
         if (has_sw)
             snd_mixer_selem_get_playback_switch(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &sw);
-        if (vmax > vmin) {
-            long step = (long)llround((double)(vmax - vmin) * (double)delta_pct / 100.0);
-            if (step == 0) step = delta_pct > 0 ? 1 : -1;
-            long nv = vcur + step;
-            if (nv < vmin) nv = vmin;
-            if (nv > vmax) nv = vmax;
-            snd_mixer_selem_set_playback_volume_all(g_alsa_elem, nv);
-            if (delta_pct > 0 && has_sw && !sw) {
-                snd_mixer_selem_set_playback_switch_all(g_alsa_elem, 1);
-                alsa_unmute_sub(g_alsa_mx, "Speaker");
-                alsa_unmute_sub(g_alsa_mx, "Headphone");
-            }
+        int np = g_sound.vol + delta_pct;
+        if (np < 0) np = 0;
+        if (np > 100) np = 100;
+        alsa_set_playback_pct(np);
+        if (delta_pct > 0 && has_sw && !sw) {
+            snd_mixer_selem_set_playback_switch_all(g_alsa_elem, 1);
+            alsa_unmute_sub(g_alsa_mx, "Speaker");
+            alsa_unmute_sub(g_alsa_mx, "Headphone");
         }
         alsa_read_state();
         save_audio_state();
@@ -1223,16 +1288,11 @@ static void set_sound_vol_pct(int pct) {
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     if (alsa_open()) {
-        long vmin = 0, vmax = 100;
-        snd_mixer_selem_get_playback_volume_range(g_alsa_elem, &vmin, &vmax);
-        if (vmax > vmin) {
-            long nv = vmin + (long)llround((double)(vmax - vmin) * (double)pct / 100.0);
-            snd_mixer_selem_set_playback_volume_all(g_alsa_elem, nv);
-            if (pct > 0 && snd_mixer_selem_has_playback_switch(g_alsa_elem)) {
-                snd_mixer_selem_set_playback_switch_all(g_alsa_elem, 1);
-                alsa_unmute_sub(g_alsa_mx, "Speaker");
-                alsa_unmute_sub(g_alsa_mx, "Headphone");
-            }
+        alsa_set_playback_pct(pct);
+        if (pct > 0 && snd_mixer_selem_has_playback_switch(g_alsa_elem)) {
+            snd_mixer_selem_set_playback_switch_all(g_alsa_elem, 1);
+            alsa_unmute_sub(g_alsa_mx, "Speaker");
+            alsa_unmute_sub(g_alsa_mx, "Headphone");
         }
         alsa_read_state();
         save_audio_state();
@@ -1457,6 +1517,7 @@ static void cava_sync(void) {
     }
 }
 
+static bool bar_panel_open(void);
 static void cava_read(void) {
     if (g_cava_fd < 0) return;
     bool changed = false;
@@ -1521,7 +1582,7 @@ static void cava_read(void) {
             g_cava_len = rem;
         }
     }
-    if (changed) g_dirty = true;
+    if (changed && !bar_panel_open()) g_dirty = true;
 }
 
 static void media_recompute_active(void) {
@@ -1954,11 +2015,22 @@ static void nt_hist_clear_all(void);
 static void draw_power_body(cairo_t *cr, double x, double y, double w, double h, double a);
 static void pwr_activate(int idx);
 static void pwr_exec(int idx);
+static void clip_panel_size(double *out_w, double *out_h);
 static double ln_mode_w(int mode) {
-    return (mode == 5) ? PWR_PANEL_W : ((mode == 4) ? CC_PANEL_W : ((mode == 3) ? CLIP_PANEL_W : ((mode == 2) ? WP_PANEL_W : g_cfg.ln_width)));
+    if (mode == 3) {
+        double w = CLIP_PANEL_W, h = CLIP_PANEL_H;
+        clip_panel_size(&w, &h);
+        return w;
+    }
+    return (mode == 5) ? PWR_PANEL_W : ((mode == 4) ? CC_PANEL_W : ((mode == 2) ? WP_PANEL_W : g_cfg.ln_width));
 }
 static double ln_mode_h(int mode) {
-    return (mode == 5) ? PWR_PANEL_H : ((mode == 4) ? CC_PANEL_H : ((mode == 3) ? CLIP_PANEL_H : ((mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h)));
+    if (mode == 3) {
+        double w = CLIP_PANEL_W, h = CLIP_PANEL_H;
+        clip_panel_size(&w, &h);
+        return h;
+    }
+    return (mode == 5) ? PWR_PANEL_H : ((mode == 4) ? CC_PANEL_H : ((mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h));
 }
 #include "launcher.h"
 #include "palette.h"
@@ -2032,6 +2104,104 @@ static ShmBuf *create_shm_buf(int w, int h) {
     return sb;
 }
 
+typedef struct {
+    struct wl_buffer *buf;
+    void *data;
+    size_t size;
+    int w, h, stride;
+    bool busy;
+    bool retired;
+} BarShmSlot;
+
+static BarShmSlot *g_bar_slots[2] = {NULL, NULL};
+static int g_panel_canvas_w = 0, g_panel_canvas_h = 0;
+static double g_canvas_x_off = 0.0;
+
+static void bar_slot_destroy(BarShmSlot *s) {
+    if (!s) return;
+    if (s->buf) wl_buffer_destroy(s->buf);
+    if (s->data && s->data != MAP_FAILED) munmap(s->data, s->size);
+    free(s);
+}
+
+static void bar_slot_release(void *data, struct wl_buffer *buf) {
+    (void)buf;
+    BarShmSlot *s = data;
+    s->busy = false;
+    if (s->retired) bar_slot_destroy(s);
+}
+
+static const struct wl_buffer_listener g_bar_slot_listener = {
+    .release = bar_slot_release,
+};
+
+static BarShmSlot *bar_slot_alloc(int w, int h) {
+    int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
+    size_t size = (size_t)stride * (size_t)h;
+    int fd = memfd_create("fioren-bar", MFD_CLOEXEC);
+    if (fd < 0) return NULL;
+    if (ftruncate(fd, (off_t)size) < 0) { close(fd); return NULL; }
+    void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED) { close(fd); return NULL; }
+    BarShmSlot *s = calloc(1, sizeof(*s));
+    if (!s) { munmap(data, size); close(fd); return NULL; }
+    s->data = data;
+    s->size = size;
+    s->w = w;
+    s->h = h;
+    s->stride = stride;
+    struct wl_shm_pool *pool = wl_shm_create_pool(g_shm, fd, (int32_t)size);
+    s->buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    wl_buffer_add_listener(s->buf, &g_bar_slot_listener, s);
+    return s;
+}
+
+static BarShmSlot *acquire_bar_shm_buf(int w, int h) {
+    /* Drop or retire any slot whose dimensions no longer match so RAM shrinks when panels close. */
+    for (int i = 0; i < 2; i++) {
+        BarShmSlot *s = g_bar_slots[i];
+        if (s && (s->w != w || s->h != h)) {
+            if (!s->busy) {
+                bar_slot_destroy(s);
+            } else {
+                s->retired = true;
+            }
+            g_bar_slots[i] = NULL;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        BarShmSlot *s = g_bar_slots[i];
+        if (s && !s->busy) {
+            s->busy = true;
+            return s;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!g_bar_slots[i]) {
+            BarShmSlot *s = bar_slot_alloc(w, h);
+            if (!s) return NULL;
+            s->busy = true;
+            g_bar_slots[i] = s;
+            return s;
+        }
+    }
+    /* Both slots busy simultaneously: ephemeral fallback auto-freed on release. */
+    BarShmSlot *s = bar_slot_alloc(w, h);
+    if (s) { s->busy = true; s->retired = true; }
+    return s;
+}
+
+static void bar_shm_release_all(void) {
+    for (int i = 0; i < 2; i++) {
+        if (g_bar_slots[i]) {
+            bar_slot_destroy(g_bar_slots[i]);
+            g_bar_slots[i] = NULL;
+        }
+    }
+}
+
 static int visible_tag_count(void) {
     int n = g_cfg.persistent_tags;
     for (int i = g_cfg.persistent_tags; i < g_num_tags && i < MAX_TAGS; i++) {
@@ -2039,6 +2209,36 @@ static int visible_tag_count(void) {
             n = i + 1;
     }
     return n;
+}
+
+/* Offscreen panel cache used ONLY during open/close morph animations (0 RAM when settled/closed) */
+static cairo_surface_t *g_panel_cache = NULL;
+static int g_panel_cache_mode = -1;
+static double g_panel_cache_w = 0.0, g_panel_cache_h = 0.0, g_panel_cache_sc = 0.0;
+static void *g_panel_cache_wp = NULL;
+static double g_render_sc = 1.0;
+
+static void panel_cache_free(void) {
+    if (g_panel_cache) {
+        cairo_surface_destroy(g_panel_cache);
+        g_panel_cache = NULL;
+    }
+    g_panel_cache_mode = -1;
+    g_panel_cache_w = g_panel_cache_h = g_panel_cache_sc = 0.0;
+    g_panel_cache_wp = NULL;
+}
+
+static void draw_panel_body_dispatch(cairo_t *cr, double x, double y, double w, double h, double a) {
+    if (g_ln_mode == 5)
+        draw_power_body(cr, x, y, w, h, a);
+    else if (g_ln_mode == 4)
+        draw_control_body(cr, x, y, w, h, a);
+    else if (g_ln_mode == 3)
+        draw_clip_body(cr, x, y, w, h, a);
+    else if (g_ln_mode == 2)
+        draw_walls_body(cr, x, y, w, h, a);
+    else
+        draw_launcher_body(cr, x, y, w, h, a);
 }
 
 static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
@@ -2427,27 +2627,62 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             double panel_w = ln_mode_w(g_ln_mode);
             double panel_h = ln_mode_h(g_ln_mode);
             double lw_full = fmax((double)compact_w, panel_w);
+            double px = ((double)bar_w - lw_full) * 0.5;
+            double py = g_cfg.bar_height + 2.0;
             cairo_save(cr);
             rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
             cairo_clip(cr);
-            if (g_ln_mode == 5)
-                draw_power_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
-            else if (g_ln_mode == 4)
-                draw_control_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
-            else if (g_ln_mode == 3)
-                draw_clip_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
-            else if (g_ln_mode == 2)
-                draw_walls_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
-            else
-                draw_launcher_body(cr, ((double)bar_w - lw_full) * 0.5, g_cfg.bar_height + 2.0, lw_full, panel_h, ba);
+            bool use_cache = (g_ln_animating && !g_ln_query[0] && !g_ln_sel_anim && ba > 0.01);
+            if (use_cache) {
+                double csc = g_render_sc > 0.25 ? g_render_sc : 1.0;
+                void *wp_ptr = (g_ln_mode < 2) ? (void *)g_ln_wp_surf : NULL;
+                if (!g_panel_cache || g_panel_cache_mode != g_ln_mode ||
+                    fabs(g_panel_cache_w - lw_full) > 0.5 || fabs(g_panel_cache_h - panel_h) > 0.5 ||
+                    fabs(g_panel_cache_sc - csc) > 0.001 || g_panel_cache_wp != wp_ptr) {
+                    panel_cache_free();
+                    int cw = (int)ceil(lw_full * csc);
+                    int ch = (int)ceil(panel_h * csc);
+                    if (cw > 0 && ch > 0) {
+                        g_panel_cache = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cw, ch);
+                        cairo_t *pcr = cairo_create(g_panel_cache);
+                        cairo_scale(pcr, csc, csc);
+                        int saved_hits = g_nhits;
+                        draw_panel_body_dispatch(pcr, 0.0, 0.0, lw_full, panel_h, 1.0);
+                        g_nhits = saved_hits;
+                        cairo_destroy(pcr);
+                        cairo_surface_flush(g_panel_cache);
+                        g_panel_cache_mode = g_ln_mode;
+                        g_panel_cache_w = lw_full;
+                        g_panel_cache_h = panel_h;
+                        g_panel_cache_sc = csc;
+                        g_panel_cache_wp = wp_ptr;
+                    }
+                }
+                if (g_panel_cache) {
+                    double dpx = px, dpy = py;
+                    cairo_user_to_device(cr, &dpx, &dpy);
+                    cairo_save(cr);
+                    cairo_identity_matrix(cr);
+                    cairo_set_source_surface(cr, g_panel_cache, floor(dpx + 0.5), floor(dpy + 0.5));
+                    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+                    cairo_paint_with_alpha(cr, ba);
+                    cairo_restore(cr);
+                }
+            } else {
+                if (!g_ln_animating && g_panel_cache) panel_cache_free();
+                draw_panel_body_dispatch(cr, px, py, lw_full, panel_h, ba);
+            }
             cairo_restore(cr);
-        } else if (g_cfg.dock_mode && dock_a > 0.01) {
-            cairo_save(cr);
-            rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
-            cairo_clip(cr);
-            nt_dock_draw(cr, g_cfg.border_w * 0.5, g_cfg.bar_height, bar_w - g_cfg.border_w,
-                         dock_a, dock_osd_h, dock_card_h);
-            cairo_restore(cr);
+        } else {
+            if (g_panel_cache) panel_cache_free();
+            if (g_cfg.dock_mode && dock_a > 0.01) {
+                cairo_save(cr);
+                rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
+                cairo_clip(cr);
+                nt_dock_draw(cr, g_cfg.border_w * 0.5, g_cfg.bar_height, bar_w - g_cfg.border_w,
+                             dock_a, dock_osd_h, dock_card_h);
+                cairo_restore(cr);
+            }
         }
         /* Stroke outer border last so bottom drain bars never clip the frame. */
         if (g_cfg.border_w > 0.01) {
@@ -2474,6 +2709,10 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     for (int i = 0; i < nws; i++) g_object_unref(l_ws[i]);
 }
 
+static bool bar_panel_open(void) {
+    return g_ln_open || g_ln_prog > 0.001;
+}
+
 static bool bar_needs_continuous_redraw(void) {
     return g_ln_animating || g_ln_w_anim.anim || g_ln_h_anim.anim ||
            g_ln_content_a.anim || g_ln_sel_anim || g_wp_scroll.anim ||
@@ -2496,6 +2735,9 @@ static double bar_ui_scale(void) {
     return (g_cfg.force_scale > 0.25) ? g_cfg.force_scale : 1.0;
 }
 
+static cairo_surface_t *g_msurf = NULL;
+static cairo_t *g_mcr = NULL;
+
 static void render(void) {
     if (!g_configured || !g_shm || !g_surface) return;
     double now_ts = anim_now_sec();
@@ -2511,31 +2753,51 @@ static void render(void) {
     bool use_frac = (g_frac_scale > 0.0 && g_viewport != NULL);
     double dev_sc = use_frac ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1);
     double sc = ui_sc * dev_sc;
+    g_render_sc = sc;
 
     int bar_w = 1, bar_h = g_cfg.bar_height;
-    cairo_surface_t *msurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
-    cairo_t *mcr = cairo_create(msurf);
-    cairo_scale(mcr, sc, sc);
-    draw_capsule(mcr, &bar_w, &bar_h, false);
-    cairo_destroy(mcr);
-    cairo_surface_destroy(msurf);
+    if (!g_msurf) {
+        g_msurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+        g_mcr = cairo_create(g_msurf);
+    }
+    cairo_identity_matrix(g_mcr);
+    cairo_scale(g_mcr, sc, sc);
+    draw_capsule(g_mcr, &bar_w, &bar_h, false);
 
-    int surf_w = (int)lround(bar_w * ui_sc);
-    int surf_h = (int)lround(bar_h * ui_sc);
+    int canvas_w = bar_w, canvas_h = bar_h;
+    if (g_ln_prog > 0.001) {
+        double target_pw = fmax((double)bar_w, fmax(ln_mode_w(g_ln_mode), g_ln_w_anim.cur));
+        double target_ph = fmax((double)bar_h, g_cfg.bar_height + fmax(ln_mode_h(g_ln_mode), g_ln_h_anim.cur) + 2.0);
+        int want_w = (int)ceil(target_pw);
+        int want_h = (int)ceil(target_ph);
+        if (want_w > g_panel_canvas_w) g_panel_canvas_w = want_w;
+        if (want_h > g_panel_canvas_h) g_panel_canvas_h = want_h;
+        if (!g_ln_animating && !g_ln_w_anim.anim && !g_ln_h_anim.anim) {
+            g_panel_canvas_w = want_w;
+            g_panel_canvas_h = want_h;
+        }
+        canvas_w = g_panel_canvas_w;
+        canvas_h = g_panel_canvas_h;
+    } else {
+        g_panel_canvas_w = 0;
+        g_panel_canvas_h = 0;
+    }
+
+    int surf_w = (int)lround(canvas_w * ui_sc);
+    int surf_h = (int)lround(canvas_h * ui_sc);
     int buf_w = (int)lround(surf_w * dev_sc);
     int buf_h = (int)lround(surf_h * dev_sc);
-    ShmBuf *sb = create_shm_buf(buf_w, buf_h);
+    BarShmSlot *sb = acquire_bar_shm_buf(buf_w, buf_h);
     if (!sb) return;
+    memset(sb->data, 0, sb->size);
 
+    g_canvas_x_off = (canvas_w - bar_w) * 0.5;
     cairo_surface_t *surf = cairo_image_surface_create_for_data(
-        sb->data, CAIRO_FORMAT_ARGB32, sb->w, sb->h,
-        cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, sb->w));
+        sb->data, CAIRO_FORMAT_ARGB32, sb->w, sb->h, sb->stride);
     cairo_t *cr = cairo_create(surf);
-    cairo_scale(cr, (double)buf_w / (double)bar_w, (double)buf_h / (double)bar_h);
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgba(cr, 0, 0, 0, 0);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_scale(cr, (double)buf_w / (double)canvas_w, (double)buf_h / (double)canvas_h);
+    if (g_canvas_x_off > 0.001)
+        cairo_translate(cr, g_canvas_x_off, 0.0);
 
     draw_capsule(cr, &bar_w, &bar_h, true);
 
@@ -2630,7 +2892,7 @@ static void ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
     nt_set_ptr_surface(surface, x, y);
     if (nt_is_toast_surface(surface)) return;
     double ui_sc = bar_ui_scale();
-    x /= ui_sc;
+    x = x / ui_sc - g_canvas_x_off;
     y /= ui_sc;
     g_ptr_x = x;
     g_ptr_y = y;
@@ -2658,7 +2920,7 @@ static void ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, wl_fix
         return;
     }
     double ui_sc = bar_ui_scale();
-    x /= ui_sc;
+    x = x / ui_sc - g_canvas_x_off;
     y /= ui_sc;
     g_ptr_x = x;
     g_ptr_y = y;
@@ -3326,6 +3588,10 @@ int main(void) {
     if (g_viewport) wp_viewport_destroy(g_viewport);
     if (g_frac_mgr) wp_fractional_scale_manager_v1_destroy(g_frac_mgr);
     if (g_viewporter) wp_viewporter_destroy(g_viewporter);
+    panel_cache_free();
+    bar_shm_release_all();
+    if (g_mcr) cairo_destroy(g_mcr);
+    if (g_msurf) cairo_surface_destroy(g_msurf);
     if (g_frame_cb) wl_callback_destroy(g_frame_cb);
     if (g_surface) wl_surface_destroy(g_surface);
     if (g_ptr) wl_pointer_destroy(g_ptr);

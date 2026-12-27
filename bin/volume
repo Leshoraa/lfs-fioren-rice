@@ -39,10 +39,10 @@ for c in 0 1 2 3; do
 done
 [ -n "$card" ] || { echo "no Master mixer control" >&2; exit 1; }
 case "${1:-get}" in
-    up)      amixer -c "$card" -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -q sset Master 5%+ ;;
-    down)    amixer -c "$card" -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -q sset Master 5%- ;;
-    mute)    amixer -c "$card" -q sset Master toggle ;;
-    micmute) amixer -c "$card" -q sset Capture toggle ;;
-    get)     amixer -c "$card" sget Master | awk -F'[][]' '/%/ {print $2, $4; exit}' ;;
+    up)      amixer -c "$card" -M -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -M -q sset Master 5%+ ;;
+    down)    amixer -c "$card" -M -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -M -q sset Master 5%- ;;
+    mute)    amixer -c "$card" -M -q sset Master toggle ;;
+    micmute) amixer -c "$card" -M -q sset Capture toggle ;;
+    get)     amixer -c "$card" -M sget Master | awk -F'[][]' '/%/ {print $2, $4; exit}' ;;
     *)       echo "usage: volume up|down|mute|micmute|get" >&2; exit 1 ;;
 esac

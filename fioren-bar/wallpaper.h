@@ -534,6 +534,7 @@ static void draw_walls_body(cairo_t *cr, double x, double y, double w, double h,
             cairo_translate(cr, rx, ry);
             cairo_scale(cr, cw / (double)WP_THUMB_W, ch / (double)WP_THUMB_H);
             cairo_set_source_surface(cr, ts, 0, 0);
+            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
             cairo_paint_with_alpha(cr, alpha);
             cairo_restore(cr);
         } else {

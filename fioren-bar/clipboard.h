@@ -356,7 +356,41 @@ static void clip_unlink_files(const char *dir, uint32_t id) {
     clip_thumb_path(dir, id, p, sizeof(p)); unlink(p);
 }
 
+static void clip_panel_size(double *out_w, double *out_h) {
+    double pw = CLIP_PANEL_W, ph = CLIP_PANEL_H;
+    if (g_clip_preview && g_clip_pv_surf && g_clip_pv_img_w > 0 && g_clip_pv_img_h > 0) {
+        const double chrome_w = 28.0;
+        const double chrome_h = 90.0;
+        const double min_fw = 532.0;
+        const double min_fh = 190.0;
+        const double max_fw = 860.0;
+        const double max_fh = 540.0;
+        double fw = (double)g_clip_pv_img_w;
+        double fh = (double)g_clip_pv_img_h;
+        if (fw > max_fw || fh > max_fh) {
+            double s = fmin(max_fw / fw, max_fh / fh);
+            fw *= s;
+            fh *= s;
+        }
+        if (fw < min_fw) fw = min_fw;
+        if (fh < min_fh) fh = min_fh;
+        pw = ceil(fw + chrome_w);
+        ph = ceil(fh + chrome_h);
+    }
+    if (out_w) *out_w = pw;
+    if (out_h) *out_h = ph;
+}
+
+static void clip_sync_panel_anim(void) {
+    if (g_ln_mode != 3 || !g_ln_open) return;
+    double tw = CLIP_PANEL_W, th = CLIP_PANEL_H;
+    clip_panel_size(&tw, &th);
+    anim_set_target_dur(&g_ln_w_anim, tw, 0.18);
+    anim_set_target_dur(&g_ln_h_anim, th, 0.18);
+}
+
 static void clip_free_preview(void) {
+    bool was_preview = g_clip_preview;
     if (g_clip_pv_surf) {
         cairo_surface_destroy(g_clip_pv_surf);
         g_clip_pv_surf = NULL;
@@ -368,6 +402,7 @@ static void clip_free_preview(void) {
     g_clip_pv_scroll = 0;
     g_clip_pv_lines = 0;
     g_clip_preview = false;
+    if (was_preview) clip_sync_panel_anim();
 }
 
 static void clip_free_surfaces(void) {
@@ -816,8 +851,11 @@ static void clip_try_init_wl(void) {
         ext_data_control_device_v1_add_listener(g_clip_dev, &g_clip_dev_listener, NULL);
 }
 
+static cairo_pattern_t *g_clip_checker_pat = NULL;
+
 static void clip_shutdown(void) {
     clip_free_surfaces();
+    if (g_clip_checker_pat) { cairo_pattern_destroy(g_clip_checker_pat); g_clip_checker_pat = NULL; }
     if (g_clip_src) { ext_data_control_source_v1_destroy(g_clip_src); g_clip_src = NULL; }
     if (g_clip_dev) { ext_data_control_device_v1_destroy(g_clip_dev); g_clip_dev = NULL; }
     if (g_clip_mgr) { ext_data_control_manager_v1_destroy(g_clip_mgr); g_clip_mgr = NULL; }
@@ -1011,6 +1049,7 @@ static void clip_open_preview(void) {
     g_clip_pv_id = m.id;
     g_clip_pv_scroll = 0;
     g_clip_preview = true;
+    clip_sync_panel_anim();
     g_dirty = true;
 }
 
@@ -1084,19 +1123,26 @@ static cairo_surface_t *clip_item_surface(int idx) {
 /* ---- Rendering helpers ---- */
 
 static void clip_draw_checker(cairo_t *cr, double x, double y, double w, double h, double r) {
+    if (!g_clip_checker_pat) {
+        cairo_surface_t *tile = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 20, 20);
+        cairo_t *tc = cairo_create(tile);
+        cairo_set_source_rgb(tc, 0.048, 0.048, 0.052);
+        cairo_paint(tc);
+        cairo_set_source_rgb(tc, 0.068, 0.068, 0.072);
+        cairo_rectangle(tc, 10, 0, 10, 10);
+        cairo_rectangle(tc, 0, 10, 10, 10);
+        cairo_fill(tc);
+        cairo_destroy(tc);
+        g_clip_checker_pat = cairo_pattern_create_for_surface(tile);
+        cairo_pattern_set_extend(g_clip_checker_pat, CAIRO_EXTEND_REPEAT);
+        cairo_pattern_set_filter(g_clip_checker_pat, CAIRO_FILTER_NEAREST);
+        cairo_surface_destroy(tile);
+    }
     cairo_save(cr);
     rounded_rect(cr, x, y, w, h, r);
-    cairo_clip(cr);
-    double cs = 10.0;
-    for (double yy = y; yy < y + h; yy += cs) {
-        for (double xx = x; xx < x + w; xx += cs) {
-            int ix = (int)((xx - x) / cs), iy = (int)((yy - y) / cs);
-            double v = ((ix + iy) & 1) ? 0.068 : 0.048;
-            cairo_set_source_rgb(cr, v, v, v + 0.004);
-            cairo_rectangle(cr, xx, yy, cs, cs);
-            cairo_fill(cr);
-        }
-    }
+    cairo_translate(cr, x, y);
+    cairo_set_source(cr, g_clip_checker_pat);
+    cairo_fill(cr);
     cairo_restore(cr);
 }
 
@@ -1185,23 +1231,30 @@ static void draw_clip_preview_body(cairo_t *cr, double x, double y, double w, do
 
     clip_draw_flat_action(cr, x + w - 18.0, y + 19.5, "\uf1f8", "Clear All", a, HIT_CLIP_CLEAR, 0);
 
-    double fx = x + 14.0, fy = y + 39.0, fw = w - 28.0, fh = 254.0;
+    double fx = x + 14.0, fy = y + 39.0, fw = w - 28.0, fh = h - 90.0;
+    if (fh < 120.0) fh = 120.0;
     if (m.kind == CLIP_IMAGE) {
         clip_draw_checker(cr, fx, fy, fw, fh, 7.0);
         if (g_clip_pv_surf && g_clip_pv_img_w > 0 && g_clip_pv_img_h > 0) {
-            double pad = 8.0;
-            double maxw = fw - pad * 2.0, maxh = fh - pad * 2.0;
-            double sc = fmin(maxw / (double)g_clip_pv_img_w, maxh / (double)g_clip_pv_img_h);
-            double dw = g_clip_pv_img_w * sc, dh = g_clip_pv_img_h * sc;
-            double dx = fx + (fw - dw) * 0.5, dy = fy + (fh - dh) * 0.5;
-            cairo_save(cr);
-            rounded_rect(cr, dx, dy, dw, dh, 4.5);
-            cairo_clip(cr);
-            cairo_translate(cr, dx, dy);
-            cairo_scale(cr, sc, sc);
-            cairo_set_source_surface(cr, g_clip_pv_surf, 0, 0);
-            cairo_paint_with_alpha(cr, a);
-            cairo_restore(cr);
+            int sw = cairo_image_surface_get_width(g_clip_pv_surf);
+            int sh = cairo_image_surface_get_height(g_clip_pv_surf);
+            if (sw > 0 && sh > 0) {
+                double iw = (double)g_clip_pv_img_w;
+                double ih = (double)g_clip_pv_img_h;
+                double sc = fmin(fw / iw, fh / ih);
+                if (sc > 1.0) sc = 1.0;
+                double dw = iw * sc, dh = ih * sc;
+                double dx = fx + (fw - dw) * 0.5, dy = fy + (fh - dh) * 0.5;
+                cairo_save(cr);
+                rounded_rect(cr, fx, fy, fw, fh, 7.0);
+                cairo_clip(cr);
+                cairo_translate(cr, dx, dy);
+                cairo_scale(cr, dw / (double)sw, dh / (double)sh);
+                cairo_set_source_surface(cr, g_clip_pv_surf, 0, 0);
+                cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+                cairo_paint_with_alpha(cr, a);
+                cairo_restore(cr);
+            }
         } else {
             draw_ln_text_c(cr, "Unable to decode image", g_cfg.font_main, PANGO_WEIGHT_MEDIUM,
                            PANGO_STYLE_NORMAL, 9.0, fx + fw * 0.5, fy + fh * 0.5, with_alpha(g_pal.fg, 0.45 * a));
@@ -1365,6 +1418,7 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
                     cairo_translate(cr, cx, cy);
                     cairo_scale(cr, CLIP_CARD_W / (double)CLIP_THUMB_W, CLIP_CARD_H / (double)CLIP_THUMB_H);
                     cairo_set_source_surface(cr, ts, 0, 0);
+                    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
                     cairo_paint_with_alpha(cr, (sel ? 1.0 : 0.92) * a);
                     cairo_restore(cr);
                 } else {

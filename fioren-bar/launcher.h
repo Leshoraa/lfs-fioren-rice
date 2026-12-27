@@ -93,9 +93,14 @@ static void ln_str_lower(const char *src, char *dst, size_t cap) {
     dst[i] = 0;
 }
 
+static int g_ln_cache_mode = -1;
+static uint64_t g_ln_cache_sig = 0;
+
 static void ln_free_entries(void) {
     free(g_ln_all); g_ln_all = NULL; g_ln_nall = 0; g_ln_cap = 0;
     free(g_ln_filt); g_ln_filt = NULL; g_ln_nfilt = 0;
+    g_ln_cache_mode = -1;
+    g_ln_cache_sig = 0;
 }
 
 static void ln_free_wp(void) {
@@ -261,7 +266,63 @@ static void ln_scan_desktop_dir(const char *dir) {
     closedir(d);
 }
 
+static uint64_t ln_hash_dir_mtime(uint64_t h, const char *dir) {
+    struct stat st;
+    if (stat(dir, &st) == 0) {
+        h ^= (uint64_t)st.st_mtime;
+        h *= 1099511628211ull;
+        h ^= (uint64_t)st.st_ctime;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static uint64_t ln_apps_sig(void) {
+    uint64_t h = 14695981039346656037ull;
+    const char *home = getenv("HOME");
+    const char *xdh = getenv("XDG_DATA_HOME");
+    char buf[512];
+    if (xdh && xdh[0]) {
+        snprintf(buf, sizeof(buf), "%s/applications", xdh);
+        h = ln_hash_dir_mtime(h, buf);
+    } else if (home && home[0]) {
+        snprintf(buf, sizeof(buf), "%s/.local/share/applications", home);
+        h = ln_hash_dir_mtime(h, buf);
+    }
+    if (home && home[0]) {
+        snprintf(buf, sizeof(buf), "%s/.nix-profile/share/applications", home);
+        h = ln_hash_dir_mtime(h, buf);
+    }
+    const char *xdd = getenv("XDG_DATA_DIRS");
+    char dirs[1024];
+    snprintf(dirs, sizeof(dirs), "%s", (xdd && xdd[0]) ? xdd : "/usr/local/share:/usr/share");
+    char *save = NULL;
+    for (char *tok = strtok_r(dirs, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
+        if (!tok[0]) continue;
+        snprintf(buf, sizeof(buf), "%s/applications", tok);
+        h = ln_hash_dir_mtime(h, buf);
+    }
+    return h;
+}
+
+static uint64_t ln_run_sig(void) {
+    uint64_t h = 14695981039346656037ull;
+    const char *path = getenv("PATH");
+    if (!path || !path[0]) path = "/usr/local/bin:/usr/bin";
+    char copy[1024];
+    snprintf(copy, sizeof(copy), "%s", path);
+    char *save = NULL;
+    for (char *dir = strtok_r(copy, ":", &save); dir; dir = strtok_r(NULL, ":", &save)) {
+        if (!dir[0]) continue;
+        h = ln_hash_dir_mtime(h, dir);
+    }
+    return h;
+}
+
 static void ln_scan_apps(void) {
+    uint64_t sig = ln_apps_sig();
+    if (g_ln_cache_mode == 0 && g_ln_cache_sig == sig && g_ln_nall > 0)
+        return;
     ln_free_entries();
     const char *home = getenv("HOME");
     const char *xdh = getenv("XDG_DATA_HOME");
@@ -288,9 +349,14 @@ static void ln_scan_apps(void) {
     }
     if (g_ln_nall > 1)
         qsort(g_ln_all, (size_t)g_ln_nall, sizeof(*g_ln_all), ln_cmp_entry);
+    g_ln_cache_mode = 0;
+    g_ln_cache_sig = sig;
 }
 
 static void ln_scan_run(void) {
+    uint64_t sig = ln_run_sig();
+    if (g_ln_cache_mode == 1 && g_ln_cache_sig == sig && g_ln_nall > 0)
+        return;
     ln_free_entries();
     const char *path = getenv("PATH");
     if (!path || !path[0]) path = "/usr/local/bin:/usr/bin";
@@ -322,6 +388,8 @@ static void ln_scan_run(void) {
     }
     if (g_ln_nall > 1)
         qsort(g_ln_all, (size_t)g_ln_nall, sizeof(*g_ln_all), ln_cmp_entry);
+    g_ln_cache_mode = 1;
+    g_ln_cache_sig = sig;
 }
 
 typedef struct { int idx; int score; } LnMatch;
@@ -1157,6 +1225,7 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
         cairo_translate(cr, lx, ly);
         cairo_scale(cr, lw / (double)sw, lh / (double)sh);
         cairo_set_source_surface(cr, g_ln_wp_surf, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
         cairo_paint_with_alpha(cr, a);
         cairo_restore(cr);
     } else {
