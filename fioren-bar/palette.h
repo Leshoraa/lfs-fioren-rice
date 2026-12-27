@@ -211,10 +211,10 @@ static bool pal_finish_from_bins(double b_wt[24], double b_sin[24], double b_cos
         *out_accent = (PalRGB){ 0x95, 0x97, 0x98 };
         *out_sec    = (PalRGB){ 0x8C, 0x8D, 0x8F };
         const PalRGB mono[16] = {
-            {0x0B,0x0B,0x0C}, {0xC4,0x7A,0x7A}, {0x8C,0xB0,0x8E}, {0xC9,0xB2,0x7E},
-            {0x84,0x9B,0xB8}, {0xA6,0x8E,0xB0}, {0x7F,0xAA,0xAC}, {0xC5,0xC6,0xC8},
-            {0x4E,0x4F,0x52}, {0xD8,0x91,0x91}, {0xA3,0xC7,0xA5}, {0xDD,0xC8,0x96},
-            {0x95,0x97,0x98}, {0x8C,0x8D,0x8F}, {0x9B,0xC1,0xC3}, {0xEA,0xEB,0xED},
+            {0x0B,0x0B,0x0C}, {0x9C,0x86,0x86}, {0x8E,0x9C,0x8F}, {0xA3,0x9C,0x8C},
+            {0x7D,0x7F,0x82}, {0x94,0x8F,0x99}, {0x8C,0x8E,0x91}, {0xC5,0xC6,0xC8},
+            {0x4E,0x4F,0x52}, {0xB5,0x9C,0x9C}, {0xA2,0xB2,0xA3}, {0xB8,0xB1,0xA0},
+            {0x95,0x97,0x98}, {0x8C,0x8D,0x8F}, {0xAE,0xB0,0xB3}, {0xEA,0xEB,0xED},
         };
         memcpy(ansi, mono, sizeof(mono));
         return true;
@@ -254,19 +254,22 @@ static bool pal_finish_from_bins(double b_wt[24], double b_sin[24], double b_cos
     *out_accent = accent;
     *out_sec = sec;
 
-    /* Harmonized dark ANSI 16-color palette (18% pull toward primary hue keeps syntax readable). */
+    /* Harmonized dark ANSI 16-color palette (strong pull keeps terminal & fastfetch clearly synced). */
     const double base_hues[6] = { 6.0, 122.0, 40.0, 212.0, 292.0, 182.0 };
-    double sat_a = pal_clamp(0.42 + sat1 * 0.22, 0.36, 0.68);
+    double sat_a = pal_clamp(0.42 + sat1 * 0.25, 0.36, 0.72);
     ansi[0] = bg;
     for (int i = 0; i < 6; i++) {
-        double hh = pal_pull_hue(base_hues[i], h1, 0.18);
+        double hh = pal_pull_hue(base_hues[i], h1, 0.42);
         ansi[1 + i] = pal_ensure_contrast(hh, sat_a, 0.60, bg, 4.5);
-        ansi[9 + i] = pal_ensure_contrast(hh, pal_clamp(sat_a + 0.08, 0.40, 0.78), 0.72, bg, 5.8);
+        ansi[9 + i] = pal_ensure_contrast(hh, pal_clamp(sat_a + 0.08, 0.40, 0.80), 0.72, bg, 5.8);
     }
+    ansi[4]  = pal_ensure_contrast(h1, pal_clamp(sat1 * 0.74, 0.26, 0.70), 0.56, bg, 4.3);
+    ansi[6]  = pal_ensure_contrast(pal_pull_hue(h2, h1, 0.32), pal_clamp(sat2 * 0.72, 0.24, 0.68), 0.58, bg, 4.4);
     ansi[7]  = pal_ensure_contrast(h1, 0.06, 0.78, bg, 7.5);
     ansi[8]  = pal_hsl_to_rgb(h1, pal_clamp(sat1 * 0.16, 0.05, 0.18), 0.36);
     ansi[12] = accent;
     ansi[13] = sec;
+    ansi[14] = pal_ensure_contrast(pal_pull_hue(h2, h1, 0.25), pal_clamp(sat2 * 0.84, 0.28, 0.76), 0.70, bg, 5.5);
     ansi[15] = pal_ensure_contrast(h1, 0.05, 0.92, bg, 12.0);
     return true;
 }
@@ -384,6 +387,18 @@ static void pal_commit(PalRGB bg, PalRGB fg, PalRGB c1, PalRGB accent, PalRGB se
     g_cfg.secondary = pal_to_color(sec);
     cfg_sync_palette();
     pal_export_files(bg, fg, accent, ansi);
+    snprintf(g_pal_ipc_cmd, sizeof(g_pal_ipc_cmd),
+             "colors 0x%02x%02x%02xff 0x%02x%02x%02xff 0x%02x%02x%02x99 0x%02x%02x%02x80 "
+             "0x%02x%02x%02xff 0x%02x%02x%02xff 0x%02x%02x%02xd8 0x%02x%02x%02xa0\n",
+             accent.r, accent.g, accent.b,
+             accent.r, accent.g, accent.b,
+             c1.r, c1.g, c1.b,
+             c1.r, c1.g, c1.b,
+             accent.r, accent.g, accent.b,
+             bg.r, bg.g, bg.b,
+             fg.r, fg.g, fg.b,
+             accent.r, accent.g, accent.b);
+    ipc_send_cmd(g_pal_ipc_cmd);
 }
 
 static void pal_refresh_from_argb(const char *wp, const uint32_t *argb, int w, int h) {

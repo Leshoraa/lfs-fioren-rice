@@ -179,6 +179,7 @@ static volatile sig_atomic_t g_toggle_control = 0;
 static volatile sig_atomic_t g_toggle_power = 0;
 static bool g_cc_3d_mode = true;
 static char g_ipc_wp_path[384] = "";
+static char g_pal_ipc_cmd[256] = "";
 static bool g_wp_restored_once = false;
 
 static Palette g_pal;
@@ -1747,6 +1748,8 @@ static void ipc_connect_watch(void) {
             ipc_send_cmd(cmd);
         }
     }
+    if (g_pal_ipc_cmd[0])
+        ipc_send_cmd(g_pal_ipc_cmd);
 }
 
 static void ipc_handle_line(const char *line) {

@@ -51,7 +51,7 @@ Pure C client over `wlr-layer-shell`, `viewporter`, `fractional-scale-v1`, Cairo
 | Subsystem | Mechanism | Latency / Behavior |
 |---|---|---|
 | Config | `/etc/fioren-bar/config.conf` (optional `~/.config/fioren-bar/config.conf` override) | 105 keys; `stat()` mtime hot-reload every 500 ms or immediate on `SIGUSR2` |
-| Dynamic Palette | Built-in `palette.h` (salience dark extraction via `stb_image.h`) | Watches active wallpaper (IPC `rootimage`, `/etc/fioren-wallpaper`, or `/etc/progressive/config.py`); updates bar + exports `/tmp/fioren-theme/colors` (`$UNDERTERM_COLORS` live `inotify` reload) and `colors-waybar.css` |
+| Dynamic Palette | Built-in `palette.h` (salience dark extraction via `stb_image.h`) | Watches active wallpaper (cached 180x108 thumb); updates bar, sends PIPC/1 `colors` to Progressive (orbit rings, window outlines, void fade), and atomically exports `/tmp/fioren-theme/colors` (`$UNDERTERM_COLORS` live `inotify` reload for open `underterm` windows and ANSI `fastfetch`) |
 | Workspaces | Progressive PIPC/1 `watch tag` socket | Event-driven, alphabetical `A..E+`, click/scroll to switch |
 | Audio | Persistent `snd_mixer_t` via `snd_mixer_poll_descriptors()` | `< 1 ms`; `Master` + `Capture` hover drawer (`vol` / `mic`), click to mute, scroll ±5%, skips `acp`/HDMI |
 | Backlight & Profile | Cached `max_brightness` + `/sys/firmware/acpi/platform_profile` | 80 ms sysfs poll; profile persisted in `/etc/fioren-power-profile` |
@@ -64,6 +64,7 @@ Pure C client over `wlr-layer-shell`, `viewporter`, `fractional-scale-v1`, Cairo
 Idempotent patcher targeting upstream Progressive (`85ff702`).
 
 - `config.mk`: sets `PREFIX = /usr` and disables `XWAYLAND` / `xcb-icccm` so native `make` builds cleanly inside LFS.
+- Live theme IPC: adds `PIPC/1 colors` to update orbit rings, window outline borders, shockwave, star glow, and smooth `rootcolor` void fade in-place (`< 0.1 ms`, zero config rewrite).
 - Physics & camera: keeps upstream `pan_inertia` / fling coasting (`drag_lock = False`, `pan_friction = 2.0`, `drag = 1.2`, `240 ms` release window), enforces held modifiers during drag/pan (`grab_check_mods`), and adds `Camera.lock_target` so zooming or clicking inside an already-followed orbiting window never tugs it along its orbit.
 - Scale: `monrules` defaults to `1.2x`.
 
