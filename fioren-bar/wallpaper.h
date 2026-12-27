@@ -453,25 +453,37 @@ static void draw_walls_body(cairo_t *cr, double x, double y, double w, double h,
     /* Mode chips: Apps / Run / Walls / Clip */
     double cx0 = x + 14.0, cy_top = y + 18.0;
     if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ cx0, cy_top - 8.5, 42.0, 17.0, HIT_LN_APPS, 0 };
+        g_hits[g_nhits++] = (HitBox){ cx0, cy_top - 9.5, 44.0, 19.0, HIT_LN_APPS, 0 };
     if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ cx0 + 46.0, cy_top - 8.5, 36.0, 17.0, HIT_LN_RUN, 0 };
+        g_hits[g_nhits++] = (HitBox){ cx0 + 48.0, cy_top - 9.5, 38.0, 19.0, HIT_LN_RUN, 0 };
     if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ cx0 + 86.0, cy_top - 8.5, 48.0, 17.0, HIT_LN_WALLS, 0 };
+        g_hits[g_nhits++] = (HitBox){ cx0 + 90.0, cy_top - 9.5, 48.0, 19.0, HIT_LN_WALLS, 0 };
     if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ cx0 + 138.0, cy_top - 8.5, 40.0, 17.0, HIT_LN_CLIP, 0 };
+        g_hits[g_nhits++] = (HitBox){ cx0 + 142.0, cy_top - 9.5, 42.0, 19.0, HIT_LN_CLIP, 0 };
 
-    rounded_rect(cr, cx0 + 86.0, cy_top - 8.5, 48.0, 17.0, 5.0);
-    set_color(cr, with_alpha(g_pal.color12, a));
-    cairo_fill(cr);
+    double w_x[4] = { cx0, cx0 + 48.0, cx0 + 90.0, cx0 + 142.0 };
+    double w_w[4] = { 44.0, 38.0, 48.0, 42.0 };
+    for (int ci = 0; ci < 4; ci++) {
+        rounded_rect(cr, w_x[ci], cy_top - 9.5, w_w[ci], 19.0, 5.0);
+        if (ci == 2) {
+            set_color(cr, with_alpha(g_pal.color12, a));
+            cairo_fill(cr);
+        } else {
+            set_color(cr, with_alpha(g_pal.fg, 0.08 * a));
+            cairo_fill_preserve(cr);
+            set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
+            cairo_set_line_width(cr, 0.75);
+            cairo_stroke(cr);
+        }
+    }
     draw_ln_text_c(cr, "Apps", g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                   8.2, cx0 + 21.0, cy_top, with_alpha(g_pal.fg, 0.52 * a));
+                   8.6, cx0 + 22.0, cy_top, with_alpha(g_pal.fg, 0.84 * a));
     draw_ln_text_c(cr, "Run", g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                   8.2, cx0 + 64.0, cy_top, with_alpha(g_pal.fg, 0.52 * a));
+                   8.6, cx0 + 67.0, cy_top, with_alpha(g_pal.fg, 0.84 * a));
     draw_ln_text_c(cr, "Walls", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   8.2, cx0 + 110.0, cy_top, with_alpha(g_pal.color0, a));
+                   8.6, cx0 + 114.0, cy_top, with_alpha(g_pal.color0, a));
     draw_ln_text_c(cr, "Clip", g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                   8.2, cx0 + 158.0, cy_top, with_alpha(g_pal.fg, 0.52 * a));
+                   8.6, cx0 + 163.0, cy_top, with_alpha(g_pal.fg, 0.84 * a));
 
     if (g_wp_count == 0) {
         draw_ln_text_c(cr, "No wallpapers found", g_cfg.font_main, PANGO_WEIGHT_MEDIUM,
@@ -566,10 +578,10 @@ static void draw_walls_body(cairo_t *cr, double x, double y, double w, double h,
     char cnt[32];
     snprintf(cnt, sizeof(cnt), "%d / %d", g_wp_sel + 1, g_wp_count);
     draw_ln_text_l(cr, "\u2190\u2192  enter apply  tab apps  esc", g_cfg.font_main,
-                   PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 7.6, x + 16.0, y + h - 14.0,
-                   with_alpha(g_pal.fg, 0.38 * a));
+                   PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 8.3, x + 16.0, y + h - 14.0,
+                   with_alpha(g_pal.fg, 0.64 * a));
     draw_ln_text_r(cr, cnt, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   8.0, x + w - 16.0, y + h - 14.0, with_alpha(g_pal.fg, 0.56 * a));
+                   8.5, x + w - 16.0, y + h - 14.0, with_alpha(g_pal.fg, 0.80 * a));
 
     /* Dot strip centered at bottom */
     if (g_wp_count <= 16) {

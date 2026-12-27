@@ -1,8 +1,8 @@
 #ifndef FIOREN_CONTROL_H
 #define FIOREN_CONTROL_H
 
-#define CC_PANEL_W 620.0
-#define CC_PANEL_H 318.0
+#define CC_PANEL_W 648.0
+#define CC_PANEL_H 342.0
 #define CC_MAX_GROUPS 24
 
 typedef struct {
@@ -386,15 +386,15 @@ static void cc_draw_tile(cairo_t *cr, double x, double y, double w, double h,
         cairo_stroke(cr);
     }
     Color tc = active ? with_alpha(g_pal.color0, a) : with_alpha(g_pal.fg, a);
-    Color sc = active ? with_alpha(g_pal.color0, 0.68 * a) : with_alpha(g_pal.fg, 0.44 * a);
+    Color sc = active ? with_alpha(g_pal.color0, 0.80 * a) : with_alpha(g_pal.fg, 0.70 * a);
     draw_ln_text_c(cr, ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   10.6, x + 19.0, y + h * 0.5, tc);
+                   11.4, x + 20.0, y + h * 0.5, tc);
     draw_ln_text_l(cr, title, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   7.8, x + 34.0, y + h * 0.5 - 5.4, tc);
+                   8.9, x + 36.0, y + h * 0.5 - 6.0, tc);
     char sbuf[24];
     truncate_utf8_cp(sub, sbuf, sizeof(sbuf), 15, 13);
     draw_ln_text_l(cr, sbuf, g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                   6.5, x + 34.0, y + h * 0.5 + 5.4, sc);
+                   8.0, x + 36.0, y + h * 0.5 + 6.4, sc);
 }
 
 static void cc_draw_slider(cairo_t *cr, double x, double y, double w,
@@ -403,21 +403,21 @@ static void cc_draw_slider(cairo_t *cr, double x, double y, double w,
     if (frac < 0.0) frac = 0.0;
     if (frac > 1.0) frac = 1.0;
     if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ x - 4.0, y - 2.0, w + 8.0, 30.0, HIT_CC_SLIDER, slider_id };
+        g_hits[g_nhits++] = (HitBox){ x - 4.0, y - 2.0, w + 8.0, 32.0, HIT_CC_SLIDER, slider_id };
 
     draw_ln_text_c(cr, ico, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   8.8, x + 6.5, y + 6.0, with_alpha(g_pal.fg, 0.80 * a));
+                   10.2, x + 7.0, y + 6.5, with_alpha(g_pal.fg, 0.90 * a));
     draw_ln_text_l(cr, lbl, g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                   7.2, x + 20.0, y + 6.0, with_alpha(g_pal.fg, 0.68 * a));
+                   8.6, x + 22.0, y + 6.5, with_alpha(g_pal.fg, 0.88 * a));
 
-    rounded_rect(cr, x + w - 34.0, y - 0.5, 34.0, 13.5, 3.5);
-    set_color(cr, with_alpha(g_pal.fg, 0.12 * a));
-    cairo_set_line_width(cr, 0.75);
+    rounded_rect(cr, x + w - 40.0, y - 1.5, 40.0, 16.5, 4.0);
+    set_color(cr, with_alpha(g_pal.fg, 0.16 * a));
+    cairo_set_line_width(cr, 0.8);
     cairo_stroke(cr);
     draw_ln_text_c(cr, val, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   6.7, x + w - 17.0, y + 6.2, with_alpha(g_pal.fg, a));
+                   8.1, x + w - 20.0, y + 6.8, with_alpha(g_pal.fg, a));
 
-    double cy = y + 21.0;
+    double cy = y + 23.0;
     cairo_new_path(cr);
     cairo_set_line_width(cr, 1.4);
     set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
@@ -505,31 +505,34 @@ static void cc_draw_notif_card(cairo_t *cr, double x, double y, double w, double
     truncate_utf8_cp(it->body, body_s, sizeof(body_s), 44, 41);
 
     draw_ln_text_l(cr, cc_app_icon(app_disp), g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   7.2, x + 11.0, y + 13.5, with_alpha(crit ? g_pal.color12 : g_pal.fg, 0.82 * a));
-    draw_ln_text_l(cr, app_s, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   6.6, x + 24.0, y + 13.5, with_alpha(g_pal.fg, 0.52 * a));
+                   8.4, x + 11.0, y + 14.5, with_alpha(crit ? g_pal.color12 : g_pal.fg, 0.90 * a));
+    int app_w = 0;
+    PangoLayout *la = make_layout_styled(cr, app_s, g_cfg.font_main, PANGO_WEIGHT_BOLD,
+                                         PANGO_STYLE_NORMAL, 8.1, &app_w, NULL);
+    draw_layout_left_vcenter(cr, la, x + 25.0, y + 14.5, with_alpha(g_pal.fg, 0.78 * a));
+    g_object_unref(la);
     if (crit)
         draw_ln_text_l(cr, "CRIT", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                       6.1, x + 68.0, y + 13.5, with_alpha(g_pal.color12, a));
+                       7.6, x + 36.0 + app_w, y + 14.5, with_alpha(g_pal.color12, a));
     if (stack_extra > 0) {
         char st_lbl[32];
         snprintf(st_lbl, sizeof(st_lbl), "+%d more", stack_extra);
         draw_ln_text_r(cr, st_lbl, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                       6.3, x + w - 42.0, y + 13.5, with_alpha(g_pal.color12, 0.90 * a));
+                       7.6, x + w - 40.0, y + 14.5, with_alpha(g_pal.color12, 0.95 * a));
         draw_ln_text_c(cr, "\uf078", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                       6.2, x + w - 28.0, y + 13.5, with_alpha(g_pal.color12, 0.86 * a));
+                       7.4, x + w - 27.0, y + 14.5, with_alpha(g_pal.color12, 0.92 * a));
     } else {
         draw_ln_text_r(cr, age, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                       6.4, x + w - 24.0, y + 13.5, with_alpha(g_pal.fg, 0.36 * a));
+                       7.8, x + w - 24.0, y + 14.5, with_alpha(g_pal.fg, 0.64 * a));
     }
     draw_ln_text_c(cr, "\uf00d", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   6.6, x + w - 12.0, y + 13.5, with_alpha(g_pal.fg, 0.40 * a));
+                   7.8, x + w - 12.0, y + 14.5, with_alpha(g_pal.fg, 0.68 * a));
 
     draw_ln_text_l(cr, sum_s, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   7.8, x + 11.0, y + 29.0, with_alpha(g_pal.fg, a));
+                   9.2, x + 11.0, y + 31.5, with_alpha(g_pal.fg, a));
     if (body_s[0])
         draw_ln_text_l(cr, body_s, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                       6.9, x + 11.0, y + 43.0, with_alpha(g_pal.fg, 0.56 * a));
+                       8.2, x + 11.0, y + 46.5, with_alpha(g_pal.fg, 0.78 * a));
 }
 
 static void cc_draw_subrow(cairo_t *cr, double x, double y, double w, double h,
@@ -539,24 +542,24 @@ static void cc_draw_subrow(cairo_t *cr, double x, double y, double w, double h,
     rounded_rect(cr, x, y, w, h, 5.5);
     set_color(cr, with_alpha(g_pal.bg, a));
     cairo_fill_preserve(cr);
-    set_color(cr, with_alpha(g_pal.fg, 0.11 * a));
+    set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
     cairo_set_line_width(cr, 0.75);
     cairo_stroke(cr);
 
     char age[24], sum_s[44], body_s[56];
     cc_fmt_age(it->ts, age, sizeof(age));
-    truncate_utf8_cp(it->summary, sum_s, sizeof(sum_s), 30, 27);
-    truncate_utf8_cp(it->body, body_s, sizeof(body_s), 40, 37);
+    truncate_utf8_cp(it->summary, sum_s, sizeof(sum_s), 29, 26);
+    truncate_utf8_cp(it->body, body_s, sizeof(body_s), 38, 35);
 
     draw_ln_text_l(cr, sum_s, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   7.3, x + 10.0, y + 12.5, with_alpha(g_pal.fg, 0.90 * a));
+                   8.5, x + 10.0, y + 13.0, with_alpha(g_pal.fg, 0.96 * a));
     draw_ln_text_r(cr, age, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   6.1, x + w - 22.0, y + 12.5, with_alpha(g_pal.fg, 0.36 * a));
+                   7.5, x + w - 23.0, y + 13.0, with_alpha(g_pal.fg, 0.62 * a));
     draw_ln_text_c(cr, "\uf00d", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   6.2, x + w - 11.0, y + 12.5, with_alpha(g_pal.fg, 0.38 * a));
+                   7.5, x + w - 11.0, y + 13.0, with_alpha(g_pal.fg, 0.64 * a));
     if (body_s[0])
         draw_ln_text_l(cr, body_s, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                       6.5, x + 10.0, y + 25.5, with_alpha(g_pal.fg, 0.50 * a));
+                       7.8, x + 10.0, y + 27.0, with_alpha(g_pal.fg, 0.74 * a));
 }
 
 static void draw_control_body(cairo_t *cr, double x, double y, double w, double h, double a) {
@@ -569,12 +572,12 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
     cairo_rectangle(cr, x + 14.0, y, w - 28.0, 1.0);
     cairo_fill(cr);
 
-    double lx = x + 15.0, lw = 280.0;
+    double lx = x + 15.0, lw = 296.0;
     g_cc_slider_x = lx;
     g_cc_slider_w = lw;
 
     draw_ln_text_l(cr, "Controls", g_cfg.font_serif, PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC,
-                   13.0, lx, y + 18.0, with_alpha(g_pal.fg, a));
+                   14.2, lx, y + 19.0, with_alpha(g_pal.fg, a));
     char stat[40];
     if (g_temp.present && g_bat.present) snprintf(stat, sizeof(stat), "%d\u00b0C  \u00b7  %d%%", g_temp.temp_c, g_bat.cap);
     else if (g_bat.present) snprintf(stat, sizeof(stat), "%d%%", g_bat.cap);
@@ -582,26 +585,26 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
     else stat[0] = 0;
     if (stat[0])
         draw_ln_text_r(cr, stat, g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                       6.9, lx + lw - 32.0, y + 18.0, with_alpha(g_pal.fg, 0.42 * a));
+                       8.2, lx + lw - 38.0, y + 19.0, with_alpha(g_pal.fg, 0.72 * a));
 
     if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ lx + lw - 24.0, y + 10.5, 24.0, 15.0, HIT_CC_MODE3D, 0 };
-    rounded_rect(cr, lx + lw - 24.0, y + 10.5, 24.0, 15.0, 4.0);
-    set_color(cr, with_alpha(g_cc_3d_mode ? g_pal.color12 : g_pal.fg, (g_cc_3d_mode ? 1.0 : 0.14) * a));
+        g_hits[g_nhits++] = (HitBox){ lx + lw - 26.0, y + 11.0, 26.0, 16.5, HIT_CC_MODE3D, 0 };
+    rounded_rect(cr, lx + lw - 26.0, y + 11.0, 26.0, 16.5, 4.0);
+    set_color(cr, with_alpha(g_cc_3d_mode ? g_pal.color12 : g_pal.fg, (g_cc_3d_mode ? 1.0 : 0.16) * a));
     cairo_fill(cr);
     draw_ln_text_c(cr, g_cc_3d_mode ? "3D" : "2D", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   6.7, lx + lw - 12.0, y + 18.0, with_alpha(g_cc_3d_mode ? g_pal.color0 : g_pal.fg, a));
+                   8.0, lx + lw - 13.0, y + 19.2, with_alpha(g_cc_3d_mode ? g_pal.color0 : g_pal.fg, a));
 
     /* 2x2 quick tiles: Wi-Fi, Bluetooth, DND (filled moon), Limit Charge */
-    double tw = (lw - 8.0) * 0.5, th = 38.0;
+    double tw = (lw - 8.0) * 0.5, th = 42.0;
     bool wifi_on = (g_net.type == 1 || g_net.type == 2);
-    cc_draw_tile(cr, lx, y + 36.0, tw, th, "\U000f0928", "Wi-Fi",
+    cc_draw_tile(cr, lx, y + 38.0, tw, th, "\U000f0928", "Wi-Fi",
                  g_cc_wifi_ssid[0] ? g_cc_wifi_ssid : (wifi_on ? "Connected" : "Offline"),
                  wifi_on, a, HIT_CC_WIFI, 0);
-    cc_draw_tile(cr, lx + tw + 8.0, y + 36.0, tw, th, "\uf293", "Bluetooth",
+    cc_draw_tile(cr, lx + tw + 8.0, y + 38.0, tw, th, "\uf293", "Bluetooth",
                  !g_cc_bt_present ? "N/A" : (g_cc_bt_on ? "On" : "Off"),
                  g_cc_bt_present && g_cc_bt_on, a, HIT_CC_BT, 0);
-    cc_draw_tile(cr, lx, y + 36.0 + th + 7.0, tw, th, "\U000f0f65", "DND",
+    cc_draw_tile(cr, lx, y + 38.0 + th + 7.0, tw, th, "\U000f0f65", "DND",
                  g_nt_dnd ? "Active" : "Off", g_nt_dnd, a, HIT_CC_DND, 0);
     char chg_sub[32];
     if (!g_cc_chg_present) {
@@ -614,14 +617,14 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
     } else {
         snprintf(chg_sub, sizeof(chg_sub), "100%% full");
     }
-    cc_draw_tile(cr, lx + tw + 8.0, y + 36.0 + th + 7.0, tw, th,
+    cc_draw_tile(cr, lx + tw + 8.0, y + 38.0 + th + 7.0, tw, th,
                  (g_cc_chg_limit == 80) ? "\uf241" : "\uf240", "Limit Charge",
                  chg_sub, g_cc_chg_present && g_cc_chg_limit == 80, a, HIT_CC_CHARGE, 0);
 
     /* Power profile selector (outline-only container) */
-    double py = y + 128.0, ph = 25.0;
+    double py = y + 138.0, ph = 27.0;
     rounded_rect(cr, lx, py, lw, ph, 6.0);
-    set_color(cr, with_alpha(g_pal.fg, 0.11 * a));
+    set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
     cairo_set_line_width(cr, 0.8);
     cairo_stroke(cr);
     const char *picos[] = {"\uf06c", "\uf24e", "\uf0e7"};
@@ -638,15 +641,15 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
             set_color(cr, with_alpha(g_pal.color12, a));
             cairo_fill(cr);
         }
-        Color tc = act ? with_alpha(g_pal.color0, a) : with_alpha(g_pal.fg, 0.54 * a);
+        Color tc = act ? with_alpha(g_pal.color0, a) : with_alpha(g_pal.fg, 0.78 * a);
         int lw_t = 0;
         PangoLayout *l = make_layout_styled(cr, plbls[i], g_cfg.font_main,
                                             act ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
-                                            PANGO_STYLE_NORMAL, 7.1, &lw_t, NULL);
-        double tx = sx + (sw - (11.5 + lw_t)) * 0.5;
+                                            PANGO_STYLE_NORMAL, 8.4, &lw_t, NULL);
+        double tx = sx + (sw - (13.0 + lw_t)) * 0.5;
         draw_ln_text_l(cr, picos[i], g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                       7.0, tx, py + ph * 0.5, tc);
-        draw_layout_left_vcenter(cr, l, tx + 11.5, py + ph * 0.5, tc);
+                       8.4, tx, py + ph * 0.5, tc);
+        draw_layout_left_vcenter(cr, l, tx + 13.0, py + ph * 0.5, tc);
         g_object_unref(l);
     }
 
@@ -661,26 +664,26 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
     else snprintf(mbuf, sizeof(mbuf), "%d%%", mv);
     if (g_bl.present) snprintf(bbuf, sizeof(bbuf), "%d%%", bv); else snprintf(bbuf, sizeof(bbuf), "N/A");
 
-    cc_draw_slider(cr, lx, y + 163.0, lw, g_sound.muted ? "\U000f0581" : "\uf028",
+    cc_draw_slider(cr, lx, y + 175.0, lw, g_sound.muted ? "\U000f0581" : "\uf028",
                    "Volume", vv / 100.0, vbuf, a, 0);
-    cc_draw_slider(cr, lx, y + 195.0, lw, g_sound.mic_muted ? "\uf131" : "\uf130",
+    cc_draw_slider(cr, lx, y + 209.0, lw, g_sound.mic_muted ? "\uf131" : "\uf130",
                    "Microphone", mv / 100.0, mbuf, a, 1);
-    cc_draw_slider(cr, lx, y + 227.0, lw, "\U000f00de",
+    cc_draw_slider(cr, lx, y + 243.0, lw, "\U000f00de",
                    "Brightness", bv / 100.0, bbuf, a, 2);
 
     /* Media card (OLED outline-only) */
-    double my = y + 262.0, mh = 42.0;
+    double my = y + 282.0, mh = 44.0;
     rounded_rect(cr, lx, my, lw, mh, 6.5);
-    set_color(cr, with_alpha(g_pal.fg, 0.11 * a));
+    set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
     cairo_set_line_width(cr, 0.85);
     cairo_stroke(cr);
     rounded_rect(cr, lx + 7.0, my + 7.0, mh - 14.0, mh - 14.0, 4.5);
-    set_color(cr, with_alpha(g_pal.fg, 0.11 * a));
+    set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
     cairo_set_line_width(cr, 0.75);
     cairo_stroke(cr);
     draw_ln_text_c(cr, "\U000f0387", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   10.2, lx + 7.0 + (mh - 14.0) * 0.5, my + mh * 0.5,
-                   with_alpha(g_media.active ? g_pal.color12 : g_pal.fg, (g_media.active ? 1.0 : 0.35) * a));
+                   11.0, lx + 7.0 + (mh - 14.0) * 0.5, my + mh * 0.5,
+                   with_alpha(g_media.active ? g_pal.color12 : g_pal.fg, (g_media.active ? 1.0 : 0.52) * a));
 
     char m_art[32], m_ttl[32];
     if (g_media.active && g_media.artist[0]) truncate_utf8_cp(g_media.artist, m_art, sizeof(m_art), 18, 15);
@@ -693,27 +696,27 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
         snprintf(m_ttl, sizeof(m_ttl), "Idle");
     }
     draw_ln_text_l(cr, m_art, g_cfg.font_serif, PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC,
-                   9.8, lx + mh + 2.0, my + mh * 0.5 - 5.5, with_alpha(g_pal.fg, (g_media.active ? 1.0 : 0.48) * a));
+                   10.8, lx + mh + 2.0, my + mh * 0.5 - 6.2, with_alpha(g_pal.fg, (g_media.active ? 1.0 : 0.70) * a));
     draw_ln_text_l(cr, m_ttl, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   6.7, lx + mh + 2.0, my + mh * 0.5 + 5.8, with_alpha(g_pal.fg, 0.44 * a));
+                   8.0, lx + mh + 2.0, my + mh * 0.5 + 6.8, with_alpha(g_pal.fg, 0.70 * a));
 
-    if (g_nhits < MAX_HITS) g_hits[g_nhits++] = (HitBox){ lx + lw - 58.0, my + 8.0, 18.0, 26.0, HIT_CC_MEDIA_PREV, 0 };
-    if (g_nhits < MAX_HITS) g_hits[g_nhits++] = (HitBox){ lx + lw - 40.0, my + 8.0, 18.0, 26.0, HIT_CC_MEDIA_TOGGLE, 0 };
-    if (g_nhits < MAX_HITS) g_hits[g_nhits++] = (HitBox){ lx + lw - 22.0, my + 8.0, 18.0, 26.0, HIT_CC_MEDIA_NEXT, 0 };
+    if (g_nhits < MAX_HITS) g_hits[g_nhits++] = (HitBox){ lx + lw - 58.0, my + 8.0, 18.0, 28.0, HIT_CC_MEDIA_PREV, 0 };
+    if (g_nhits < MAX_HITS) g_hits[g_nhits++] = (HitBox){ lx + lw - 40.0, my + 8.0, 18.0, 28.0, HIT_CC_MEDIA_TOGGLE, 0 };
+    if (g_nhits < MAX_HITS) g_hits[g_nhits++] = (HitBox){ lx + lw - 22.0, my + 8.0, 18.0, 28.0, HIT_CC_MEDIA_NEXT, 0 };
     draw_ln_text_c(cr, "\uf048", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   8.0, lx + lw - 49.0, my + mh * 0.5, with_alpha(g_pal.fg, 0.62 * a));
+                   9.0, lx + lw - 49.0, my + mh * 0.5, with_alpha(g_pal.fg, 0.78 * a));
     cairo_new_path(cr);
-    cairo_arc(cr, lx + lw - 31.0, my + mh * 0.5, 8.8, 0, 2.0 * M_PI);
+    cairo_arc(cr, lx + lw - 31.0, my + mh * 0.5, 9.4, 0, 2.0 * M_PI);
     set_color(cr, with_alpha(g_pal.color12, a));
     cairo_fill(cr);
     draw_ln_text_c(cr, g_media.playing ? "\uf04c" : "\uf04b", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                   7.0, lx + lw - 30.5, my + mh * 0.5, with_alpha(g_pal.color0, a));
+                   7.6, lx + lw - 30.5, my + mh * 0.5, with_alpha(g_pal.color0, a));
     draw_ln_text_c(cr, "\uf051", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   8.0, lx + lw - 13.0, my + mh * 0.5, with_alpha(g_pal.fg, 0.62 * a));
+                   9.0, lx + lw - 13.0, my + mh * 0.5, with_alpha(g_pal.fg, 0.78 * a));
 
     /* Vertical hairline divider */
     double dx = lx + lw + 15.0;
-    set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
+    set_color(cr, with_alpha(g_pal.fg, 0.12 * a));
     cairo_rectangle(cr, dx, y + 14.0, 1.0, h - 28.0);
     cairo_fill(cr);
 
@@ -723,31 +726,31 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
 
     int nt_w = 0;
     PangoLayout *ln = make_layout_styled(cr, "Notifications", g_cfg.font_serif,
-                                         PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 13.0, &nt_w, NULL);
-    draw_layout_left_vcenter(cr, ln, nx, y + 18.0, with_alpha(g_pal.fg, a));
+                                         PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 14.2, &nt_w, NULL);
+    draw_layout_left_vcenter(cr, ln, nx, y + 19.0, with_alpha(g_pal.fg, a));
     g_object_unref(ln);
     char cnt_lbl[32];
     if (g_nt_dnd) snprintf(cnt_lbl, sizeof(cnt_lbl), "\u00b7 %d silenced", g_nt_nhist);
     else snprintf(cnt_lbl, sizeof(cnt_lbl), "\u00b7 %d", g_nt_nhist);
     draw_ln_text_l(cr, cnt_lbl, g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                   7.0, nx + nt_w + 8.0, y + 18.5, with_alpha(g_nt_dnd ? g_pal.color12 : g_pal.fg, (g_nt_dnd ? 0.90 : 0.42) * a));
+                   8.2, nx + nt_w + 8.0, y + 19.5, with_alpha(g_nt_dnd ? g_pal.color12 : g_pal.fg, (g_nt_dnd ? 0.92 : 0.68) * a));
 
     /* Flat Clear All (icon + text only, zero red bg) */
     int cw_clr = 0;
     PangoLayout *lclr = make_layout_styled(cr, "Clear All", g_cfg.font_main, PANGO_WEIGHT_MEDIUM,
-                                           PANGO_STYLE_NORMAL, 7.2, &cw_clr, NULL);
+                                           PANGO_STYLE_NORMAL, 8.3, &cw_clr, NULL);
     double clr_x = nx + nw - cw_clr;
-    draw_layout_left_vcenter(cr, lclr, clr_x, y + 18.0, with_alpha(g_pal.fg, 0.58 * a));
+    draw_layout_left_vcenter(cr, lclr, clr_x, y + 19.0, with_alpha(g_pal.fg, 0.80 * a));
     g_object_unref(lclr);
     draw_ln_text_r(cr, "\uf1f8", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   7.4, clr_x - 5.0, y + 18.0, with_alpha(g_pal.fg, 0.58 * a));
+                   8.4, clr_x - 5.0, y + 19.0, with_alpha(g_pal.fg, 0.80 * a));
     if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ clr_x - 20.0, y + 8.0, (double)cw_clr + 24.0, 20.0, HIT_CC_NT_CLEAR, 0 };
+        g_hits[g_nhits++] = (HitBox){ clr_x - 20.0, y + 8.0, (double)cw_clr + 24.0, 22.0, HIT_CC_NT_CLEAR, 0 };
 
     if (g_nt_nhist == 0) {
         draw_ln_text_c(cr, g_nt_dnd ? "Do Not Disturb active" : "No notifications",
                        g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                       8.6, nx + nw * 0.5, y + 132.0, with_alpha(g_pal.fg, 0.36 * a));
+                       9.4, nx + nw * 0.5, y + 146.0, with_alpha(g_pal.fg, 0.58 * a));
     } else if (g_cc_expanded_app[0]) {
         int gcnt = 0;
         for (int i = 0; i < g_nt_nhist; i++) {
@@ -757,65 +760,65 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
         char ghdr[64];
         snprintf(ghdr, sizeof(ghdr), "%s  \u00b7  %d grouped", g_cc_expanded_app, gcnt);
         draw_ln_text_l(cr, cc_app_icon(g_cc_expanded_app), g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                       7.6, nx + 2.0, y + 44.0, with_alpha(g_pal.color12, a));
+                       8.6, nx + 2.0, y + 46.0, with_alpha(g_pal.color12, a));
         draw_ln_text_l(cr, ghdr, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                       7.1, nx + 16.0, y + 44.0, with_alpha(g_pal.fg, a));
+                       8.3, nx + 17.0, y + 46.0, with_alpha(g_pal.fg, a));
         draw_ln_text_r(cr, "\uf077", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                       6.4, nx + nw - 66.0, y + 44.0, with_alpha(g_pal.color12, 0.90 * a));
+                       7.6, nx + nw - 76.0, y + 46.0, with_alpha(g_pal.color12, 0.92 * a));
         draw_ln_text_r(cr, "Collapse", g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                       6.6, nx + nw - 26.0, y + 44.0, with_alpha(g_pal.fg, 0.56 * a));
+                       7.8, nx + nw - 32.0, y + 46.0, with_alpha(g_pal.fg, 0.78 * a));
         draw_ln_text_r(cr, "Clear", g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                       6.6, nx + nw, y + 44.0, with_alpha(g_pal.fg, 0.46 * a));
+                       7.8, nx + nw, y + 46.0, with_alpha(g_pal.fg, 0.70 * a));
         if (g_nhits < MAX_HITS)
-            g_hits[g_nhits++] = (HitBox){ nx + nw - 76.0, y + 35.0, 52.0, 18.0, HIT_CC_NT_COLLAPSE, 0 };
+            g_hits[g_nhits++] = (HitBox){ nx + nw - 88.0, y + 36.0, 58.0, 20.0, HIT_CC_NT_COLLAPSE, 0 };
         if (g_nhits < MAX_HITS)
-            g_hits[g_nhits++] = (HitBox){ nx + nw - 24.0, y + 35.0, 26.0, 18.0, HIT_CC_NT_CLEAR_APP, 0 };
+            g_hits[g_nhits++] = (HitBox){ nx + nw - 28.0, y + 36.0, 30.0, 20.0, HIT_CC_NT_CLEAR_APP, 0 };
 
-        double sy = y + 57.0;
+        double sy = y + 61.0;
         int shown = 0, skipped = 0;
         for (int i = 0; i < g_nt_nhist && shown < 5; i++) {
             const char *ap = g_nt_hist[i].app[0] ? g_nt_hist[i].app : g_cfg.notify_app_fallback;
             if (strcasecmp(ap, g_cc_expanded_app) != 0) continue;
             if (skipped < g_cc_scroll) { skipped++; continue; }
-            cc_draw_subrow(cr, nx + 13.0, sy, nw - 13.0, 35.0, &g_nt_hist[i], a);
-            sy += 40.0;
+            cc_draw_subrow(cr, nx + 13.0, sy, nw - 13.0, 38.0, &g_nt_hist[i], a);
+            sy += 44.0;
             shown++;
         }
         if (shown > 0) {
-            set_color(cr, with_alpha(g_pal.color12, 0.35 * a));
-            cairo_rectangle(cr, nx + 4.5, y + 57.0, 1.5, sy - 5.0 - (y + 57.0));
+            set_color(cr, with_alpha(g_pal.color12, 0.42 * a));
+            cairo_rectangle(cr, nx + 4.5, y + 61.0, 1.5, sy - 6.0 - (y + 61.0));
             cairo_fill(cr);
         }
     } else {
-        double gy = y + 36.0;
+        double gy = y + 38.0;
         int shown = 0;
         for (int g = g_cc_scroll; g < g_cc_ngroups && shown < 3; g++) {
             CcNotifGroup *ng = &g_cc_groups[g];
             int extra = ng->count - 1;
-            cc_draw_notif_card(cr, nx, gy, nw, 54.0, &g_nt_hist[ng->first_idx], ng->app, extra, a);
-            gy += 54.0 + (extra >= 2 ? 16.0 : (extra == 1 ? 12.0 : 8.0));
+            cc_draw_notif_card(cr, nx, gy, nw, 60.0, &g_nt_hist[ng->first_idx], ng->app, extra, a);
+            gy += 60.0 + (extra >= 2 ? 16.0 : (extra == 1 ? 12.0 : 8.0));
             shown++;
         }
-        if (gy <= y + 234.0) {
-            rounded_rect(cr, nx, y + 232.0, nw, 25.0, 6.0);
-            set_color(cr, with_alpha(g_pal.fg, 0.09 * a));
+        if (gy <= y + 258.0) {
+            rounded_rect(cr, nx, y + 262.0, nw, 28.0, 6.0);
+            set_color(cr, with_alpha(g_pal.fg, 0.12 * a));
             cairo_set_line_width(cr, 0.8);
             cairo_stroke(cr);
             draw_ln_text_l(cr, g_nt_dnd ? "\uf1f6" : "\uf0f3", g_cfg.font_main,
-                           PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 7.1, nx + 10.0, y + 244.5,
-                           with_alpha(g_nt_dnd ? g_pal.color12 : g_pal.fg, (g_nt_dnd ? 0.90 : 0.48) * a));
+                           PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 8.3, nx + 11.0, y + 276.0,
+                           with_alpha(g_nt_dnd ? g_pal.color12 : g_pal.fg, (g_nt_dnd ? 0.92 : 0.72) * a));
             draw_ln_text_l(cr, g_nt_dnd ? "Do Not Disturb active  \u00b7  popups muted"
                                         : "Click a stack to expand  \u00b7  DND off",
                            g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                           6.7, nx + 24.0, y + 244.5, with_alpha(g_pal.fg, 0.46 * a));
+                           8.0, nx + 26.0, y + 276.0, with_alpha(g_pal.fg, 0.72 * a));
         }
     }
 
     draw_ln_text_l(cr, "super+n toggle   d dnd   click stack to preview",
                    g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                   6.6, nx, y + 291.0, with_alpha(g_pal.fg, 0.36 * a));
+                   7.6, nx, y + 314.0, with_alpha(g_pal.fg, 0.60 * a));
     draw_ln_text_r(cr, "esc close", g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                   6.6, nx + nw, y + 291.0, with_alpha(g_pal.fg, 0.36 * a));
+                   7.6, nx + nw, y + 314.0, with_alpha(g_pal.fg, 0.60 * a));
 }
 
 #endif

@@ -1271,6 +1271,26 @@ static void *nt_thread_main(void *arg) {
     return NULL;
 }
 
+static void nt_push_internal(const char *app, const char *summary, const char *body,
+                             int urgency, int timeout_ms) {
+    pthread_mutex_lock(&g_nt_lock);
+    uint32_t id = g_nt_next_id++;
+    if (g_nt_qcount < 16) {
+        PendingToast *pt = &g_nt_queue[g_nt_qtail];
+        pt->id = id;
+        pt->replaces_id = 0;
+        snprintf(pt->app, sizeof(pt->app), "%s", app ? app : "System");
+        snprintf(pt->summary, sizeof(pt->summary), "%s", summary ? summary : "");
+        snprintf(pt->body, sizeof(pt->body), "%s", body ? body : "");
+        pt->urgency = urgency;
+        pt->timeout_ms = timeout_ms;
+        g_nt_qtail = (g_nt_qtail + 1) % 16;
+        g_nt_qcount++;
+    }
+    pthread_mutex_unlock(&g_nt_lock);
+    nt_wake_main();
+}
+
 static void nt_start(void) {
     if (pipe2(g_nt_pipe, O_CLOEXEC | O_NONBLOCK) < 0) {
         g_nt_pipe[0] = g_nt_pipe[1] = -1;

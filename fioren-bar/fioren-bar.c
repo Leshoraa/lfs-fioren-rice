@@ -1935,8 +1935,8 @@ static void pal_refresh(void);
 #define WP_PANEL_H 184.0
 #define CLIP_PANEL_W 680.0
 #define CLIP_PANEL_H 344.0
-#define CC_PANEL_W 620.0
-#define CC_PANEL_H 318.0
+#define CC_PANEL_W 648.0
+#define CC_PANEL_H 342.0
 static void draw_control_body(cairo_t *cr, double x, double y, double w, double h, double a);
 static void cc_apply_slider_x(int which, double ptr_x);
 static void cc_expand_group(int gidx);
@@ -1944,8 +1944,8 @@ static bool cc_is_notif_col(double x);
 static void nt_hist_remove_id(uint32_t id);
 static void nt_hist_clear_app(const char *app);
 static void nt_hist_clear_all(void);
-#define PWR_PANEL_W 396.0
-#define PWR_PANEL_H 108.0
+#define PWR_PANEL_W 416.0
+#define PWR_PANEL_H 116.0
 static void draw_power_body(cairo_t *cr, double x, double y, double w, double h, double a);
 static void pwr_activate(int idx);
 static void pwr_exec(int idx);
@@ -2968,6 +2968,7 @@ int main(void) {
     update_profile();
     update_sound();
     update_net();
+    cc_refresh_ssid();
     cc_restore_bt();
     cc_restore_charge_limit();
     read_weather_cache();
@@ -3120,6 +3121,57 @@ int main(void) {
             update_battery();
             update_temp();
             cc_tick_charge_soak();
+            {
+                static bool bat_low_sent = false, bat_crit_sent = false;
+                if (old_nt != g_net.type) {
+                    cc_refresh_ssid();
+                    if (g_net.type == 1) {
+                        char nb[128];
+                        snprintf(nb, sizeof(nb), "%s (%d%%)",
+                                 g_cc_wifi_ssid[0] ? g_cc_wifi_ssid : g_net.ifname, g_net.pct);
+                        nt_push_internal("Network", "Wi-Fi Connected", nb, 1, -1);
+                    } else if (g_net.type == 2) {
+                        nt_push_internal("Network", "Ethernet Connected",
+                                         g_net.ifname[0] ? g_net.ifname : "Wired link active", 1, -1);
+                    } else if (old_nt == 1) {
+                        nt_push_internal("Network", "Wi-Fi Disconnected", "Connection lost", 1, -1);
+                    } else if (old_nt == 2) {
+                        nt_push_internal("Network", "Ethernet Disconnected", "Link lost", 1, -1);
+                    }
+                }
+                if (g_bat.present) {
+                    bool was_chg = (!strcmp(old_bs, "Charging") || !strcmp(old_bs, "Full"));
+                    bool now_chg = (!strcmp(g_bat.status, "Charging") || !strcmp(g_bat.status, "Full"));
+                    char bb[96];
+                    if (now_chg) {
+                        bat_low_sent = false;
+                        bat_crit_sent = false;
+                        if (!was_chg) {
+                            snprintf(bb, sizeof(bb), "Battery at %d%%", g_bat.cap);
+                            nt_push_internal("Battery", !strcmp(g_bat.status, "Full") ? "Battery Full" : "Charger Connected", bb, 0, 3500);
+                        } else if (strcmp(old_bs, "Full") != 0 && !strcmp(g_bat.status, "Full")) {
+                            nt_push_internal("Battery", "Battery Full", "100% charged", 0, 4000);
+                        }
+                    } else {
+                        if (was_chg) {
+                            snprintf(bb, sizeof(bb), "%d%% remaining", g_bat.cap);
+                            nt_push_internal("Battery", "On Battery", bb, 0, 3500);
+                        }
+                        if (g_bat.cap >= 25) bat_low_sent = false;
+                        if (g_bat.cap >= 15) bat_crit_sent = false;
+                        if (g_bat.cap <= 10 && !bat_crit_sent) {
+                            bat_crit_sent = true;
+                            bat_low_sent = true;
+                            snprintf(bb, sizeof(bb), "%d%% remaining \u2014 plug in charger now!", g_bat.cap);
+                            nt_push_internal("Battery", "Battery Critical", bb, 2, 0);
+                        } else if (g_bat.cap <= 20 && g_bat.cap > 10 && !bat_low_sent) {
+                            bat_low_sent = true;
+                            snprintf(bb, sizeof(bb), "%d%% remaining \u2014 consider charging.", g_bat.cap);
+                            nt_push_internal("Battery", "Battery Low", bb, 1, 6000);
+                        }
+                    }
+                }
+            }
             media_recompute_active();
             read_weather_cache();
             maybe_refresh_weather();

@@ -112,7 +112,17 @@ static int g_clip_pv_scroll = 0;
 static int g_clip_pv_lines = 0;
 
 static const char *clip_dir(void) {
-    return g_cfg.clip_dir[0] ? g_cfg.clip_dir : "/tmp/fioren-clip";
+    static char resolved[384];
+    const char *raw = g_cfg.clip_dir[0] ? g_cfg.clip_dir : "~/.local/share/fioren-clip";
+    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            snprintf(resolved, sizeof(resolved), "%.190s%.190s", home, raw + 1);
+            return resolved;
+        }
+        return "/tmp/fioren-clip";
+    }
+    return raw;
 }
 
 static uint64_t clip_hash_bytes(const unsigned char *buf, size_t len) {
@@ -125,8 +135,18 @@ static uint64_t clip_hash_bytes(const unsigned char *buf, size_t len) {
 }
 
 static void clip_ensure_dir(void) {
-    mkdir(clip_dir(), 0700);
-    chmod(clip_dir(), 0700);
+    const char *dir = clip_dir();
+    char tmp[384];
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0700);
+    chmod(tmp, 0700);
 }
 
 static void clip_item_path(const char *dir, uint32_t id, char *out, size_t cap) {
@@ -1086,15 +1106,18 @@ static void clip_draw_chip(cairo_t *cr, double x, double y, double w, double h,
         g_hits[g_nhits++] = (HitBox){ x, y, w, h, hk, arg };
     rounded_rect(cr, x, y, w, h, 4.5);
     if (active) {
-        set_color(cr, with_alpha(accent ? g_pal.color12 : g_pal.fg, (accent ? 1.0 : 0.14) * a));
+        set_color(cr, with_alpha(accent ? g_pal.color12 : g_pal.fg, (accent ? 1.0 : 0.18) * a));
         cairo_fill(cr);
-        draw_ln_text_c(cr, label, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL, 7.8,
+        draw_ln_text_c(cr, label, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL, 8.6,
                        x + w * 0.5, y + h * 0.5, with_alpha(accent ? g_pal.color0 : g_pal.fg, a));
     } else {
-        set_color(cr, with_alpha(g_pal.fg, 0.05 * a));
-        cairo_fill(cr);
-        draw_ln_text_c(cr, label, g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 7.8,
-                       x + w * 0.5, y + h * 0.5, with_alpha(g_pal.fg, 0.54 * a));
+        set_color(cr, with_alpha(g_pal.fg, 0.08 * a));
+        cairo_fill_preserve(cr);
+        set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
+        cairo_set_line_width(cr, 0.75);
+        cairo_stroke(cr);
+        draw_ln_text_c(cr, label, g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 8.6,
+                       x + w * 0.5, y + h * 0.5, with_alpha(g_pal.fg, 0.84 * a));
     }
 }
 
@@ -1102,9 +1125,9 @@ static void clip_draw_flat_action(cairo_t *cr, double rx, double cy, const char 
                                   const char *label, double a, HitKind hk, int arg) {
     int lw = 0;
     PangoLayout *ll = make_layout_styled(cr, label, g_cfg.font_main, PANGO_WEIGHT_MEDIUM,
-                                         PANGO_STYLE_NORMAL, 7.9, &lw, NULL);
+                                         PANGO_STYLE_NORMAL, 8.4, &lw, NULL);
     double lx = rx - lw;
-    Color c = with_alpha(g_pal.fg, 0.64 * a);
+    Color c = with_alpha(g_pal.fg, 0.82 * a);
     draw_layout_left_vcenter(cr, ll, lx, cy, c);
     g_object_unref(ll);
     draw_ln_text_r(cr, ico, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
@@ -1264,46 +1287,46 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
     pthread_mutex_unlock(&g_clip_lock);
 
     /* Mode tabs */
-    clip_draw_chip(cr, x + 14.0,  y + 10.0, 40.0, 18.0, "Apps",  false, false, a, HIT_LN_APPS, 0);
-    clip_draw_chip(cr, x + 58.0,  y + 10.0, 34.0, 18.0, "Run",   false, false, a, HIT_LN_RUN, 0);
-    clip_draw_chip(cr, x + 96.0,  y + 10.0, 42.0, 18.0, "Walls", false, false, a, HIT_LN_WALLS, 0);
-    clip_draw_chip(cr, x + 142.0, y + 10.0, 38.0, 18.0, "Clip",  true,  true,  a, HIT_LN_CLIP, 0);
+    clip_draw_chip(cr, x + 14.0,  y + 9.5, 42.0, 19.0, "Apps",  false, false, a, HIT_LN_APPS, 0);
+    clip_draw_chip(cr, x + 60.0,  y + 9.5, 36.0, 19.0, "Run",   false, false, a, HIT_LN_RUN, 0);
+    clip_draw_chip(cr, x + 100.0, y + 9.5, 46.0, 19.0, "Walls", false, false, a, HIT_LN_WALLS, 0);
+    clip_draw_chip(cr, x + 150.0, y + 9.5, 40.0, 19.0, "Clip",  true,  true,  a, HIT_LN_CLIP, 0);
 
     /* Search field */
-    rounded_rect(cr, x + 192.0, y + 9.0, 250.0, 20.0, 5.0);
+    rounded_rect(cr, x + 200.0, y + 9.0, 236.0, 20.0, 5.0);
     cairo_set_source_rgba(cr, 0.025, 0.025, 0.028, a);
     cairo_fill_preserve(cr);
-    set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
+    set_color(cr, with_alpha(g_pal.fg, 0.16 * a));
     cairo_set_line_width(cr, 0.85);
     cairo_stroke(cr);
     draw_ln_text_l(cr, "\uf002", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   8.0, x + 201.0, y + 19.0, with_alpha(g_pal.fg, 0.50 * a));
+                   8.4, x + 209.0, y + 19.0, with_alpha(g_pal.fg, 0.66 * a));
     if (g_ln_query[0]) {
         int qw = 0;
         PangoLayout *lq = make_layout_styled(cr, g_ln_query, g_cfg.font_main,
-                                             PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 8.0, &qw, NULL);
-        draw_layout_left_vcenter(cr, lq, x + 216.0, y + 19.0, with_alpha(g_pal.fg, a));
+                                             PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 8.4, &qw, NULL);
+        draw_layout_left_vcenter(cr, lq, x + 224.0, y + 19.0, with_alpha(g_pal.fg, a));
         g_object_unref(lq);
         if (g_ln_cursor_on) {
             set_color(cr, with_alpha(g_pal.fg, 0.88 * a));
-            cairo_rectangle(cr, x + 218.0 + qw, y + 13.5, 1.2, 11.0);
+            cairo_rectangle(cr, x + 226.0 + qw, y + 13.5, 1.2, 11.0);
             cairo_fill(cr);
         }
     } else {
         if (g_ln_cursor_on) {
             set_color(cr, with_alpha(g_pal.fg, 0.85 * a));
-            cairo_rectangle(cr, x + 216.0, y + 13.5, 1.2, 11.0);
+            cairo_rectangle(cr, x + 224.0, y + 13.5, 1.2, 11.0);
             cairo_fill(cr);
         }
         draw_ln_text_l(cr, "Filter clipboard...", g_cfg.font_main, PANGO_WEIGHT_NORMAL,
-                       PANGO_STYLE_NORMAL, 7.9, x + 220.0, y + 19.0, with_alpha(g_pal.fg, 0.42 * a));
+                       PANGO_STYLE_NORMAL, 8.3, x + 228.0, y + 19.0, with_alpha(g_pal.fg, 0.56 * a));
     }
 
     char pin_lbl[20];
     snprintf(pin_lbl, sizeof(pin_lbl), n_pinned > 0 ? "Pin %d" : "Pin", n_pinned);
-    clip_draw_chip(cr, x + 454.0, y + 10.0, 32.0, 18.0, "All", g_clip_filter_tab == CLIP_FILTER_ALL, false, a, HIT_CLIP_FILTER, CLIP_FILTER_ALL);
-    clip_draw_chip(cr, x + 490.0, y + 10.0, 42.0, 18.0, pin_lbl, g_clip_filter_tab == CLIP_FILTER_PIN, false, a, HIT_CLIP_FILTER, CLIP_FILTER_PIN);
-    clip_draw_chip(cr, x + 536.0, y + 10.0, 32.0, 18.0, "Img", g_clip_filter_tab == CLIP_FILTER_IMG, false, a, HIT_CLIP_FILTER, CLIP_FILTER_IMG);
+    clip_draw_chip(cr, x + 448.0, y + 9.5, 34.0, 19.0, "All", g_clip_filter_tab == CLIP_FILTER_ALL, false, a, HIT_CLIP_FILTER, CLIP_FILTER_ALL);
+    clip_draw_chip(cr, x + 486.0, y + 9.5, 48.0, 19.0, pin_lbl, g_clip_filter_tab == CLIP_FILTER_PIN, false, a, HIT_CLIP_FILTER, CLIP_FILTER_PIN);
+    clip_draw_chip(cr, x + 538.0, y + 9.5, 34.0, 19.0, "Img", g_clip_filter_tab == CLIP_FILTER_IMG, false, a, HIT_CLIP_FILTER, CLIP_FILTER_IMG);
 
     /* Flat icon + text Clear All (zero red background) */
     clip_draw_flat_action(cr, x + w - 18.0, y + 19.0, "\uf1f8", "Clear All", a, HIT_CLIP_CLEAR, 0);

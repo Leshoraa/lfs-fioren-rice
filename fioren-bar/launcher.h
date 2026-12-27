@@ -1178,31 +1178,32 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
 
     /* Mode chips: Apps / Run / Walls / Clip */
     bool m0 = (g_ln_mode == 0);
-    if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ lx + 8.0, ly + 10.0, 34.0, 17.0, HIT_LN_APPS, 0 };
-    if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ lx + 45.0, ly + 10.0, 28.0, 17.0, HIT_LN_RUN, 0 };
-    if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ lx + 76.0, ly + 10.0, 38.0, 17.0, HIT_LN_WALLS, 0 };
-    if (g_nhits < MAX_HITS)
-        g_hits[g_nhits++] = (HitBox){ lx + 117.0, ly + 10.0, 32.0, 17.0, HIT_LN_CLIP, 0 };
-    if (m0) {
-        rounded_rect(cr, lx + 8.0, ly + 10.0, 34.0, 17.0, 5.0);
-        set_color(cr, with_alpha(g_pal.color0, 0.78 * a));
-        cairo_fill(cr);
-    } else {
-        rounded_rect(cr, lx + 45.0, ly + 10.0, 28.0, 17.0, 5.0);
-        set_color(cr, with_alpha(g_pal.color0, 0.78 * a));
-        cairo_fill(cr);
+    double lx_c[4] = { lx + 8.0, lx + 47.0, lx + 80.0, lx + 123.0 };
+    double lw_c[4] = { 36.0, 30.0, 40.0, 34.0 };
+    HitKind lk_c[4] = { HIT_LN_APPS, HIT_LN_RUN, HIT_LN_WALLS, HIT_LN_CLIP };
+    const char *ln_lbls[4] = { "Apps", "Run", "Walls", "Clip" };
+    for (int ci = 0; ci < 4; ci++) {
+        if (g_nhits < MAX_HITS)
+            g_hits[g_nhits++] = (HitBox){ lx_c[ci], ly + 9.0, lw_c[ci], 18.5, lk_c[ci], 0 };
+        bool act = (ci == 0 && m0) || (ci == 1 && !m0);
+        rounded_rect(cr, lx_c[ci], ly + 9.0, lw_c[ci], 18.5, 5.0);
+        if (act) {
+            set_color(cr, with_alpha(g_pal.color0, 0.90 * a));
+            cairo_fill_preserve(cr);
+            set_color(cr, with_alpha(g_pal.fg, 0.28 * a));
+            cairo_set_line_width(cr, 0.8);
+            cairo_stroke(cr);
+        } else {
+            set_color(cr, with_alpha(g_pal.color0, 0.62 * a));
+            cairo_fill_preserve(cr);
+            set_color(cr, with_alpha(g_pal.fg, 0.16 * a));
+            cairo_set_line_width(cr, 0.7);
+            cairo_stroke(cr);
+        }
+        draw_ln_text_c(cr, ln_lbls[ci], g_cfg.font_main, act ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
+                       PANGO_STYLE_NORMAL, 8.4, lx_c[ci] + lw_c[ci] * 0.5, ly + 18.25,
+                       with_alpha(g_pal.fg, (act ? 1.0 : 0.88) * a));
     }
-    draw_ln_text_c(cr, "Apps", g_cfg.font_main, m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
-                   PANGO_STYLE_NORMAL, 7.8, lx + 25.0, ly + 18.5, with_alpha(g_pal.fg, (m0 ? 1.0 : 0.52) * a));
-    draw_ln_text_c(cr, "Run", g_cfg.font_main, !m0 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
-                   PANGO_STYLE_NORMAL, 7.8, lx + 59.0, ly + 18.5, with_alpha(g_pal.fg, (!m0 ? 1.0 : 0.52) * a));
-    draw_ln_text_c(cr, "Walls", g_cfg.font_main, PANGO_WEIGHT_MEDIUM,
-                   PANGO_STYLE_NORMAL, 7.8, lx + 95.0, ly + 18.5, with_alpha(g_pal.fg, 0.52 * a));
-    draw_ln_text_c(cr, "Clip", g_cfg.font_main, PANGO_WEIGHT_MEDIUM,
-                   PANGO_STYLE_NORMAL, 7.8, lx + 133.0, ly + 18.5, with_alpha(g_pal.fg, 0.52 * a));
 
     /* Editorial serif italic label */
     time_t now = time(NULL);

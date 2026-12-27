@@ -1,8 +1,8 @@
 #ifndef FIOREN_POWER_H
 #define FIOREN_POWER_H
 
-#define PWR_PANEL_W 396.0
-#define PWR_PANEL_H 108.0
+#define PWR_PANEL_W 416.0
+#define PWR_PANEL_H 116.0
 
 static int g_pwr_sel = 0;         /* 0=Suspend, 1=Logout, 2=Reboot, 3=Poweroff */
 static int g_pwr_confirm = -1;    /* -1=menu, 1..3=awaiting confirmation */
@@ -154,20 +154,20 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
     cairo_fill(cr);
 
     draw_ln_text_l(cr, "Power", g_cfg.font_serif, PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC,
-                   13.0, px, py, with_alpha(g_pal.fg, a));
+                   14.0, px, py, with_alpha(g_pal.fg, a));
 
     char meta[64];
     pwr_format_meta(meta, sizeof(meta));
     if (meta[0]) {
-        draw_pwr_txt_r(cr, meta, g_cfg.font_main, PANGO_WEIGHT_NORMAL, 7.2,
-                       x + w - 16.0, py, with_alpha(g_pal.fg, 0.46 * a));
+        draw_pwr_txt_r(cr, meta, g_cfg.font_main, PANGO_WEIGHT_NORMAL, 8.3,
+                       x + w - 16.0, py, with_alpha(g_pal.fg, 0.70 * a));
     }
 
     if (g_pwr_confirm < 0) {
         double gap = 8.0;
         double cw = (iw - gap * 3.0) / 4.0;
-        double ch = 66.0;
-        double cy0 = y + 29.0;
+        double ch = 72.0;
+        double cy0 = y + 30.0;
 
         for (int i = 0; i < 4; i++) {
             double cx = px + i * (cw + gap);
@@ -177,61 +177,61 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
                 set_color(cr, with_alpha(acc, a));
                 cairo_fill(cr);
             } else {
-                set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
+                set_color(cr, with_alpha(g_pal.fg, 0.16 * a));
                 cairo_set_line_width(cr, 0.9);
                 cairo_stroke(cr);
             }
 
             draw_ln_text_c(cr, PWR_ICOS[i], g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                           15.0, cx + cw * 0.5, cy0 + 23.0,
-                           act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.76 * a));
+                           15.5, cx + cw * 0.5, cy0 + 23.0,
+                           act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.86 * a));
             draw_ln_text_c(cr, PWR_NAMES[i], g_cfg.font_main,
                            act ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                           8.0, cx + cw * 0.5, cy0 + 44.5,
-                           act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.66 * a));
-            draw_ln_text_c(cr, PWR_KEYS[i], g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                           6.4, cx + cw * 0.5, cy0 + 56.5,
-                           act ? with_alpha(on_acc, 0.62 * a) : with_alpha(g_pal.fg, 0.32 * a));
+                           9.2, cx + cw * 0.5, cy0 + 44.5,
+                           act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.86 * a));
+            draw_ln_text_c(cr, PWR_KEYS[i], g_cfg.font_main, PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_NORMAL,
+                           8.4, cx + cw * 0.5, cy0 + 59.5,
+                           act ? with_alpha(on_acc, 0.80 * a) : with_alpha(g_pal.fg, 0.70 * a));
 
             if (a > 0.5 && g_nhits < MAX_HITS)
                 g_hits[g_nhits++] = (HitBox){ cx, cy0, cw, ch, HIT_PWR_CARD, i };
         }
     } else {
         int idx = g_pwr_confirm;
-        double cy0 = y + 29.0;
-        double ch = 66.0;
+        double cy0 = y + 30.0;
+        double ch = 72.0;
 
         rounded_rect(cr, px, cy0, iw, ch, 7.5);
-        set_color(cr, with_alpha(acc, 0.58 * a));
+        set_color(cr, with_alpha(acc, 0.62 * a));
         cairo_set_line_width(cr, 1.0);
         cairo_stroke(cr);
 
-        rounded_rect(cr, px + 1.0, cy0 + 13.0, 2.5, ch - 26.0, 1.2);
+        rounded_rect(cr, px + 1.0, cy0 + 14.0, 2.5, ch - 28.0, 1.2);
         set_color(cr, with_alpha(acc, a));
         cairo_fill(cr);
 
         draw_ln_text_l(cr, "\uf071", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                       12.0, px + 16.0, cy0 + 24.0, with_alpha(acc, a));
+                       13.0, px + 16.0, cy0 + 26.0, with_alpha(acc, a));
         draw_ln_text_l(cr, PWR_PROMPTS[idx], g_cfg.font_main, PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_NORMAL,
-                       9.4, px + 34.0, cy0 + 24.0, with_alpha(g_pal.fg, a));
+                       10.0, px + 36.0, cy0 + 26.0, with_alpha(g_pal.fg, a));
         draw_ln_text_l(cr, "Open windows will be closed.", g_cfg.font_main, PANGO_WEIGHT_NORMAL,
-                       PANGO_STYLE_NORMAL, 7.2, px + 34.0, cy0 + 42.0, with_alpha(g_pal.fg, 0.52 * a));
+                       PANGO_STYLE_NORMAL, 8.4, px + 36.0, cy0 + 46.0, with_alpha(g_pal.fg, 0.74 * a));
 
-        double bw = 74.0, bh = 22.0, by = cy0 + 22.0;
+        double bw = 78.0, bh = 25.0, by = cy0 + 23.5;
         double bx2 = x + w - 16.0 - 12.0 - bw;
-        double bx1 = bx2 - 8.0 - 62.0;
+        double bx1 = bx2 - 8.0 - 66.0;
         bool cancel_act = (g_pwr_confirm_sel == 0);
         bool ok_act = !cancel_act;
 
         if (cancel_act) {
-            rounded_rect(cr, bx1, by, 62.0, bh, 5.5);
+            rounded_rect(cr, bx1, by, 66.0, bh, 5.5);
             set_color(cr, with_alpha(acc, a));
             cairo_fill(cr);
         }
         draw_ln_text_c(cr, "Cancel", g_cfg.font_main,
                        cancel_act ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                       7.6, bx1 + 31.0, by + bh * 0.5,
-                       cancel_act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.58 * a));
+                       8.6, bx1 + 33.0, by + bh * 0.5,
+                       cancel_act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.80 * a));
 
         if (ok_act) {
             rounded_rect(cr, bx2, by, bw, bh, 5.5);
@@ -240,12 +240,12 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
         }
         draw_ln_text_c(cr, PWR_NAMES[idx], g_cfg.font_main,
                        ok_act ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                       7.6, bx2 + bw * 0.5, by + bh * 0.5,
-                       ok_act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.58 * a));
+                       8.6, bx2 + bw * 0.5, by + bh * 0.5,
+                       ok_act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.80 * a));
 
         if (a > 0.5) {
             if (g_nhits < MAX_HITS)
-                g_hits[g_nhits++] = (HitBox){ bx1, by, 62.0, bh, HIT_PWR_CANCEL, 0 };
+                g_hits[g_nhits++] = (HitBox){ bx1, by, 66.0, bh, HIT_PWR_CANCEL, 0 };
             if (g_nhits < MAX_HITS)
                 g_hits[g_nhits++] = (HitBox){ bx2, by, bw, bh, HIT_PWR_CONFIRM, idx };
         }

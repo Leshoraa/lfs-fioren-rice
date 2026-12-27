@@ -164,9 +164,9 @@ static void cfg_set_defaults(void) {
     g_cfg.has_border_override = false;
     g_cfg.bg_alpha = 1.0;
     g_cfg.border_alpha = 1.0;
-    g_cfg.fg_clock_alpha = 0.62;
-    g_cfg.fg_ws_idle_alpha = 0.45;
-    g_cfg.fg_ws_occ_alpha = 0.85;
+    g_cfg.fg_clock_alpha = 0.78;
+    g_cfg.fg_ws_idle_alpha = 0.62;
+    g_cfg.fg_ws_occ_alpha = 0.90;
 
     g_cfg.bar_height = 25;
     g_cfg.margin_top = 3;
@@ -200,13 +200,13 @@ static void cfg_set_defaults(void) {
 
     snprintf(g_cfg.font_main, sizeof(g_cfg.font_main), "JetBrainsMono Nerd Font");
     snprintf(g_cfg.font_serif, sizeof(g_cfg.font_serif), "Georgia, Noto Serif, serif");
-    g_cfg.clk_font_px = 9.6;
-    g_cfg.ws_font_px = 10.0;
-    g_cfg.icon_font_px = 11.5;
-    g_cfg.sound_font_px = 11.0;
-    g_cfg.drawer_font_px = 9.2;
-    g_cfg.media_note_px = 8.4;
-    g_cfg.media_text_px = 9.6;
+    g_cfg.clk_font_px = 10.2;
+    g_cfg.ws_font_px = 10.5;
+    g_cfg.icon_font_px = 11.8;
+    g_cfg.sound_font_px = 11.3;
+    g_cfg.drawer_font_px = 9.8;
+    g_cfg.media_note_px = 8.8;
+    g_cfg.media_text_px = 10.2;
     snprintf(g_cfg.clock_format, sizeof(g_cfg.clock_format), "%%I:%%M");
     snprintf(g_cfg.clock_format_alt, sizeof(g_cfg.clock_format_alt), "%%a | %%H:%%M | %%e %%b");
 
@@ -234,7 +234,7 @@ static void cfg_set_defaults(void) {
     g_cfg.ln_cursor_blink = 0.53;
     g_cfg.ln_wallpaper[0] = 0;
     snprintf(g_cfg.wall_dir, sizeof(g_cfg.wall_dir), "/usr/share/wallpapers/Walls");
-    snprintf(g_cfg.clip_dir, sizeof(g_cfg.clip_dir), "/tmp/fioren-clip");
+    snprintf(g_cfg.clip_dir, sizeof(g_cfg.clip_dir), "~/.local/share/fioren-clip");
     g_cfg.clip_max_items = 64;
 
     g_cfg.dock_mode = true;
