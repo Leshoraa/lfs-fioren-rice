@@ -12,6 +12,7 @@ Fixes every requirement strictly on top of upstream Progressive:
   - Super+Return -> cameracenter: zooms directly to the selected window (even inside an orbit!)
   - Super+Arrows -> focus_dir: flies & zooms smoothly onto neighbor window (like clicking it)
   - Super+Shift+Arrows -> resize (+/- 50px)
+  - Super+Shift+F -> togglefill: resize to usable area below bar with 8px gap and zoom 1:1
   - Super+d -> pkill -USR1 -x fioren-bar (C2 morph launcher), Super+t -> underterm
   - autostart = ["fioren-bar"], rootimage read from /etc/fioren-wallpaper at startup
 """
@@ -49,7 +50,8 @@ def main():
         (
             "\tint probe_skip;            /* move2 started inside this system */\n};",
             "\tint probe_skip;            /* move2 started inside this system */\n"
-            "\tint last_parent_id;        /* remembered parent for toggleattach re-attach */\n};"
+            "\tint last_parent_id;        /* remembered parent for toggleattach re-attach */\n"
+            "\tdouble prev_w, prev_h;     /* saved size for togglefill restore */\n};"
         ),
     ])
 
@@ -131,6 +133,16 @@ def main():
             "\tm->overview = false;\n"
             "\tto.dist = cfg.camera_distance;\n"
             "\tto.zoom = window_fit_zoom(m, b);\n"
+            "\tif (m->mode == ModeSpace) {\n\t\tto.pitch = M_PI / 2.0;\n\t\tto.yaw = 0.0;\n\t}\n"
+            "\tcam_use_curve(m, cfg.animation_curve_camera);\n"
+            "\tcam_follow(&m->cam, b, now, cfg.animation_duration_camera, &to);\n"
+            "\twake_monitor(m);\n}\n\n"
+            "static void\nworld_fly_to_exact(Monitor *m, Body *b, double now)\n"
+            "{\n\tCamState to = cam_goal(m);\n\n"
+            "\tif (!b || !uni_contains(m->uni, b))\n\t\treturn;\n"
+            "\tm->overview = false;\n"
+            "\tto.dist = cfg.camera_distance;\n"
+            "\tto.zoom = 1.0;\n"
             "\tif (m->mode == ModeSpace) {\n\t\tto.pitch = M_PI / 2.0;\n\t\tto.yaw = 0.0;\n\t}\n"
             "\tcam_use_curve(m, cfg.animation_curve_camera);\n"
             "\tcam_follow(&m->cam, b, now, cfg.animation_duration_camera, &to);\n"
@@ -301,6 +313,39 @@ world_resize_client(Client *c, int dw, int dh)
 }
 
 static void
+action_togglefill(Client *sel)
+{
+\tconst int gap = 8;
+\tint tw, th, nw, nh;
+\tMonitor *m;
+\tBody *b;
+
+\tif (!sel || !sel->mon || !sel->body || client_is_unmanaged(sel) || sel->isfullscreen)
+\t\treturn;
+\tm = sel->mon;
+\tb = sel->body;
+\ttw = MIN(MAX_WINDOW_WIDTH, MAX(MIN_WINDOW_WIDTH, m->w.width - 2 * gap));
+\tth = MIN(MAX_WINDOW_HEIGHT, MAX(MIN_WINDOW_HEIGHT, m->w.height - 2 * gap));
+\tif (b->prev_w > 1.0 && b->prev_h > 1.0 &&
+\t\t\tabs(sel->geom.width - tw) <= 12 && abs(sel->geom.height - th) <= 12) {
+\t\tnw = MIN(MAX_WINDOW_WIDTH, MAX(MIN_WINDOW_WIDTH, (int)lround(b->prev_w)));
+\t\tnh = MIN(MAX_WINDOW_HEIGHT, MAX(MIN_WINDOW_HEIGHT, (int)lround(b->prev_h)));
+\t\tb->prev_w = 0.0;
+\t\tb->prev_h = 0.0;
+\t\tsel->resize = client_set_size(sel, nw - 2 * (int)sel->bw, nh - 2 * (int)sel->bw);
+\t\tworld_fly_to_window(m, b, mono_ms());
+\t} else {
+\t\tif (abs(sel->geom.width - tw) > 12 || abs(sel->geom.height - th) > 12) {
+\t\t\tb->prev_w = sel->geom.width;
+\t\t\tb->prev_h = sel->geom.height;
+\t\t}
+\t\tsel->resize = client_set_size(sel, tw - 2 * (int)sel->bw, th - 2 * (int)sel->bw);
+\t\tworld_fly_to_exact(m, b, mono_ms());
+\t}
+\twake_monitor(m);
+}
+
+static void
 focus_dir(Monitor *m, Client *sel, double dx, double dy)
 {
 \tdouble sx0, sy0, sc0, d0;
@@ -421,6 +466,8 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             "\t\tworld_resize_client(sel, 0, -50);\n"
             "\t} else if (!strcmp(name, \"resizedown\")) {\n"
             "\t\tworld_resize_client(sel, 0, 50);\n"
+            "\t} else if (!strcmp(name, \"togglefill\")) {\n"
+            "\t\taction_togglefill(sel);\n"
             "\t} else if (!strcmp(name, \"cameracenter\")) {\n"
             "\t\tif (sel && sel->body)\n"
             "\t\t\tworld_fly_to_window(sel->mon, sel->body, now);"
@@ -497,6 +544,11 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],\n'
             '    ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],\n'
             '    ["NONE", "Print", "spawn", "fioren-shot area"],'
+        ),
+        (
+            '    ["MODKEY", "f", "togglefullscreen", None],',
+            '    ["MODKEY", "f", "togglefullscreen", None],\n'
+            '    ["MODKEY|SHIFT", "f", "togglefill", None],'
         ),
         (
             '    ["MODKEY", "Up", "focusparent", None],\n'

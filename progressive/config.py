@@ -259,6 +259,7 @@ keys = [
     ["MODKEY", "q", "killclient", None],
     ["MODKEY|SHIFT", "q", "quit", None],
     ["MODKEY", "f", "togglefullscreen", None],
+    ["MODKEY|SHIFT", "f", "togglefill", None],
 
     ["MODKEY", "Tab", "focusnext", None],
     ["MODKEY|SHIFT", "Tab", "focusprev", None],

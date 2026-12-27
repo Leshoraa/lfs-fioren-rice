@@ -70,6 +70,15 @@ if anchor in s:
         if line in s:
             ins_at = line
 
+if '["MODKEY", "f", "togglefullscreen", None],\n' in s and 'togglefill' not in s:
+    s = s.replace(
+        '    ["MODKEY", "f", "togglefullscreen", None],\n',
+        '    ["MODKEY", "f", "togglefullscreen", None],\n'
+        '    ["MODKEY|SHIFT", "f", "togglefill", None],\n',
+        1,
+    )
+    changed += 1
+
 if 'autostart = [' in s and '"fioren-bar"' not in s:
     s2, n = re.subn(
         r'autostart\s*=\s*\[[^\]]*\]',
