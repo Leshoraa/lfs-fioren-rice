@@ -918,10 +918,75 @@ static void ln_tick_anim(void) {
     ln_wp_poll_ready();
 }
 
+static bool ln_is_chromium_app(const char *cmd) {
+    if (!cmd || !cmd[0]) return false;
+    while (*cmd == ' ' || *cmd == '\t') cmd++;
+    char tok[256] = "";
+    size_t ti = 0;
+    if (*cmd == '"' || *cmd == '\'') {
+        char q = *cmd++;
+        while (*cmd && *cmd != q && ti + 1 < sizeof(tok)) tok[ti++] = *cmd++;
+    } else {
+        while (*cmd && *cmd != ' ' && *cmd != '\t' && ti + 1 < sizeof(tok)) tok[ti++] = *cmd++;
+    }
+    tok[ti] = 0;
+    if (!tok[0]) return false;
+
+    char bin[512] = "";
+    if (strchr(tok, '/')) {
+        if (access(tok, X_OK) != 0) return false;
+        snprintf(bin, sizeof(bin), "%s", tok);
+    } else if (!cmd_in_path(tok, bin, sizeof(bin))) {
+        return false;
+    }
+
+    char realp[PATH_MAX];
+    const char *target = realpath(bin, realp) ? realp : bin;
+
+    /* Check wrapper script for Electron/Chromium markers (Nix wrappers include NIXOS_OZONE_WL). */
+    struct stat st;
+    if (stat(target, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 65536) {
+        FILE *f = fopen(target, "rb");
+        if (f) {
+            size_t cap = (size_t)st.st_size;
+            if (cap > 16384) cap = 16384;
+            char *buf = malloc(cap + 1);
+            if (buf) {
+                size_t nr = fread(buf, 1, cap, f);
+                buf[nr] = 0;
+                bool hit = (memmem(buf, nr, "NIXOS_OZONE_WL", 14) != NULL) ||
+                           (memmem(buf, nr, "ozone-platform", 14) != NULL) ||
+                           (memmem(buf, nr, "chrome-sandbox", 14) != NULL) ||
+                           (memmem(buf, nr, "electron", 8) != NULL) ||
+                           (memmem(buf, nr, "chromium", 8) != NULL);
+                free(buf);
+                fclose(f);
+                if (hit) return true;
+            } else {
+                fclose(f);
+            }
+        }
+    }
+
+    /* Check sibling chrome-sandbox next to the binary or under ../lib/<app>/chrome-sandbox. */
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", target);
+    char *sl = strrchr(dir, '/');
+    if (sl) {
+        *sl = 0;
+        char probe[PATH_MAX + 32];
+        snprintf(probe, sizeof(probe), "%s/chrome-sandbox", dir);
+        if (access(probe, F_OK) == 0) return true;
+    }
+    return false;
+}
+
 static void ln_launch_selected(void) {
-    char cmd[400] = "";
+    char cmd[512] = "";
+    bool is_term = false;
     if (g_ln_nfilt > 0 && g_ln_sel >= 0 && g_ln_sel < g_ln_nfilt) {
         const LnEntry *e = &g_ln_all[g_ln_filt[g_ln_sel]];
+        is_term = e->terminal;
         if (e->terminal)
             snprintf(cmd, sizeof(cmd), "underterm -e %s", e->exec);
         else
@@ -930,6 +995,16 @@ static void ln_launch_selected(void) {
         snprintf(cmd, sizeof(cmd), "%s", g_ln_query);
     }
     if (cmd[0]) {
+        if (!is_term && ln_is_chromium_app(cmd)) {
+            if (!strstr(cmd, "--ozone-platform")) {
+                size_t len = strlen(cmd);
+                snprintf(cmd + len, sizeof(cmd) - len, " --ozone-platform-hint=auto");
+            }
+            if (access("/proc/self/ns/user", F_OK) != 0 && !strstr(cmd, "--no-sandbox")) {
+                size_t len = strlen(cmd);
+                snprintf(cmd + len, sizeof(cmd) - len, " --no-sandbox");
+            }
+        }
         ln_close();
         spawn_cmd(cmd);
     }

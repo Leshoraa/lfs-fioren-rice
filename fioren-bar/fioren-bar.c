@@ -450,6 +450,16 @@ static void spawn_cmd(const char *cmd) {
         setsid();
         signal(SIGPIPE, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
+        unsetenv("ELECTRON_RUN_AS_NODE");
+        unsetenv("ELECTRON_NO_ATTACH_CONSOLE");
+        unsetenv("VSCODE_IPC_HOOK_CLI");
+        unsetenv("VSCODE_NLS_CONFIG");
+        unsetenv("VSCODE_CODE_CACHE_PATH");
+        setenv("NIXOS_OZONE_WL", "1", 0);
+        setenv("ELECTRON_OZONE_PLATFORM_HINT", "auto", 0);
+        setenv("MOZ_ENABLE_WAYLAND", "1", 0);
+        setenv("GDK_BACKEND", "wayland", 0);
+        setenv("QT_QPA_PLATFORM", "wayland", 0);
         execl("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
