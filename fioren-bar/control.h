@@ -166,23 +166,46 @@ static void cc_tick_charge_soak(void) {
     }
 }
 
-static void cc_apply_bt_state(bool on) {
+static bool cc_apply_bt_state(bool on) {
+    if (!g_cc_bt_rfkill[0]) cc_refresh_bt();
     if (g_cc_bt_rfkill[0]) {
-        FILE *f = fopen(g_cc_bt_rfkill, "w");
-        if (f) {
-            fprintf(f, "%d\n", on ? 0 : 1);
-            fclose(f);
-            g_cc_bt_on = on;
-            return;
+        int fd = open(g_cc_bt_rfkill, O_WRONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            const char c = on ? '0' : '1';
+            ssize_t wr = write(fd, &c, 1);
+            close(fd);
+            if (wr == 1) {
+                char sv[16] = "";
+                if (read_small_file(g_cc_bt_rfkill, sv, sizeof(sv))) {
+                    g_cc_bt_on = (atoi(sv) == 0);
+                    return (g_cc_bt_on == on);
+                }
+                g_cc_bt_on = on;
+                return true;
+            }
+        }
+    }
+    if (access("/usr/sbin/rfkill", X_OK) == 0) {
+        if (system(on ? "/usr/sbin/rfkill unblock bluetooth >/dev/null 2>&1"
+                      : "/usr/sbin/rfkill block bluetooth >/dev/null 2>&1") == 0) {
+            cc_refresh_bt();
+            return true;
+        }
+    } else if (access("/usr/bin/rfkill", X_OK) == 0) {
+        if (system(on ? "/usr/bin/rfkill unblock bluetooth >/dev/null 2>&1"
+                      : "/usr/bin/rfkill block bluetooth >/dev/null 2>&1") == 0) {
+            cc_refresh_bt();
+            return true;
         }
     }
     if (access("/usr/bin/bluetoothctl", X_OK) == 0) {
-        spawn_cmd(on ? "bluetoothctl power on" : "bluetoothctl power off");
-        g_cc_bt_on = on;
-    } else if (access("/usr/sbin/rfkill", X_OK) == 0 || access("/usr/bin/rfkill", X_OK) == 0) {
-        spawn_cmd(on ? "rfkill unblock bluetooth" : "rfkill block bluetooth");
-        g_cc_bt_on = on;
+        if (system(on ? "/usr/bin/bluetoothctl power on >/dev/null 2>&1"
+                      : "/usr/bin/bluetoothctl power off >/dev/null 2>&1") == 0) {
+            g_cc_bt_on = on;
+            return true;
+        }
     }
+    return false;
 }
 
 static void cc_restore_bt(void) {
@@ -245,8 +268,9 @@ static void cc_on_open(void) {
 static void cc_toggle_bt(void) {
     if (!g_cc_bt_present) return;
     bool next = !g_cc_bt_on;
-    cc_apply_bt_state(next);
-    state_save_str(CC_BT_STATE_FILE, next ? "on" : "off");
+    if (cc_apply_bt_state(next))
+        state_save_str(CC_BT_STATE_FILE, next ? "on" : "off");
+    g_cc_state_ts = anim_now_sec();
     g_dirty = true;
 }
 

@@ -939,8 +939,7 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
     }
     if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
         if (g_ln_mode == 3 && g_clip_preview) clip_free_preview();
-        bool back = (sym == XKB_KEY_ISO_Left_Tab) || shift;
-        ln_switch_mode((g_ln_mode + (back ? 3 : 1)) % 4);
+        ln_switch_mode((g_ln_mode + 1) % 4);
         return;
     }
     if (g_ln_mode == 3) {

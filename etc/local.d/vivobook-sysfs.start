@@ -38,7 +38,11 @@ do
     chmod g+w "$f" 2>/dev/null || true
 done
 
-# Grant video group write to bluetooth rfkill soft-block nodes.
+# Grant video group write to bluetooth rfkill soft-block nodes and /dev/rfkill.
+if [ -e /dev/rfkill ]; then
+    chgrp video /dev/rfkill 2>/dev/null || true
+    chmod 664 /dev/rfkill 2>/dev/null || true
+fi
 for r in /sys/class/rfkill/*; do
     [ -r "$r/type" ] && [ "$(cat "$r/type" 2>/dev/null)" = "bluetooth" ] || continue
     [ -e "$r/soft" ] || continue

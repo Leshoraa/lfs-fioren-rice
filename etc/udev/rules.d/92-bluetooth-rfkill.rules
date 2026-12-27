@@ -1,1 +1,2 @@
+ACTION=="add|change", SUBSYSTEM=="misc", KERNEL=="rfkill", GROUP="video", MODE="0664"
 ACTION=="add|change", SUBSYSTEM=="rfkill", ATTR{type}=="bluetooth", RUN+="/bin/chgrp video /sys%p/soft", RUN+="/bin/chmod g+w /sys%p/soft"
