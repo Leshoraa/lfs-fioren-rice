@@ -257,6 +257,7 @@ keys = [
     ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],
     ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],
     ["NONE", "Print", "spawn", "fioren-shot full"],
+    ["MODKEY", "r", "spawn", "fioren-rec toggle"],
     ["NONE", "XF86MonBrightnessUp", "spawn", "/usr/local/bin/brightness up"],
     ["NONE", "XF86MonBrightnessDown", "spawn", "/usr/local/bin/brightness down"],
     ["NONE", "XF86AudioRaiseVolume", "spawn", "/usr/local/bin/volume up"],

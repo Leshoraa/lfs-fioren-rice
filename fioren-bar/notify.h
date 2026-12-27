@@ -39,6 +39,7 @@ typedef struct {
 typedef struct {
     uint32_t id;
     char app[48];
+    char icon[64];
     char summary[128];
     char body[384];
     int urgency;        /* 0=low, 1=normal, 2=critical */
@@ -52,6 +53,7 @@ typedef struct {
     uint32_t id;
     uint32_t replaces_id;
     char app[48];
+    char icon[64];
     char summary[128];
     char body[384];
     int urgency;
@@ -63,6 +65,7 @@ typedef struct {
 typedef struct {
     uint32_t id;
     char app[48];
+    char icon[64];
     char summary[128];
     char body[384];
     int urgency;
@@ -100,6 +103,7 @@ static void nt_hist_push(const PendingToast *pt) {
     }
     g_nt_hist[idx].id = pt->id;
     snprintf(g_nt_hist[idx].app, sizeof(g_nt_hist[idx].app), "%s", pt->app);
+    snprintf(g_nt_hist[idx].icon, sizeof(g_nt_hist[idx].icon), "%s", pt->icon);
     snprintf(g_nt_hist[idx].summary, sizeof(g_nt_hist[idx].summary), "%s", pt->summary);
     snprintf(g_nt_hist[idx].body, sizeof(g_nt_hist[idx].body), "%s", pt->body);
     g_nt_hist[idx].urgency = pt->urgency;
@@ -617,10 +621,17 @@ static const char *nt_app_display(const char *app) {
     return app;
 }
 
-static const char *nt_app_icon(const char *app, const char *summary, int urg) {
-    char hay[192];
-    snprintf(hay, sizeof(hay), "%s %s", app ? app : "", summary ? summary : "");
+static const char *nt_app_icon(const char *app, const char *icon, const char *summary, int urg) {
+    char hay[256];
+    snprintf(hay, sizeof(hay), "%s %s %s", icon ? icon : "", app ? app : "", summary ? summary : "");
     for (char *p = hay; *p; p++) *p = (char)tolower((unsigned char)*p);
+    if (strstr(hay, "camera-video") || strstr(hay, "media-record") ||
+        strstr(hay, "screen recorder") || strstr(hay, "fioren-rec") ||
+        strstr(hay, "recording") || strstr(hay, "screencast") || strstr(hay, "video"))
+        return "\uf03d";
+    if (strstr(hay, "screenshot") || strstr(hay, "image") ||
+        strstr(hay, "picture") || strstr(hay, "photo") || strstr(hay, "grim"))
+        return "\uf03e";
     if (strstr(hay, "wi-fi") || strstr(hay, "wifi") || strstr(hay, "network") ||
         strstr(hay, "wlan") || strstr(hay, "dhcp") || strstr(hay, "wpa"))
         return "\U000f0928";
@@ -797,7 +808,7 @@ static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
             if (g_nhits < MAX_HITS)
                 g_hits[g_nhits++] = (HitBox){ x, ry, w, h, HIT_TOAST, i };
 
-            const char *ico = nt_app_icon(t->app, t->summary, t->urgency);
+            const char *ico = nt_app_icon(t->app, t->icon, t->summary, t->urgency);
             PangoLayout *li = make_layout(cr, ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, 12.5, NULL, NULL);
             draw_layout_left_vcenter(cr, li, x + 14.0, ry + h * 0.5,
                                      with_alpha(t->urgency == 2 ? g_pal.color12 : g_pal.fg, a));
@@ -979,6 +990,7 @@ static void nt_drain_queue(void) {
             ToastItem *t = &g_toasts[slot];
             t->id = pt.id;
             snprintf(t->app, sizeof(t->app), "%s", pt.app);
+            snprintf(t->icon, sizeof(t->icon), "%s", pt.icon);
             snprintf(t->summary, sizeof(t->summary), "%s", pt.summary);
             snprintf(t->body, sizeof(t->body), "%s", pt.body);
             t->urgency = pt.urgency;
@@ -1217,6 +1229,7 @@ static void nt_method_call(GDBusConnection *conn, const gchar *sender, const gch
             pt->id = id;
             pt->replaces_id = repl;
             snprintf(pt->app, sizeof(pt->app), "%s", app ? app : "");
+            snprintf(pt->icon, sizeof(pt->icon), "%s", icon ? icon : "");
             snprintf(pt->summary, sizeof(pt->summary), "%s", sum ? sum : "");
             snprintf(pt->body, sizeof(pt->body), "%s", body ? body : "");
             pt->urgency = urgency;
@@ -1291,6 +1304,7 @@ static void nt_push_internal(const char *app, const char *summary, const char *b
         pt->id = id;
         pt->replaces_id = 0;
         snprintf(pt->app, sizeof(pt->app), "%s", app ? app : "System");
+        pt->icon[0] = 0;
         snprintf(pt->summary, sizeof(pt->summary), "%s", summary ? summary : "");
         snprintf(pt->body, sizeof(pt->body), "%s", body ? body : "");
         pt->urgency = urgency;

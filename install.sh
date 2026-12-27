@@ -56,6 +56,7 @@ PG_WORK="$TARGET/tmp/progressive-build"
 UT_WORK="$TARGET/tmp/underterm-build"
 BAR_WORK="$TARGET/tmp/fioren-bar-build"
 FM_WORK="$TARGET/tmp/fioren-fm-build"
+REC_WORK="$TARGET/tmp/fioren-rec-build"
 DOAS_WORK="$TARGET/tmp/opendoas-build"
 NIX_WORK="$TARGET/tmp/nix-install"
 RES_BAK=""
@@ -70,7 +71,7 @@ cleanup() {
         fi
         rm -f "$RES_BAK"
     fi
-    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$DOAS_WORK" "$NIX_WORK"
+    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK"
     for d in dev/pts dev sys proc; do
         mountpoint -q "$TARGET/$d" && umount "$TARGET/$d"
     done
@@ -148,7 +149,7 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/etc/pipewire/client.conf.d" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm"
+    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-rec"
 
 install -m 644 "$REPO/etc/fioren-bar/config.conf"       "$TARGET/etc/fioren-bar/config.conf"
 install -m 644 "$REPO/etc/fioren-fm/config.conf"        "$TARGET/etc/fioren-fm/config.conf"
@@ -283,6 +284,21 @@ make clean && make
 install -m 755 fioren-fm /usr/bin/fioren-fm
 strip --strip-unneeded /usr/bin/fioren-fm 2>/dev/null || true
 ldd /usr/bin/fioren-fm | grep "not found" || echo "FM_LDD_OK"
+'
+
+# 6c. fioren-rec (native C Wayland screen recorder: wlr-screencopy + x264 + PipeWire)
+echo "=== [6c/8] Building & installing fioren-rec ==="
+rm -rf "$REC_WORK"
+mkdir -p "$REC_WORK"
+cp -a "$REPO/fioren-rec"/{fioren-rec.c,Makefile,wlr-screencopy-unstable-v1.xml} "$REC_WORK/"
+cp -a "$REPO/fioren-rec"/{fioren-rec.c,Makefile,wlr-screencopy-unstable-v1.xml} "$TARGET/usr/src/fioren-rec/"
+chroot "$TARGET" /bin/bash -c '
+set -euo pipefail
+cd /tmp/fioren-rec-build
+make clean && make
+install -m 755 fioren-rec /usr/bin/fioren-rec
+strip --strip-unneeded /usr/bin/fioren-rec 2>/dev/null || true
+ldd /usr/bin/fioren-rec | grep "not found" || echo "REC_LDD_OK"
 '
 
 # 7. Optional: OpenDoas v6.8.2 (no PAM)

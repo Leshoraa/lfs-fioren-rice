@@ -1,0 +1,1136 @@
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <wayland-client.h>
+#include "wlr-screencopy-unstable-v1-client-protocol.h"
+
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
+#include <libswscale/swscale.h>
+#include <libswresample/swresample.h>
+
+#include <pipewire/pipewire.h>
+#include <spa/param/audio/format-utils.h>
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_sig(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+static void install_signals(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sig;
+    sigemptyset(&sa.sa_mask);
+    /* Omit SA_RESTART so poll() wakes on signal instead of waiting for timeout. */
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+}
+
+static int64_t mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
+}
+
+static void state_file_path(char *out, size_t cap) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0])
+        snprintf(out, cap, "%s/fioren-rec.state", rt);
+    else
+        snprintf(out, cap, "/tmp/fioren-rec-%u.state", (unsigned)getuid());
+}
+
+static bool pid_is_fioren_rec(pid_t pid) {
+    if (pid <= 1) return false;
+    if (kill(pid, 0) != 0) return false;
+    char p[64], comm[64] = "";
+    snprintf(p, sizeof(p), "/proc/%d/comm", (int)pid);
+    FILE *f = fopen(p, "r");
+    if (!f) return false;
+    bool ok = (fgets(comm, sizeof(comm), f) != NULL) && strncmp(comm, "fioren-rec", 10) == 0;
+    fclose(f);
+    return ok;
+}
+
+static bool read_active_rec(pid_t *out_pid, int64_t *out_start_ms, char *out_file, size_t fcap) {
+    char sp[384];
+    state_file_path(sp, sizeof(sp));
+    FILE *f = fopen(sp, "r");
+    if (!f) return false;
+    char line[768];
+    bool ok = false;
+    if (fgets(line, sizeof(line), f)) {
+        long pid = 0;
+        long long st = 0;
+        char fp[512] = "";
+        if (sscanf(line, "%ld\t%lld\t%511[^\n]", &pid, &st, fp) >= 2 && pid_is_fioren_rec((pid_t)pid)) {
+            if (out_pid) *out_pid = (pid_t)pid;
+            if (out_start_ms) *out_start_ms = (int64_t)st;
+            if (out_file && fcap > 0) snprintf(out_file, fcap, "%s", fp);
+            ok = true;
+        }
+    }
+    fclose(f);
+    if (!ok) unlink(sp);
+    return ok;
+}
+
+static void write_state_file(pid_t pid, int64_t start_ms, const char *filepath) {
+    char sp[384], tmp[416];
+    state_file_path(sp, sizeof(sp));
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", sp, (int)pid);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "%d\t%lld\t%s\n", (int)pid, (long long)start_ms, filepath ? filepath : "");
+    fclose(f);
+    rename(tmp, sp);
+}
+
+static void remove_state_file(void) {
+    char sp[384];
+    state_file_path(sp, sizeof(sp));
+    unlink(sp);
+}
+
+static void signal_fioren_bar(void) {
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    uid_t me = getuid();
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        pid_t pid = (pid_t)atoi(de->d_name);
+        if (pid <= 1) continue;
+        char p[64], comm[64] = "";
+        snprintf(p, sizeof(p), "/proc/%d/comm", (int)pid);
+        struct stat st;
+        if (stat(p, &st) != 0 || st.st_uid != me) continue;
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        bool match = (fgets(comm, sizeof(comm), f) != NULL) && strncmp(comm, "fioren-bar", 10) == 0;
+        fclose(f);
+        if (match) kill(pid, SIGRTMIN + 5);
+    }
+    closedir(d);
+}
+
+static void notify_user(bool critical, int timeout_ms, const char *summary, const char *body) {
+    pid_t p = fork();
+    if (p == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        const char *home = getenv("HOME");
+        char pathbuf[512];
+        if (home && home[0])
+            snprintf(pathbuf, sizeof(pathbuf), "%s/.nix-profile/bin:%s/.local/bin:/usr/local/bin:/usr/bin:/bin", home, home);
+        else
+            snprintf(pathbuf, sizeof(pathbuf), "/usr/local/bin:/usr/bin:/bin");
+        setenv("PATH", pathbuf, 1);
+
+        char tbuf[24];
+        snprintf(tbuf, sizeof(tbuf), "%d", timeout_ms);
+        const char *argv[14];
+        int i = 0;
+        argv[i++] = "notify-send";
+        argv[i++] = "-a";
+        argv[i++] = "Screen Recorder";
+        argv[i++] = "-i";
+        argv[i++] = "camera-video";
+        if (critical) {
+            argv[i++] = "-u";
+            argv[i++] = "critical";
+        }
+        argv[i++] = "-t";
+        argv[i++] = tbuf;
+        argv[i++] = summary;
+        argv[i++] = body;
+        argv[i++] = NULL;
+        execvp("notify-send", (char *const *)argv);
+        _exit(127);
+    }
+}
+
+static void fmt_dur(double sec, char *out, size_t cap) {
+    if (sec < 0) sec = 0;
+    int total = (int)llround(sec);
+    int h = total / 3600;
+    int m = (total % 3600) / 60;
+    int s = total % 60;
+    if (h > 0) snprintf(out, cap, "%d:%02d:%02d", h, m, s);
+    else snprintf(out, cap, "%02d:%02d", m, s);
+}
+
+static void fmt_bytes(uint64_t b, char *out, size_t cap) {
+    if (b >= 1024ULL * 1024ULL * 1024ULL)
+        snprintf(out, cap, "%.2f GB", (double)b / (1024.0 * 1024.0 * 1024.0));
+    else if (b >= 1024ULL * 1024ULL)
+        snprintf(out, cap, "%.1f MB", (double)b / (1024.0 * 1024.0));
+    else if (b >= 1024ULL)
+        snprintf(out, cap, "%.0f KB", (double)b / 1024.0);
+    else
+        snprintf(out, cap, "%llu B", (unsigned long long)b);
+}
+
+typedef struct {
+    struct wl_buffer *buf;
+    uint8_t *data;
+    size_t size;
+    uint32_t fmt, w, h, stride;
+    bool y_invert;
+    int64_t pts_us;
+} ShmSlot;
+
+static void shm_slot_free(ShmSlot *s) {
+    if (s->buf) { wl_buffer_destroy(s->buf); s->buf = NULL; }
+    if (s->data && s->data != MAP_FAILED) { munmap(s->data, s->size); s->data = NULL; }
+    s->size = 0;
+    s->w = s->h = s->stride = s->fmt = 0;
+}
+
+static bool shm_slot_ensure(ShmSlot *s, struct wl_shm *shm, uint32_t fmt, uint32_t w, uint32_t h, uint32_t stride) {
+    size_t need = (size_t)stride * (size_t)h;
+    if (s->buf && s->fmt == fmt && s->w == w && s->h == h && s->stride == stride && s->size == need)
+        return true;
+    shm_slot_free(s);
+    int fd = memfd_create("fioren-rec", MFD_CLOEXEC);
+    if (fd < 0) return false;
+    if (ftruncate(fd, (off_t)need) < 0) { close(fd); return false; }
+    uint8_t *data = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED) { close(fd); return false; }
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)need);
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, (int32_t)w, (int32_t)h, (int32_t)stride, fmt);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    if (!buf) { munmap(data, need); return false; }
+    s->buf = buf;
+    s->data = data;
+    s->size = need;
+    s->fmt = fmt;
+    s->w = w;
+    s->h = h;
+    s->stride = stride;
+    return true;
+}
+
+static enum AVPixelFormat wl_fmt_to_av(uint32_t fmt) {
+    switch (fmt) {
+        case WL_SHM_FORMAT_XRGB8888:
+        case WL_SHM_FORMAT_ARGB8888:
+            return AV_PIX_FMT_BGR0;
+        case WL_SHM_FORMAT_XBGR8888:
+        case WL_SHM_FORMAT_ABGR8888:
+            return AV_PIX_FMT_RGB0;
+        case WL_SHM_FORMAT_RGBX8888:
+        case WL_SHM_FORMAT_RGBA8888:
+            return AV_PIX_FMT_0BGR;
+        case WL_SHM_FORMAT_BGRX8888:
+        case WL_SHM_FORMAT_BGRA8888:
+            return AV_PIX_FMT_0RGB;
+        default:
+            return AV_PIX_FMT_NONE;
+    }
+}
+
+#define AUDIO_RING_FRAMES (48000 * 2)
+
+typedef struct {
+    char out_path[512];
+    int target_fps;
+    int crf;
+    bool want_audio;
+
+    struct wl_display *dpy;
+    struct wl_registry *reg;
+    struct wl_shm *shm;
+    struct wl_output *output;
+    struct zwlr_screencopy_manager_v1 *sc_mgr;
+    uint32_t sc_ver;
+    struct zwlr_screencopy_frame_v1 *cur_frame;
+    bool frame_pending;
+    bool frame_copy_sent;
+    uint32_t cur_fmt, cur_w, cur_h, cur_stride;
+    bool cur_y_invert;
+
+    ShmSlot slots[2];
+    int cap_idx;
+    int ready_idx;
+    int enc_idx;
+    pthread_mutex_t handoff_mtx;
+    pthread_cond_t handoff_cv;
+    bool enc_quit;
+    bool enc_failed;
+    pthread_t enc_thread;
+    bool enc_started;
+
+    int64_t wl_start_us;
+    int64_t mono_start_us;
+    int64_t last_cap_pts_us;
+    int64_t last_enc_pts_us;
+    uint64_t frames_encoded;
+
+    /* Owned by enc_thread so muxer writes stay serialized without extra locking. */
+    AVFormatContext *fmt_ctx;
+    AVStream *v_stream;
+    AVCodecContext *v_ctx;
+    AVFrame *v_frame;
+    AVPacket *v_pkt;
+    struct SwsContext *sws;
+    enum AVPixelFormat sws_src_fmt;
+    int sws_w, sws_h;
+    int enc_w, enc_h;
+    bool header_written;
+
+    /* PipeWire RT callback only copies floats into a_ring; enc_thread encodes AAC. */
+    bool audio_active;
+    AVStream *a_stream;
+    AVCodecContext *a_ctx;
+    AVFrame *a_frame;
+    AVPacket *a_pkt;
+    struct SwrContext *swr;
+    pthread_mutex_t a_mtx;
+    float *a_ring;
+    int a_read_pos;
+    int a_write_pos;
+    int a_avail;
+    int64_t a_samples_written;
+    struct pw_thread_loop *pw_loop;
+    struct pw_stream *pw_stream;
+} Rec;
+
+static bool write_packets(Rec *r, AVCodecContext *cctx, AVStream *st, AVPacket *pkt) {
+    while (1) {
+        int ret = avcodec_receive_packet(cctx, pkt);
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return true;
+        if (ret < 0) return false;
+        av_packet_rescale_ts(pkt, cctx->time_base, st->time_base);
+        pkt->stream_index = st->index;
+        int wret = av_interleaved_write_frame(r->fmt_ctx, pkt);
+        av_packet_unref(pkt);
+        if (wret < 0) return false;
+    }
+}
+
+static void pw_on_process(void *userdata) {
+    Rec *r = userdata;
+    struct pw_buffer *b = pw_stream_dequeue_buffer(r->pw_stream);
+    if (!b) return;
+
+    struct spa_buffer *sb = b->buffer;
+    if (sb->datas[0].data && r->audio_active && !g_stop && r->mono_start_us > 0) {
+        uint32_t off = sb->datas[0].chunk->offset;
+        uint32_t sz = sb->datas[0].chunk->size;
+        int n = (int)(sz / (sizeof(float) * 2));
+        if (n > 0 && r->a_ring) {
+            const float *in = (const float *)((const uint8_t *)sb->datas[0].data + off);
+            pthread_mutex_lock(&r->a_mtx);
+            int space = AUDIO_RING_FRAMES - r->a_avail;
+            if (n > space) n = space;
+            int first = AUDIO_RING_FRAMES - r->a_write_pos;
+            if (first > n) first = n;
+            if (first > 0) {
+                memcpy(r->a_ring + (size_t)r->a_write_pos * 2, in, (size_t)first * 2 * sizeof(float));
+                r->a_write_pos = (r->a_write_pos + first) % AUDIO_RING_FRAMES;
+            }
+            int second = n - first;
+            if (second > 0) {
+                memcpy(r->a_ring, in + (size_t)first * 2, (size_t)second * 2 * sizeof(float));
+                r->a_write_pos = second;
+            }
+            r->a_avail += n;
+            pthread_mutex_unlock(&r->a_mtx);
+        }
+    }
+    pw_stream_queue_buffer(r->pw_stream, b);
+}
+
+static const struct pw_stream_events g_pw_stream_events = {
+    PW_VERSION_STREAM_EVENTS,
+    .process = pw_on_process,
+};
+
+static void audio_drain_encode(Rec *r) {
+    if (!r->audio_active || !r->header_written || !r->a_ctx) return;
+    int fsize = r->a_ctx->frame_size > 0 ? r->a_ctx->frame_size : 1024;
+    float tmp[2048 * 2];
+    if (fsize > 2048) fsize = 2048;
+
+    while (1) {
+        pthread_mutex_lock(&r->a_mtx);
+        if (r->a_avail < fsize) {
+            pthread_mutex_unlock(&r->a_mtx);
+            break;
+        }
+        int first = AUDIO_RING_FRAMES - r->a_read_pos;
+        if (first > fsize) first = fsize;
+        memcpy(tmp, r->a_ring + (size_t)r->a_read_pos * 2, (size_t)first * 2 * sizeof(float));
+        r->a_read_pos = (r->a_read_pos + first) % AUDIO_RING_FRAMES;
+        int second = fsize - first;
+        if (second > 0) {
+            memcpy(tmp + (size_t)first * 2, r->a_ring, (size_t)second * 2 * sizeof(float));
+            r->a_read_pos = second;
+        }
+        r->a_avail -= fsize;
+        pthread_mutex_unlock(&r->a_mtx);
+
+        if (av_frame_make_writable(r->a_frame) < 0) break;
+        const uint8_t *src_planes[1] = { (const uint8_t *)tmp };
+        int got = swr_convert(r->swr, r->a_frame->data, fsize, src_planes, fsize);
+        if (got > 0) {
+            r->a_frame->nb_samples = got;
+            r->a_frame->pts = r->a_samples_written;
+            r->a_samples_written += got;
+            if (avcodec_send_frame(r->a_ctx, r->a_frame) >= 0)
+                write_packets(r, r->a_ctx, r->a_stream, r->a_pkt);
+        }
+    }
+}
+
+static bool audio_init(Rec *r) {
+    if (!r->want_audio) return false;
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0]) {
+        char sock[384];
+        snprintf(sock, sizeof(sock), "%s/pipewire-0", rt);
+        if (access(sock, R_OK | W_OK) != 0) return false;
+    }
+
+    const AVCodec *acodec = avcodec_find_encoder_by_name("aac");
+    if (!acodec) acodec = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    if (!acodec) return false;
+
+    AVCodecContext *actx = avcodec_alloc_context3(acodec);
+    if (!actx) return false;
+    actx->sample_rate = 48000;
+    av_channel_layout_default(&actx->ch_layout, 2);
+    actx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    actx->bit_rate = 128000;
+    actx->time_base = (AVRational){1, 48000};
+    if (r->fmt_ctx->oformat->flags & AVFMT_GLOBALHEADER)
+        actx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+
+    if (avcodec_open2(actx, acodec, NULL) < 0) {
+        avcodec_free_context(&actx);
+        return false;
+    }
+
+    AVFrame *af = av_frame_alloc();
+    AVPacket *ap = av_packet_alloc();
+    if (!af || !ap) {
+        av_frame_free(&af);
+        av_packet_free(&ap);
+        avcodec_free_context(&actx);
+        return false;
+    }
+    af->format = actx->sample_fmt;
+    av_channel_layout_copy(&af->ch_layout, &actx->ch_layout);
+    af->sample_rate = actx->sample_rate;
+    af->nb_samples = actx->frame_size > 0 ? actx->frame_size : 1024;
+    if (av_frame_get_buffer(af, 0) < 0) {
+        av_frame_free(&af);
+        av_packet_free(&ap);
+        avcodec_free_context(&actx);
+        return false;
+    }
+
+    struct SwrContext *swr = NULL;
+    AVChannelLayout in_layout;
+    av_channel_layout_default(&in_layout, 2);
+    if (swr_alloc_set_opts2(&swr, &actx->ch_layout, actx->sample_fmt, actx->sample_rate,
+                            &in_layout, AV_SAMPLE_FMT_FLT, 48000, 0, NULL) < 0 ||
+        swr_init(swr) < 0) {
+        av_channel_layout_uninit(&in_layout);
+        swr_free(&swr);
+        av_frame_free(&af);
+        av_packet_free(&ap);
+        avcodec_free_context(&actx);
+        return false;
+    }
+    av_channel_layout_uninit(&in_layout);
+
+    float *ring = calloc((size_t)AUDIO_RING_FRAMES * 2, sizeof(float));
+    if (!ring) {
+        swr_free(&swr);
+        av_frame_free(&af);
+        av_packet_free(&ap);
+        avcodec_free_context(&actx);
+        return false;
+    }
+
+    pw_init(NULL, NULL);
+    struct pw_thread_loop *loop = pw_thread_loop_new("fioren-rec-aud", NULL);
+    if (!loop) {
+        free(ring);
+        swr_free(&swr);
+        av_frame_free(&af);
+        av_packet_free(&ap);
+        avcodec_free_context(&actx);
+        return false;
+    }
+    struct pw_properties *props = pw_properties_new(
+        PW_KEY_MEDIA_TYPE, "Audio",
+        PW_KEY_MEDIA_CATEGORY, "Capture",
+        PW_KEY_MEDIA_ROLE, "Screen",
+        PW_KEY_STREAM_CAPTURE_SINK, "true",
+        PW_KEY_APP_NAME, "fioren-rec",
+        PW_KEY_NODE_NAME, "fioren-rec",
+        NULL);
+    struct pw_stream *stream = pw_stream_new_simple(
+        pw_thread_loop_get_loop(loop), "fioren-rec-aud", props, &g_pw_stream_events, r);
+    if (!stream) {
+        pw_thread_loop_destroy(loop);
+        free(ring);
+        swr_free(&swr);
+        av_frame_free(&af);
+        av_packet_free(&ap);
+        avcodec_free_context(&actx);
+        return false;
+    }
+
+    uint8_t pbuf[512];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pbuf, sizeof(pbuf));
+    const struct spa_pod *params[1];
+    struct spa_audio_info_raw info = SPA_AUDIO_INFO_RAW_INIT(
+        .format = SPA_AUDIO_FORMAT_F32,
+        .channels = 2,
+        .rate = 48000);
+    params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info);
+
+    if (pw_stream_connect(stream, PW_DIRECTION_INPUT, PW_ID_ANY,
+                          PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
+                          params, 1) < 0) {
+        pw_stream_destroy(stream);
+        pw_thread_loop_destroy(loop);
+        free(ring);
+        swr_free(&swr);
+        av_frame_free(&af);
+        av_packet_free(&ap);
+        avcodec_free_context(&actx);
+        return false;
+    }
+
+    /* Defer adding the audio stream so a failed PipeWire init does not break the MP4 header. */
+    AVStream *ast = avformat_new_stream(r->fmt_ctx, NULL);
+    if (!ast || avcodec_parameters_from_context(ast->codecpar, actx) < 0) {
+        pw_stream_disconnect(stream);
+        pw_stream_destroy(stream);
+        pw_thread_loop_destroy(loop);
+        free(ring);
+        swr_free(&swr);
+        av_frame_free(&af);
+        av_packet_free(&ap);
+        avcodec_free_context(&actx);
+        return false;
+    }
+    ast->time_base = actx->time_base;
+
+    r->a_stream = ast;
+    r->a_ctx = actx;
+    r->a_frame = af;
+    r->a_pkt = ap;
+    r->swr = swr;
+    r->a_ring = ring;
+    r->pw_loop = loop;
+    r->pw_stream = stream;
+    r->audio_active = true;
+    return true;
+}
+
+static void audio_stop_capture(Rec *r) {
+    if (r->pw_loop) {
+        pw_thread_loop_lock(r->pw_loop);
+        if (r->pw_stream) {
+            pw_stream_disconnect(r->pw_stream);
+            pw_stream_destroy(r->pw_stream);
+            r->pw_stream = NULL;
+        }
+        pw_thread_loop_unlock(r->pw_loop);
+        pw_thread_loop_stop(r->pw_loop);
+        pw_thread_loop_destroy(r->pw_loop);
+        r->pw_loop = NULL;
+    }
+}
+
+static bool muxer_init(Rec *r, int w, int h) {
+    r->enc_w = w & ~1;
+    r->enc_h = h & ~1;
+    if (r->enc_w < 2 || r->enc_h < 2) return false;
+
+    if (avformat_alloc_output_context2(&r->fmt_ctx, NULL, "mp4", r->out_path) < 0 || !r->fmt_ctx)
+        return false;
+
+    const AVCodec *vcodec = avcodec_find_encoder_by_name("libx264");
+    if (!vcodec) vcodec = avcodec_find_encoder(AV_CODEC_ID_H264);
+    if (!vcodec) return false;
+
+    r->v_stream = avformat_new_stream(r->fmt_ctx, NULL);
+    if (!r->v_stream) return false;
+
+    r->v_ctx = avcodec_alloc_context3(vcodec);
+    if (!r->v_ctx) return false;
+
+    r->v_ctx->width = r->enc_w;
+    r->v_ctx->height = r->enc_h;
+    r->v_ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+    r->v_ctx->time_base = (AVRational){1, 1000000};
+    r->v_ctx->framerate = (AVRational){r->target_fps, 1};
+    r->v_ctx->gop_size = r->target_fps * 2;
+    r->v_ctx->max_b_frames = 0;
+    r->v_ctx->thread_count = 4;
+    r->v_ctx->color_primaries = AVCOL_PRI_BT709;
+    r->v_ctx->color_trc = AVCOL_TRC_BT709;
+    r->v_ctx->colorspace = AVCOL_SPC_BT709;
+    r->v_ctx->color_range = AVCOL_RANGE_MPEG;
+
+    if (r->fmt_ctx->oformat->flags & AVFMT_GLOBALHEADER)
+        r->v_ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+
+    char crf_s[16];
+    snprintf(crf_s, sizeof(crf_s), "%d", r->crf);
+    av_opt_set(r->v_ctx->priv_data, "preset", "ultrafast", 0);
+    av_opt_set(r->v_ctx->priv_data, "tune", "zerolatency", 0);
+    av_opt_set(r->v_ctx->priv_data, "crf", crf_s, 0);
+
+    if (avcodec_open2(r->v_ctx, vcodec, NULL) < 0) return false;
+    if (avcodec_parameters_from_context(r->v_stream->codecpar, r->v_ctx) < 0) return false;
+    r->v_stream->time_base = (AVRational){1, 90000};
+    r->v_stream->avg_frame_rate = (AVRational){r->target_fps, 1};
+
+    r->v_frame = av_frame_alloc();
+    r->v_frame->format = r->v_ctx->pix_fmt;
+    r->v_frame->width = r->enc_w;
+    r->v_frame->height = r->enc_h;
+    r->v_frame->color_primaries = AVCOL_PRI_BT709;
+    r->v_frame->color_trc = AVCOL_TRC_BT709;
+    r->v_frame->colorspace = AVCOL_SPC_BT709;
+    r->v_frame->color_range = AVCOL_RANGE_MPEG;
+    if (av_frame_get_buffer(r->v_frame, 32) < 0) return false;
+    r->v_pkt = av_packet_alloc();
+
+    audio_init(r);
+
+    if (!(r->fmt_ctx->oformat->flags & AVFMT_NOFILE)) {
+        if (avio_open(&r->fmt_ctx->pb, r->out_path, AVIO_FLAG_WRITE) < 0) return false;
+    }
+
+    AVDictionary *mux_opts = NULL;
+    av_dict_set(&mux_opts, "movflags", "+faststart", 0);
+    int hret = avformat_write_header(r->fmt_ctx, &mux_opts);
+    av_dict_free(&mux_opts);
+    if (hret < 0) return false;
+
+    r->header_written = true;
+    if (r->audio_active && r->pw_loop)
+        pw_thread_loop_start(r->pw_loop);
+    return true;
+}
+
+static bool encode_slot(Rec *r, const ShmSlot *s, int64_t pts_us) {
+    enum AVPixelFormat src_fmt = wl_fmt_to_av(s->fmt);
+    if (src_fmt == AV_PIX_FMT_NONE) return false;
+
+    if (!r->sws || r->sws_src_fmt != src_fmt || r->sws_w != (int)s->w || r->sws_h != (int)s->h) {
+        if (r->sws) sws_freeContext(r->sws);
+        r->sws = sws_getContext((int)s->w, (int)s->h, src_fmt,
+                                r->enc_w, r->enc_h, AV_PIX_FMT_YUV420P,
+                                SWS_FAST_BILINEAR, NULL, NULL, NULL);
+        if (!r->sws) return false;
+        const int *inv_tbl = sws_getCoefficients(SWS_CS_ITU709);
+        sws_setColorspaceDetails(r->sws, inv_tbl, 1, inv_tbl, 0, 0, 1 << 16, 1 << 16);
+        r->sws_src_fmt = src_fmt;
+        r->sws_w = (int)s->w;
+        r->sws_h = (int)s->h;
+    }
+
+    if (av_frame_make_writable(r->v_frame) < 0) return false;
+
+    const uint8_t *src_planes[4] = {0};
+    int src_strides[4] = {0};
+    if (s->y_invert) {
+        src_planes[0] = s->data + (size_t)(s->h - 1) * s->stride;
+        src_strides[0] = -(int)s->stride;
+    } else {
+        src_planes[0] = s->data;
+        src_strides[0] = (int)s->stride;
+    }
+
+    sws_scale(r->sws, src_planes, src_strides, 0, (int)s->h,
+              r->v_frame->data, r->v_frame->linesize);
+
+    if (pts_us <= r->last_enc_pts_us) pts_us = r->last_enc_pts_us + 1000;
+    r->v_frame->pts = pts_us;
+    r->last_enc_pts_us = pts_us;
+
+    if (avcodec_send_frame(r->v_ctx, r->v_frame) < 0) return false;
+    if (!write_packets(r, r->v_ctx, r->v_stream, r->v_pkt)) return false;
+    r->frames_encoded++;
+    return true;
+}
+
+static void *encoder_thread_main(void *arg) {
+    Rec *r = arg;
+    while (1) {
+        pthread_mutex_lock(&r->handoff_mtx);
+        while (r->ready_idx < 0 && !r->enc_quit) {
+            /* Poll every 40ms so audio still drains when the screen is idle. */
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 40000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            pthread_cond_timedwait(&r->handoff_cv, &r->handoff_mtx, &ts);
+            if (r->ready_idx < 0 && !r->enc_quit) {
+                pthread_mutex_unlock(&r->handoff_mtx);
+                audio_drain_encode(r);
+                pthread_mutex_lock(&r->handoff_mtx);
+            }
+        }
+        if (r->ready_idx < 0 && r->enc_quit) {
+            pthread_mutex_unlock(&r->handoff_mtx);
+            break;
+        }
+        int idx = r->ready_idx;
+        r->ready_idx = -1;
+        r->enc_idx = idx;
+        int64_t pts = r->slots[idx].pts_us;
+        pthread_mutex_unlock(&r->handoff_mtx);
+
+        if (!r->header_written) {
+            if (!muxer_init(r, (int)r->slots[idx].w, (int)r->slots[idx].h)) {
+                r->enc_failed = true;
+                g_stop = 1;
+            }
+        }
+        if (r->header_written && !r->enc_failed) {
+            if (!encode_slot(r, &r->slots[idx], pts)) {
+                r->enc_failed = true;
+                g_stop = 1;
+            }
+            audio_drain_encode(r);
+        }
+
+        pthread_mutex_lock(&r->handoff_mtx);
+        r->enc_idx = -1;
+        pthread_cond_signal(&r->handoff_cv);
+        pthread_mutex_unlock(&r->handoff_mtx);
+    }
+
+    audio_stop_capture(r);
+
+    if (r->header_written && !r->enc_failed) {
+        audio_drain_encode(r);
+        if (r->frames_encoded > 0 && r->mono_start_us > 0) {
+            int64_t end_pts = mono_us() - r->mono_start_us;
+            if (end_pts > r->last_enc_pts_us + 20000) {
+                r->v_frame->pts = end_pts;
+                if (avcodec_send_frame(r->v_ctx, r->v_frame) >= 0)
+                    write_packets(r, r->v_ctx, r->v_stream, r->v_pkt);
+            }
+        }
+        if (r->audio_active && r->a_ctx) {
+            avcodec_send_frame(r->a_ctx, NULL);
+            write_packets(r, r->a_ctx, r->a_stream, r->a_pkt);
+        }
+        if (r->v_ctx) {
+            avcodec_send_frame(r->v_ctx, NULL);
+            write_packets(r, r->v_ctx, r->v_stream, r->v_pkt);
+        }
+        av_write_trailer(r->fmt_ctx);
+    }
+    return NULL;
+}
+
+static void request_next_frame(Rec *r);
+
+static void sc_send_copy(Rec *r) {
+    if (r->frame_copy_sent || !r->cur_frame) return;
+    r->frame_copy_sent = true;
+
+    pthread_mutex_lock(&r->handoff_mtx);
+    int idx = (r->enc_idx == 0) ? 1 : 0;
+    if (idx == r->ready_idx) idx = 1 - idx;
+    while (idx == r->enc_idx && !g_stop)
+        pthread_cond_wait(&r->handoff_cv, &r->handoff_mtx);
+    r->cap_idx = idx;
+    pthread_mutex_unlock(&r->handoff_mtx);
+    if (g_stop) return;
+
+    if (!shm_slot_ensure(&r->slots[idx], r->shm, r->cur_fmt, r->cur_w, r->cur_h, r->cur_stride)) {
+        fprintf(stderr, "fioren-rec: failed to allocate SHM capture buffer\n");
+        g_stop = 1;
+        return;
+    }
+
+    if (r->sc_ver >= 2 && r->frames_encoded > 0)
+        zwlr_screencopy_frame_v1_copy_with_damage(r->cur_frame, r->slots[idx].buf);
+    else
+        zwlr_screencopy_frame_v1_copy(r->cur_frame, r->slots[idx].buf);
+}
+
+static void sc_buffer(void *data, struct zwlr_screencopy_frame_v1 *frame,
+                      uint32_t format, uint32_t width, uint32_t height, uint32_t stride) {
+    (void)frame;
+    Rec *r = data;
+    if (wl_fmt_to_av(format) == AV_PIX_FMT_NONE) return;
+    r->cur_fmt = format;
+    r->cur_w = width;
+    r->cur_h = height;
+    r->cur_stride = stride;
+    if (r->sc_ver < 3) sc_send_copy(r);
+}
+
+static void sc_flags(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32_t flags) {
+    (void)frame;
+    Rec *r = data;
+    r->cur_y_invert = (flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT) != 0;
+}
+
+static void sc_ready(void *data, struct zwlr_screencopy_frame_v1 *frame,
+                     uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec) {
+    Rec *r = data;
+    zwlr_screencopy_frame_v1_destroy(frame);
+    if (r->cur_frame == frame) r->cur_frame = NULL;
+    r->frame_pending = false;
+
+    int64_t wl_us = (((int64_t)tv_sec_hi << 32) | (int64_t)tv_sec_lo) * 1000000LL + (int64_t)tv_nsec / 1000LL;
+    if (r->wl_start_us < 0) {
+        r->wl_start_us = wl_us;
+        r->mono_start_us = mono_us();
+    }
+    int64_t pts_us = wl_us - r->wl_start_us;
+    if (pts_us < 0) pts_us = mono_us() - r->mono_start_us;
+
+    int64_t min_step = (r->target_fps > 0) ? (1000000LL / r->target_fps - 2500LL) : 0;
+    if (r->last_cap_pts_us < 0 || (pts_us - r->last_cap_pts_us) >= min_step) {
+        r->last_cap_pts_us = pts_us;
+        int idx = r->cap_idx;
+        r->slots[idx].y_invert = r->cur_y_invert;
+        r->slots[idx].pts_us = pts_us;
+
+        pthread_mutex_lock(&r->handoff_mtx);
+        r->ready_idx = idx;
+        pthread_cond_signal(&r->handoff_cv);
+        pthread_mutex_unlock(&r->handoff_mtx);
+    }
+
+    if (!g_stop) request_next_frame(r);
+}
+
+static void sc_failed(void *data, struct zwlr_screencopy_frame_v1 *frame) {
+    Rec *r = data;
+    zwlr_screencopy_frame_v1_destroy(frame);
+    if (r->cur_frame == frame) r->cur_frame = NULL;
+    r->frame_pending = false;
+    if (!g_stop) request_next_frame(r);
+}
+
+static void sc_damage(void *data, struct zwlr_screencopy_frame_v1 *frame,
+                      uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    (void)data; (void)frame; (void)x; (void)y; (void)w; (void)h;
+}
+
+static void sc_dmabuf(void *data, struct zwlr_screencopy_frame_v1 *frame,
+                      uint32_t fmt, uint32_t w, uint32_t h) {
+    (void)data; (void)frame; (void)fmt; (void)w; (void)h;
+}
+
+static void sc_buffer_done(void *data, struct zwlr_screencopy_frame_v1 *frame) {
+    (void)frame;
+    Rec *r = data;
+    if (r->cur_w > 0 && r->cur_h > 0) sc_send_copy(r);
+}
+
+static const struct zwlr_screencopy_frame_v1_listener g_sc_frame_listener = {
+    .buffer = sc_buffer,
+    .flags = sc_flags,
+    .ready = sc_ready,
+    .failed = sc_failed,
+    .damage = sc_damage,
+    .linux_dmabuf = sc_dmabuf,
+    .buffer_done = sc_buffer_done,
+};
+
+static void request_next_frame(Rec *r) {
+    if (r->frame_pending || !r->sc_mgr || !r->output) return;
+    r->frame_pending = true;
+    r->frame_copy_sent = false;
+    r->cur_y_invert = false;
+    r->cur_frame = zwlr_screencopy_manager_v1_capture_output(r->sc_mgr, 1, r->output);
+    zwlr_screencopy_frame_v1_add_listener(r->cur_frame, &g_sc_frame_listener, r);
+}
+
+static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
+                       const char *iface, uint32_t version) {
+    Rec *r = data;
+    if (!strcmp(iface, wl_shm_interface.name)) {
+        r->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
+    } else if (!strcmp(iface, wl_output_interface.name) && !r->output) {
+        r->output = wl_registry_bind(reg, name, &wl_output_interface, version < 3 ? version : 3);
+    } else if (!strcmp(iface, zwlr_screencopy_manager_v1_interface.name)) {
+        uint32_t v = version < 3 ? version : 3;
+        r->sc_ver = v;
+        r->sc_mgr = wl_registry_bind(reg, name, &zwlr_screencopy_manager_v1_interface, v);
+    }
+}
+
+static void reg_remove(void *data, struct wl_registry *reg, uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+
+static const struct wl_registry_listener g_reg_listener = {
+    .global = reg_global,
+    .global_remove = reg_remove,
+};
+
+static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bool send_notifs) {
+    install_signals();
+    av_log_set_level(AV_LOG_ERROR);
+
+    Rec r;
+    memset(&r, 0, sizeof(r));
+    r.target_fps = fps > 0 ? fps : 60;
+    r.crf = (crf >= 10 && crf <= 35) ? crf : 18;
+    r.want_audio = want_audio;
+    r.ready_idx = -1;
+    r.enc_idx = -1;
+    r.wl_start_us = -1;
+    r.last_cap_pts_us = -1;
+    r.last_enc_pts_us = -1;
+    pthread_mutex_init(&r.handoff_mtx, NULL);
+    pthread_cond_init(&r.handoff_cv, NULL);
+    pthread_mutex_init(&r.a_mtx, NULL);
+
+    if (opt_out && opt_out[0]) {
+        snprintf(r.out_path, sizeof(r.out_path), "%s", opt_out);
+    } else {
+        const char *home = getenv("HOME");
+        const char *vdir = getenv("XDG_VIDEOS_DIR");
+        char dir[384];
+        if (vdir && vdir[0]) snprintf(dir, sizeof(dir), "%s/Recordings", vdir);
+        else snprintf(dir, sizeof(dir), "%s/Videos/Recordings", home ? home : "/tmp");
+        char tmp[384];
+        snprintf(tmp, sizeof(tmp), "%s", dir);
+        for (char *p = tmp + 1; *p; p++) {
+            if (*p == '/') { *p = '\0'; mkdir(tmp, 0755); *p = '/'; }
+        }
+        mkdir(tmp, 0755);
+        time_t now = time(NULL);
+        struct tm *tm = localtime(&now);
+        char stamp[32];
+        strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", tm);
+        snprintf(r.out_path, sizeof(r.out_path), "%s/rec_%s.mp4", dir, stamp);
+    }
+
+    r.dpy = wl_display_connect(NULL);
+    if (!r.dpy) {
+        fprintf(stderr, "fioren-rec: cannot connect to Wayland display\n");
+        if (send_notifs) notify_user(true, 3500, "Recording failed", "Cannot connect to Wayland display");
+        return 1;
+    }
+    r.reg = wl_display_get_registry(r.dpy);
+    wl_registry_add_listener(r.reg, &g_reg_listener, &r);
+    wl_display_roundtrip(r.dpy);
+
+    if (!r.shm || !r.output || !r.sc_mgr) {
+        fprintf(stderr, "fioren-rec: compositor missing wl_shm / wl_output / wlr-screencopy\n");
+        if (send_notifs) notify_user(true, 3500, "Recording failed", "Compositor missing screencopy support");
+        return 1;
+    }
+
+    if (pthread_create(&r.enc_thread, NULL, encoder_thread_main, &r) == 0)
+        r.enc_started = true;
+
+    struct timespec rt_ts;
+    clock_gettime(CLOCK_REALTIME, &rt_ts);
+    int64_t start_wall_ms = (int64_t)rt_ts.tv_sec * 1000LL + rt_ts.tv_nsec / 1000000LL;
+    int64_t t_wall_start = mono_us();
+
+    write_state_file(getpid(), start_wall_ms, r.out_path);
+    signal_fioren_bar();
+
+    request_next_frame(&r);
+    wl_display_flush(r.dpy);
+
+    if (send_notifs) {
+        char body[128];
+        snprintf(body, sizeof(body), "%d fps · Press Super+R to stop", r.target_fps);
+        notify_user(false, 2200, "Recording started", body);
+    }
+
+    int wl_fd = wl_display_get_fd(r.dpy);
+    while (!g_stop) {
+        while (wl_display_prepare_read(r.dpy) != 0)
+            wl_display_dispatch_pending(r.dpy);
+        if (wl_display_flush(r.dpy) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(r.dpy);
+            break;
+        }
+        struct pollfd pfd = { .fd = wl_fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 100);
+        if (pr > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP)) {
+                wl_display_cancel_read(r.dpy);
+                break;
+            }
+            if (wl_display_read_events(r.dpy) < 0) break;
+            wl_display_dispatch_pending(r.dpy);
+        } else {
+            wl_display_cancel_read(r.dpy);
+            if (pr < 0 && errno != EINTR) break;
+        }
+    }
+
+    remove_state_file();
+    signal_fioren_bar();
+
+    if (r.enc_started) {
+        pthread_mutex_lock(&r.handoff_mtx);
+        r.enc_quit = true;
+        pthread_cond_broadcast(&r.handoff_cv);
+        pthread_mutex_unlock(&r.handoff_mtx);
+        pthread_join(r.enc_thread, NULL);
+    }
+
+    if (r.fmt_ctx) {
+        if (!(r.fmt_ctx->oformat->flags & AVFMT_NOFILE) && r.fmt_ctx->pb)
+            avio_closep(&r.fmt_ctx->pb);
+        avformat_free_context(r.fmt_ctx);
+    }
+    if (r.v_ctx) avcodec_free_context(&r.v_ctx);
+    if (r.v_frame) av_frame_free(&r.v_frame);
+    if (r.v_pkt) av_packet_free(&r.v_pkt);
+    if (r.sws) sws_freeContext(r.sws);
+    if (r.a_ctx) avcodec_free_context(&r.a_ctx);
+    if (r.a_frame) av_frame_free(&r.a_frame);
+    if (r.a_pkt) av_packet_free(&r.a_pkt);
+    if (r.swr) swr_free(&r.swr);
+    free(r.a_ring);
+
+    if (r.cur_frame) zwlr_screencopy_frame_v1_destroy(r.cur_frame);
+    shm_slot_free(&r.slots[0]);
+    shm_slot_free(&r.slots[1]);
+    if (r.sc_mgr) zwlr_screencopy_manager_v1_destroy(r.sc_mgr);
+    if (r.output) wl_output_destroy(r.output);
+    if (r.shm) wl_shm_destroy(r.shm);
+    if (r.reg) wl_registry_destroy(r.reg);
+    if (r.dpy) wl_display_disconnect(r.dpy);
+
+    double elapsed = (double)(mono_us() - t_wall_start) / 1e6;
+    struct stat fst;
+    bool saved_ok = (!r.enc_failed && r.frames_encoded > 0 && stat(r.out_path, &fst) == 0 && fst.st_size > 0);
+    if (saved_ok) {
+        const char *base = strrchr(r.out_path, '/');
+        base = base ? base + 1 : r.out_path;
+        char dbuf[24], sbuf[24], body[256];
+        fmt_dur(elapsed, dbuf, sizeof(dbuf));
+        fmt_bytes((uint64_t)fst.st_size, sbuf, sizeof(sbuf));
+        snprintf(body, sizeof(body), "%s · %s · %s", base, dbuf, sbuf);
+        if (send_notifs) notify_user(false, 4000, "Recording saved", body);
+        return 0;
+    } else {
+        unlink(r.out_path);
+        if (send_notifs) notify_user(true, 4000, "Recording failed", "No video frames were captured");
+        return 1;
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *mode = "toggle";
+    const char *opt_out = NULL;
+    int fps = 60;
+    int crf = 18;
+    bool want_audio = true;
+    bool send_notifs = true;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "toggle") || !strcmp(argv[i], "record") ||
+            !strcmp(argv[i], "stop") || !strcmp(argv[i], "status")) {
+            mode = argv[i];
+        } else if (!strcmp(argv[i], "--no-audio")) {
+            want_audio = false;
+        } else if (!strcmp(argv[i], "--no-notify")) {
+            send_notifs = false;
+        } else if (!strcmp(argv[i], "--fps") && i + 1 < argc) {
+            fps = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--crf") && i + 1 < argc) {
+            crf = atoi(argv[++i]);
+        } else if ((!strcmp(argv[i], "-o") || !strcmp(argv[i], "--output")) && i + 1 < argc) {
+            opt_out = argv[++i];
+        } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            printf("Usage: fioren-rec [toggle|record|stop|status] [--fps 60] [--crf 18] [--no-audio] [-o file.mp4]\n");
+            return 0;
+        }
+    }
+
+    if (!strcmp(mode, "status")) {
+        pid_t pid = 0;
+        int64_t st_ms = 0;
+        char fp[512] = "";
+        if (read_active_rec(&pid, &st_ms, fp, sizeof(fp))) {
+            printf("recording pid=%d file=%s\n", (int)pid, fp);
+            return 0;
+        }
+        printf("idle\n");
+        return 1;
+    }
+
+    if (!strcmp(mode, "stop")) {
+        pid_t pid = 0;
+        if (read_active_rec(&pid, NULL, NULL, 0)) {
+            kill(pid, SIGTERM);
+            for (int i = 0; i < 80 && pid_is_fioren_rec(pid); i++) usleep(50000);
+        }
+        return 0;
+    }
+
+    if (!strcmp(mode, "toggle")) {
+        pid_t pid = 0;
+        if (read_active_rec(&pid, NULL, NULL, 0)) {
+            kill(pid, SIGTERM);
+            for (int i = 0; i < 80 && pid_is_fioren_rec(pid); i++) usleep(50000);
+            return 0;
+        }
+        pid_t child = fork();
+        if (child < 0) return 1;
+        if (child > 0) return 0;
+        setsid();
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        return run_record(opt_out, fps, crf, want_audio, send_notifs);
+    }
+
+    return run_record(opt_out, fps, crf, want_audio, send_notifs);
+}

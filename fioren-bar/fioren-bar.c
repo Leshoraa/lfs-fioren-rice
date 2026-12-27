@@ -94,6 +94,7 @@ typedef enum {
     HIT_PWR_CANCEL,
     HIT_PWR_CONFIRM,
     HIT_TOAST,
+    HIT_REC,
 } HitKind;
 
 typedef struct {
@@ -177,6 +178,15 @@ static volatile sig_atomic_t g_toggle_walls = 0;
 static volatile sig_atomic_t g_toggle_clip = 0;
 static volatile sig_atomic_t g_toggle_control = 0;
 static volatile sig_atomic_t g_toggle_power = 0;
+static volatile sig_atomic_t g_rec_check = 0;
+
+typedef struct {
+    bool active;
+    pid_t pid;
+    int64_t start_wall_ms;
+    int elapsed_sec;
+} RecState;
+static RecState g_rec = {0};
 static bool g_cc_3d_mode = true;
 static char g_ipc_wp_path[384] = "";
 static char g_pal_ipc_cmd[256] = "";
@@ -369,8 +379,50 @@ static void on_sig(int sig) {
         g_toggle_control = 1;
     else if (sig == SIGRTMIN + 4)
         g_toggle_power = 1;
+    else if (sig == SIGRTMIN + 5)
+        g_rec_check = 1;
     else
         g_running = 0;
+}
+
+static void update_rec_state(void) {
+    char sp[384];
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0])
+        snprintf(sp, sizeof(sp), "%s/fioren-rec.state", rt);
+    else
+        snprintf(sp, sizeof(sp), "/tmp/fioren-rec-%u.state", (unsigned)getuid());
+
+    bool active = false;
+    pid_t pid = 0;
+    int64_t start_ms = 0;
+    int sec = 0;
+    FILE *f = fopen(sp, "r");
+    if (f) {
+        char line[256];
+        if (fgets(line, sizeof(line), f)) {
+            long p = 0;
+            long long sm = 0;
+            if (sscanf(line, "%ld\t%lld", &p, &sm) == 2 && p > 1 && kill((pid_t)p, 0) == 0) {
+                active = true;
+                pid = (pid_t)p;
+                start_ms = (int64_t)sm;
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                int64_t now_ms = (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+                sec = (int)((now_ms - start_ms) / 1000LL);
+                if (sec < 0) sec = 0;
+            }
+        }
+        fclose(f);
+    }
+    if (active != g_rec.active || (active && sec != g_rec.elapsed_sec)) {
+        g_rec.active = active;
+        g_rec.pid = pid;
+        g_rec.start_wall_ms = start_ms;
+        g_rec.elapsed_sec = sec;
+        g_dirty = true;
+    }
 }
 
 static void on_sigchld(int sig) {
@@ -2395,6 +2447,19 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     if (g_bat.present)
         content_w += g_cfg.icon_gap + bat_mod_w;
 
+    char rec_txt[20] = "";
+    int rec_tw = 0;
+    PangoLayout *l_rec = NULL;
+    double rec_w = 0.0;
+    if (g_rec.active) {
+        int s = g_rec.elapsed_sec;
+        if (s >= 3600) snprintf(rec_txt, sizeof(rec_txt), "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60);
+        else snprintf(rec_txt, sizeof(rec_txt), "%02d:%02d", s / 60, s % 60);
+        l_rec = make_layout(cr, rec_txt, g_cfg.font_main, PANGO_WEIGHT_BOLD, g_cfg.clk_font_px, &rec_tw, NULL);
+        rec_w = 5.5 + 5.0 + rec_tw;
+        content_w += g_cfg.sep_gap_l + g_cfg.sep_w + g_cfg.sep_gap_r + rec_w;
+    }
+
     int compact_w = (int)ceil(g_cfg.pad_l + content_w + g_cfg.pad_r + g_cfg.border_w * 2.0);
     double lt = 0.0;
     double dock_a = 0.0, dock_osd_h = 0.0;
@@ -2619,6 +2684,24 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             x += bat_mod_w;
         }
 
+        if (g_rec.active && l_rec) {
+            x += g_cfg.sep_gap_l;
+            set_color(cr, with_alpha(g_pal.fg, 0.55));
+            cairo_rectangle(cr, x, cy - g_cfg.sep_h * 0.5, g_cfg.sep_w, g_cfg.sep_h);
+            cairo_fill(cr);
+            x += g_cfg.sep_w + g_cfg.sep_gap_r;
+
+            double dot_a = (g_rec.elapsed_sec % 2 == 0) ? 1.0 : 0.35;
+            cairo_arc(cr, x + 2.75, cy, 2.75, 0, 2.0 * M_PI);
+            set_color(cr, with_alpha(g_pal.color12, dot_a));
+            cairo_fill(cr);
+
+            draw_layout_left_vcenter(cr, l_rec, x + 10.5, cy, g_pal.fg);
+            if (g_nhits < MAX_HITS)
+                g_hits[g_nhits++] = (HitBox){ x - 4.0, 0, rec_w + 8.0, hdr_h, HIT_REC, 0 };
+            x += rec_w;
+        }
+
         if (g_ln_prog > 0.001) {
             double ba = (lt - 0.18) / 0.82;
             if (ba < 0.0) ba = 0.0;
@@ -2706,6 +2789,7 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     if (l_tmp) g_object_unref(l_tmp);
     if (l_wth) g_object_unref(l_wth);
     if (l_prof) g_object_unref(l_prof);
+    if (l_rec) g_object_unref(l_rec);
     for (int i = 0; i < nws; i++) g_object_unref(l_ws[i]);
 }
 
@@ -3047,6 +3131,8 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             pwr_exec(h->arg);
         } else if (h->kind == HIT_TOAST) {
             nt_remove_toast_at(h->arg, 2);
+        } else if (h->kind == HIT_REC) {
+            spawn_cmd("fioren-rec stop");
         }
     } else if (button == BTN_MIDDLE && (h->kind == HIT_MEDIA || h->kind == HIT_SOUND)) {
         if (g_media.active)
@@ -3267,6 +3353,7 @@ int main(void) {
     signal(SIGRTMIN + 2, on_sig);
     signal(SIGRTMIN + 3, on_sig);
     signal(SIGRTMIN + 4, on_sig);
+    signal(SIGRTMIN + 5, on_sig);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, on_sigchld);
 
@@ -3390,6 +3477,10 @@ int main(void) {
             g_toggle_power = 0;
             ln_toggle_power();
         }
+        if (g_rec_check) {
+            g_rec_check = 0;
+            update_rec_state();
+        }
         ln_tick_anim();
         wp_poll_pending_pal();
         if (anim_tick(&g_wp_scroll)) g_dirty = true;
@@ -3415,6 +3506,7 @@ int main(void) {
             snprintf(old_pf, sizeof(old_pf), "%s", g_prof.name);
             update_backlight();
             update_profile();
+            update_rec_state();
             if (old_bl != g_bl.pct) {
                 save_backlight_state(g_bl.pct);
                 if (g_bat_hover) g_dirty = true;
