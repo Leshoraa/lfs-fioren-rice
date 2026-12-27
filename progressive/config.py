@@ -184,7 +184,7 @@ class Orbital:
     start_mode = "space"            # "space" (2D) or "orbital" (3D)
     zoom_min = 0.08
     zoom_max = 3.0
-    zoom_step = 1.15
+    zoom_step = 1.09
     camera_distance = 1400.0        # eye distance, controls perspective strength
     orbital_pitch = 38.0            # 3D view angle in degrees (90 = top-down)
     orbital_yaw = 22.0

@@ -152,6 +152,27 @@ def main():
     # 3. pointer.h: enforce required mods while holding grab; keep 100% original pan_coast & fling glide!
     patch_file(root, "src/input/pointer.h", [
         (
+            "\t\t\tif (b->scroll == dir && CLEANMASK(mods) == CLEANMASK(resolve_mods(b->mods)) &&\n"
+            "\t\t\t\t\tbutton_region_matches(b, c, s || l ? s : NULL)) {\n"
+            "\t\t\t\trun_button_action(b, c);\n"
+            "\t\t\t\treturn;\n"
+            "\t\t\t}",
+            "\t\t\tif (b->scroll == dir && CLEANMASK(mods) == CLEANMASK(resolve_mods(b->mods)) &&\n"
+            "\t\t\t\t\tbutton_region_matches(b, c, s || l ? s : NULL)) {\n"
+            "\t\t\t\tif (event->delta_discrete == 0 && b->action &&\n"
+            "\t\t\t\t\t\t(!strcmp(b->action, \"zoomin\") || !strcmp(b->action, \"zoomout\")) && selmon) {\n"
+            "\t\t\t\t\tdouble ad = fabs(event->delta);\n"
+            "\t\t\t\t\tdouble f;\n"
+            "\t\t\t\t\tif (ad > 120.0) ad = 120.0;\n"
+            "\t\t\t\t\tf = exp(ad * 0.0045);\n"
+            "\t\t\t\t\tworld_zoom(selmon, !strcmp(b->action, \"zoomin\") ? f : 1.0 / f, mono_ms());\n"
+            "\t\t\t\t\treturn;\n"
+            "\t\t\t\t}\n"
+            "\t\t\t\trun_button_action(b, c);\n"
+            "\t\t\t\treturn;\n"
+            "\t\t\t}"
+        ),
+        (
             "\t\t\tif (pan_mon->pan_last_ms <= 0.0 || dts > 0.12 || dts < 0.0005) {\n"
             "\t\t\t\tif (pan_mon->pan_last_ms <= 0.0 || dts > 0.12)\n"
             "\t\t\t\t\tpan_mon->pan_vx = pan_mon->pan_vz = pan_mon->pan_vyaw = pan_mon->pan_vpitch = 0.0;",
@@ -427,6 +448,10 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
         (
             '    pan_friction = 3.5              # higher stops sooner (1/s)',
             '    pan_friction = 2.0              # smooth natural ice-glide after release'
+        ),
+        (
+            '    zoom_step = 1.15',
+            '    zoom_step = 1.09'
         ),
         (
             'monrules = [\n    [None, 1.0, "WL_OUTPUT_TRANSFORM_NORMAL", -1, -1],\n]',
