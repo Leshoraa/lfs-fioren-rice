@@ -94,7 +94,7 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 | File manager (`fioren-fm`) | `/etc/fioren-fm/config.conf` | `~/.config/fioren-fm/config.conf` — hot-reloads every 500 ms |
 | Terminal (`underterm`) | `/etc/underterm/config` | Live palette exported to `/tmp/fioren-theme/colors` (`$UNDERTERM_COLORS`) |
 | Shell prompt (`starship`) | `/etc/starship.toml` | Loaded via `/etc/profile.d/starship.sh` |
-| GTK3/GTK4 & GSettings dark theme | `/etc/gtk-{3,4}.0/settings.ini` | `~/.config/gtk-{3,4}.0/settings.ini`, `~/.config/glib-2.0/settings/keyfile` |
+| GTK3/GTK4 & GSettings (dark theme, file dialogs, DPI/cursor for GUI apps) | `/etc/gtk-{3,4}.0/settings.ini` | `~/.config/gtk-{3,4}.0/settings.ini`, `~/.config/glib-2.0/settings/keyfile` (read by Firefox, LibreWolf, Electron/VSCodium, and other GTK apps; native desktop components do not use GTK; zero daemon) |
 | Audio (`PipeWire` / `WirePlumber` / `ALSA`) | `/etc/asound.conf`, `/etc/pipewire/*.conf.d/50-minimal.conf`, `/etc/wireplumber/wireplumber.conf.d/50-minimal.conf` | Low-RAM profile; full audio quality preserved |
 | Hardware state & boot hooks | `/etc/local.d/vivobook-sysfs.start`, `/etc/udev/rules.d/*.rules` | Persisted states in `/etc/fioren-{wallpaper,power-profile,charge-limit,brightness,audio,bluetooth}` |
 | Session env & TTY1 auto-start | `/etc/profile.d/{wayland-apps,lowmem,nix,zz-auto-progressive}.sh` | Session wrapper at `/usr/local/bin/start-progressive` |
