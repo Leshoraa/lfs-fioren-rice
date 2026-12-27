@@ -1690,6 +1690,24 @@ static void ipc_disconnect(void) {
 }
 
 static void ipc_send_cmd(const char *cmd) {
+    if (!cmd || !cmd[0]) return;
+    size_t len = strlen(cmd);
+    if (g_ipc_fd >= 0) {
+        size_t off = 0;
+        int tries = 0;
+        while (off < len && tries < 40) {
+            ssize_t n = send(g_ipc_fd, cmd + off, len - off, MSG_NOSIGNAL);
+            if (n > 0) { off += (size_t)n; continue; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                struct pollfd p = { .fd = g_ipc_fd, .events = POLLOUT };
+                if (poll(&p, 1, 25) > 0) { tries++; continue; }
+            }
+            ipc_disconnect();
+            break;
+        }
+        if (off == len) return;
+    }
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     if (pipc_socket_path(path, sizeof(path), NULL) < 0)
         return;
@@ -1700,12 +1718,11 @@ static void ipc_send_cmd(const char *cmd) {
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, path, sizeof(addr.sun_path));
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-        size_t len = strlen(cmd);
         ssize_t ignored = write(fd, cmd, len);
         (void)ignored;
         char tmp[512];
         struct pollfd p = { .fd = fd, .events = POLLIN };
-        if (poll(&p, 1, 100) > 0) {
+        if (poll(&p, 1, 250) > 0) {
             ssize_t rn = read(fd, tmp, sizeof(tmp) - 1);
             if (rn > 0) {
                 tmp[rn] = 0;
@@ -1748,8 +1765,12 @@ static void ipc_connect_watch(void) {
 
 static void ipc_handle_line(const char *line) {
     char ev[32];
-    if (!pipc_json_get(line, "event", ev, sizeof(ev)))
+    if (!pipc_json_get(line, "event", ev, sizeof(ev))) {
+        char okb[16];
+        if (pipc_json_get(line, "ok", okb, sizeof(okb)) && !strcmp(okb, "false"))
+            fprintf(stderr, "fioren-bar: ipc reply error: %s\n", line);
         return;
+    }
     if (!strcmp(ev, "mode")) {
         char mv[32];
         if (pipc_json_get(line, "mode", mv, sizeof(mv))) {

@@ -356,13 +356,9 @@ static void wp_apply_selected(void) {
     snprintf(path, sizeof(path), "%s", g_wp_items[sel].path);
     snprintf(g_ipc_wp_path, sizeof(g_ipc_wp_path), "%.383s", path);
     wp_save_state(path);
-
-    char cmd[600];
-    snprintf(cmd, sizeof(cmd), "rootimage %s\n", path);
-    ipc_send_cmd(cmd);
     ln_free_wp();
 
-    /* Extract palette from the already-decoded 180x108 thumbnail (sub-ms, zero stbi_load stall). */
+    /* Send palette/IPC colors BEFORE rootimage so heavy JPEG decoding never delays or drops them. */
     bool used_thumb = false;
     pthread_mutex_lock(&g_wp_lock);
     if (g_wp_items[sel].state == WP_READY && g_wp_items[sel].px) {
@@ -372,6 +368,10 @@ static void wp_apply_selected(void) {
     pthread_mutex_unlock(&g_wp_lock);
     if (!used_thumb)
         pal_refresh();
+
+    char cmd[600];
+    snprintf(cmd, sizeof(cmd), "rootimage %s\n", path);
+    ipc_send_cmd(cmd);
     g_dirty = true;
 }
 
