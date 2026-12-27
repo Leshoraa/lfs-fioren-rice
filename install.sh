@@ -224,7 +224,7 @@ fi
 echo "[2/8] Installing /etc configs & /usr/local helpers"
 install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d" \
     "$TARGET/etc/udev/rules.d" "$TARGET/etc/fioren-bar" "$TARGET/etc/progressive" \
-    "$TARGET/etc/underterm" "$TARGET/etc/fioren-fm" "$TARGET/etc/gtk-3.0" \
+    "$TARGET/etc/underterm" "$TARGET/etc/fioren-fm" "$TARGET/etc/gtk-3.0" "$TARGET/etc/gtk-4.0" \
     "$TARGET/etc/fonts" "$TARGET/etc/fioren-templates" \
     "$TARGET/etc/wireplumber/wireplumber.conf.d" \
     "$TARGET/etc/pipewire/pipewire.conf.d" \
@@ -238,6 +238,7 @@ install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local
 install -m 644 "$REPO/etc/fioren-bar/config.conf"       "$TARGET/etc/fioren-bar/config.conf"
 install -m 644 "$REPO/etc/fioren-fm/config.conf"        "$TARGET/etc/fioren-fm/config.conf"
 install -m 644 "$REPO/etc/gtk-3.0/settings.ini"         "$TARGET/etc/gtk-3.0/settings.ini"
+install -m 644 "$REPO/etc/gtk-4.0/settings.ini"         "$TARGET/etc/gtk-4.0/settings.ini"
 install -m 644 "$REPO/etc/underterm/config"             "$TARGET/etc/underterm/config"
 install -m 644 "$REPO/etc/starship.toml"                "$TARGET/etc/starship.toml"
 install -m 644 "$REPO/etc/profile.d/starship.sh"        "$TARGET/etc/profile.d/starship.sh"

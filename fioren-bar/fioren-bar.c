@@ -459,6 +459,8 @@ static void spawn_cmd(const char *cmd) {
         setenv("ELECTRON_OZONE_PLATFORM_HINT", "auto", 0);
         setenv("MOZ_ENABLE_WAYLAND", "1", 0);
         setenv("GDK_BACKEND", "wayland", 0);
+        setenv("GTK_THEME", "Adwaita:dark", 0);
+        setenv("GSETTINGS_BACKEND", "keyfile", 0);
         setenv("QT_QPA_PLATFORM", "wayland", 0);
         execl("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
         _exit(127);

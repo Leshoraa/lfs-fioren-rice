@@ -65,4 +65,13 @@ EOF
     fi
 done
 
+mkdir -p "$HOME/.config/glib-2.0/settings"
+if [ ! -e "$HOME/.config/glib-2.0/settings/keyfile" ]; then
+    cat > "$HOME/.config/glib-2.0/settings/keyfile" <<'EOF'
+[org/gnome/desktop/interface]
+color-scheme='prefer-dark'
+gtk-theme='Adwaita-dark'
+EOF
+fi
+
 echo "Done."
