@@ -461,9 +461,10 @@ static void fm_draw_thumb(cairo_t *cr, const FmEntry *e, double bx, double by,
     cairo_restore(cr);
     cairo_surface_destroy(sf);
 
+    (void)selected;
     fm_rrect(cr, tx, ty, dw, dh, 5.0);
-    fm_set_c(cr, selected ? fm_with_a(pal->accent, 0.92) : fm_with_a(pal->fg, 0.16));
-    cairo_set_line_width(cr, selected ? 1.5 : 0.9);
+    fm_set_c(cr, fm_with_a(pal->fg, 0.16));
+    cairo_set_line_width(cr, 0.9);
     cairo_stroke(cr);
 }
 
@@ -1039,10 +1040,10 @@ static void fm_render(cairo_t *cr, FmState *st, double now_sec) {
                 fm_set_c(cr, fm_with_a(pal->accent, sel ? 0.22 : 0.12));
                 cairo_fill(cr);
             }
-            if (dnd_t || i == st->focus_idx) {
+            if (dnd_t) {
                 fm_rrect(cr, ix + 0.5, iy + 0.5, cw - 1.0, ch - 1.0, 8.0);
-                fm_set_c(cr, fm_with_a(pal->accent, dnd_t ? 0.92 : 0.36));
-                cairo_set_line_width(cr, dnd_t ? 1.6 : 1.0);
+                fm_set_c(cr, fm_with_a(pal->accent, 0.92));
+                cairo_set_line_width(cr, 1.6);
                 cairo_stroke(cr);
             }
             if (e->is_dir) fm_draw_folder_icon(cr, ix + cw * 0.5, iy + 44.0, g_cfg.icon_size, e->name, pal);
