@@ -148,6 +148,8 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
 
 install -m 644 "$REPO/etc/fioren-bar/config.conf"       "$TARGET/etc/fioren-bar/config.conf"
 install -m 644 "$REPO/etc/underterm/config"             "$TARGET/etc/underterm/config"
+install -m 644 "$REPO/etc/starship.toml"                "$TARGET/etc/starship.toml"
+install -m 644 "$REPO/etc/profile.d/starship.sh"        "$TARGET/etc/profile.d/starship.sh"
 install -m 644 "$REPO/etc/profile.d/wayland-apps.sh"      "$TARGET/etc/profile.d/wayland-apps.sh"
 install -m 644 "$REPO/etc/profile.d/nix.sh"               "$TARGET/etc/profile.d/nix.sh"
 install -m 644 "$REPO/etc/profile.d/zz-auto-progressive.sh" "$TARGET/etc/profile.d/zz-auto-progressive.sh"
