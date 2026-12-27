@@ -141,11 +141,13 @@ echo "PREREQ_OK"
 echo "=== [2/8] Installing /etc configs & /usr/local helpers ==="
 install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d" \
     "$TARGET/etc/udev/rules.d" "$TARGET/etc/fioren-bar" "$TARGET/etc/progressive" \
+    "$TARGET/etc/underterm" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
     "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar"
 
 install -m 644 "$REPO/etc/fioren-bar/config.conf"       "$TARGET/etc/fioren-bar/config.conf"
+install -m 644 "$REPO/etc/underterm/config"             "$TARGET/etc/underterm/config"
 install -m 644 "$REPO/etc/profile.d/wayland-apps.sh"      "$TARGET/etc/profile.d/wayland-apps.sh"
 install -m 644 "$REPO/etc/profile.d/nix.sh"               "$TARGET/etc/profile.d/nix.sh"
 install -m 644 "$REPO/etc/profile.d/zz-auto-progressive.sh" "$TARGET/etc/profile.d/zz-auto-progressive.sh"

@@ -1,0 +1,4 @@
+# System-wide underterm settings (loaded via UNDERTERM_CONFIG).
+# Edits reload live in open windows. Matches kitty window_padding_width 6 12.
+padding-x = 12
+padding-y = 6

@@ -4,4 +4,5 @@ export MOZ_ENABLE_WAYLAND=1
 export GDK_BACKEND=wayland
 export QT_QPA_PLATFORM=wayland
 export SDL_VIDEODRIVER=wayland
+export UNDERTERM_CONFIG=/etc/underterm/config
 export UNDERTERM_COLORS=/tmp/fioren-theme/colors
