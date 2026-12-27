@@ -101,7 +101,7 @@ class Animations:
     animation_duration_impact = 700       # collision shockwave and pulse
     animation_duration_orbit = 500        # orbit rings fading in and out
     animation_duration_fly = 140          # one fly* / rotate* key press of the camera
-    animation_duration_color = 700        # rootcolor / star_color / starfield / rootimage changing after a reload
+    animation_duration_color = 420        # rootcolor / star_color / starfield / rootimage changing after a reload
     animation_type_tag = "slide"          # slide (whole view slides), fade (old windows fade out in place),
                                           # zoom (old windows play the close animation, new ones the open one), none
     animation_duration_tag = 400          # tag switch

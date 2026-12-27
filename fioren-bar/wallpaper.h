@@ -45,6 +45,8 @@ static pthread_mutex_t g_wp_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_wp_thread;
 static bool g_wp_thread_running = false;
 static volatile sig_atomic_t g_wp_cancel = 0;
+static char g_wp_pending_pal_path[512] = "";
+static bool g_wp_pending_pal_ready = false;
 
 static uint64_t wp_fnv1a(const char *s) {
     uint64_t h = 14695981039346656037ull;
@@ -212,6 +214,8 @@ static void *wp_loader_main(void *arg) {
             if (px) {
                 g_wp_items[i].px = px;
                 g_wp_items[i].state = WP_READY;
+                if (g_wp_pending_pal_path[0] && !strcmp(path, g_wp_pending_pal_path))
+                    g_wp_pending_pal_ready = true;
             } else {
                 g_wp_items[i].state = WP_FAILED;
             }
@@ -235,6 +239,8 @@ static void wp_stop_loader(void) {
 static void wp_free_all(void) {
     wp_stop_loader();
     pthread_mutex_lock(&g_wp_lock);
+    g_wp_pending_pal_path[0] = 0;
+    g_wp_pending_pal_ready = false;
     for (int i = 0; i < g_wp_count; i++) {
         if (g_wp_items[i].surf) {
             cairo_surface_destroy(g_wp_items[i].surf);
@@ -349,6 +355,34 @@ static void wp_save_state(const char *path) {
     }
 }
 
+static void wp_poll_pending_pal(void) {
+    char path[512] = "";
+    uint32_t *px_copy = NULL;
+    size_t npx = (size_t)WP_THUMB_W * (size_t)WP_THUMB_H;
+    pthread_mutex_lock(&g_wp_lock);
+    if (g_wp_pending_pal_ready && g_wp_pending_pal_path[0]) {
+        for (int i = 0; i < g_wp_count; i++) {
+            if (!strcmp(g_wp_items[i].path, g_wp_pending_pal_path) &&
+                g_wp_items[i].state == WP_READY && g_wp_items[i].px) {
+                px_copy = malloc(npx * sizeof(uint32_t));
+                if (px_copy) {
+                    memcpy(px_copy, g_wp_items[i].px, npx * sizeof(uint32_t));
+                    snprintf(path, sizeof(path), "%s", g_wp_items[i].path);
+                }
+                break;
+            }
+        }
+        g_wp_pending_pal_path[0] = 0;
+        g_wp_pending_pal_ready = false;
+    }
+    pthread_mutex_unlock(&g_wp_lock);
+    if (px_copy) {
+        pal_refresh_from_argb(path, px_copy, WP_THUMB_W, WP_THUMB_H);
+        free(px_copy);
+        g_dirty = true;
+    }
+}
+
 static void wp_apply_selected(void) {
     if (g_wp_count <= 0 || g_wp_sel < 0 || g_wp_sel >= g_wp_count) return;
     int sel = g_wp_sel;
@@ -358,16 +392,30 @@ static void wp_apply_selected(void) {
     wp_save_state(path);
     ln_free_wp();
 
-    /* Send palette/IPC colors BEFORE rootimage so heavy JPEG decoding never delays or drops them. */
+    /* Send palette/IPC colors before rootimage; never decode full image on the UI thread. */
     bool used_thumb = false;
     pthread_mutex_lock(&g_wp_lock);
     if (g_wp_items[sel].state == WP_READY && g_wp_items[sel].px) {
+        g_wp_pending_pal_path[0] = 0;
+        g_wp_pending_pal_ready = false;
         pal_refresh_from_argb(path, g_wp_items[sel].px, WP_THUMB_W, WP_THUMB_H);
         used_thumb = true;
     }
     pthread_mutex_unlock(&g_wp_lock);
-    if (!used_thumb)
-        pal_refresh();
+    if (!used_thumb) {
+        int tw = 0, th = 0;
+        uint32_t *tpx = pal_try_load_wp_thumb(path, &tw, &th);
+        if (tpx) {
+            pal_refresh_from_argb(path, tpx, tw, th);
+            free(tpx);
+            used_thumb = true;
+        } else {
+            pthread_mutex_lock(&g_wp_lock);
+            snprintf(g_wp_pending_pal_path, sizeof(g_wp_pending_pal_path), "%s", path);
+            g_wp_pending_pal_ready = false;
+            pthread_mutex_unlock(&g_wp_lock);
+        }
+    }
 
     char cmd[600];
     snprintf(cmd, sizeof(cmd), "rootimage %s\n", path);

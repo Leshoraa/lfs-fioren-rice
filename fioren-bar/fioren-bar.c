@@ -3067,6 +3067,7 @@ int main(void) {
             ln_toggle_power();
         }
         ln_tick_anim();
+        wp_poll_pending_pal();
         if (anim_tick(&g_wp_scroll)) g_dirty = true;
         ln_kbd_repeat_tick();
         if (ui_anims_tick()) g_dirty = true;
