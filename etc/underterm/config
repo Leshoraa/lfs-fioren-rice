@@ -1,5 +1,5 @@
 # System-wide underterm settings (loaded via UNDERTERM_CONFIG).
 # Edits reload live in open windows. Matches Arch kitty font and padding (6 12).
-font = JetBrainsMono Nerd Font:size=10:antialias=true:autohint=true
+font = JetBrainsMono Nerd Font:size=9:antialias=true:autohint=true
 padding-x = 12
 padding-y = 6

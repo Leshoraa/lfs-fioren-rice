@@ -1232,10 +1232,20 @@ static void nt_bus_acquired(GDBusConnection *conn, const gchar *name, gpointer u
     pthread_mutex_unlock(&g_nt_lock);
     GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(g_nt_xml, NULL);
     if (info) {
+        GError *err = NULL;
         g_nt_reg_id = g_dbus_connection_register_object(conn,
-            "/org/freedesktop/Notifications", info->interfaces[0], &g_nt_vtable, NULL, NULL, NULL);
+            "/org/freedesktop/Notifications", info->interfaces[0], &g_nt_vtable, NULL, NULL, &err);
+        if (err) {
+            fprintf(stderr, "fioren-bar: notify register failed: %s\n", err->message);
+            g_error_free(err);
+        }
         g_dbus_node_info_unref(info);
     }
+}
+
+static void nt_name_lost(GDBusConnection *conn, const gchar *name, gpointer user_data) {
+    (void)user_data;
+    fprintf(stderr, "fioren-bar: lost dbus name %s (conn=%p)\n", name ? name : "", (void *)conn);
 }
 
 static void *nt_thread_main(void *arg) {
@@ -1248,7 +1258,7 @@ static void *nt_thread_main(void *arg) {
     pthread_mutex_unlock(&g_nt_lock);
     g_nt_owner_id = g_bus_own_name(G_BUS_TYPE_SESSION,
         "org.freedesktop.Notifications", G_BUS_NAME_OWNER_FLAGS_NONE,
-        nt_bus_acquired, NULL, NULL, NULL, NULL);
+        nt_bus_acquired, NULL, nt_name_lost, NULL, NULL);
     g_main_loop_run(loop);
     if (g_nt_owner_id) g_bus_unown_name(g_nt_owner_id);
     pthread_mutex_lock(&g_nt_lock);

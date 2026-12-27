@@ -49,8 +49,8 @@ case "$MODE" in
 esac
 
 if [ -s "$OUT" ]; then
-    copy_img "$OUT"
     notify "Screenshot saved" "$(basename "$OUT")"
+    copy_img "$OUT"
 else
     rm -f "$OUT"
     exit 1
