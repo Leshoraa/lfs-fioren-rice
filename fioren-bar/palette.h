@@ -137,7 +137,248 @@ static void pal_write_atomic(const char *path, const char *content) {
     }
 }
 
+static char *pal_json_replace_object(const char *src, const char *key, const char *new_obj) {
+    char pat[128];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *k = strstr(src, pat);
+    if (!k) return NULL;
+    const char *p = k + strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return NULL;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '{') return NULL;
+    const char *open_b = p;
+    int depth = 0;
+    bool in_str = false;
+    bool esc = false;
+    const char *close_b = NULL;
+    for (; *p; p++) {
+        if (in_str) {
+            if (esc) { esc = false; }
+            else if (*p == '\\') { esc = true; }
+            else if (*p == '"') { in_str = false; }
+        } else {
+            if (*p == '"') { in_str = true; }
+            else if (*p == '{') { depth++; }
+            else if (*p == '}') {
+                depth--;
+                if (depth == 0) { close_b = p; break; }
+            }
+        }
+    }
+    if (!close_b) return NULL;
+
+    size_t pre_len = (size_t)(open_b - src);
+    size_t mid_len = strlen(new_obj);
+    size_t post_len = strlen(close_b + 1);
+    char *out = malloc(pre_len + mid_len + post_len + 1);
+    if (!out) return NULL;
+    memcpy(out, src, pre_len);
+    memcpy(out + pre_len, new_obj, mid_len);
+    memcpy(out + pre_len + mid_len, close_b + 1, post_len + 1);
+    return out;
+}
+
+static void pal_sync_vscodium(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ansi[16]) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.config/VSCodium/User/settings.json", home);
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 262144)
+        return;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t sz = (size_t)st.st_size;
+    char *orig = malloc(sz + 1);
+    if (!orig) { fclose(f); return; }
+    size_t nr = fread(orig, 1, sz, f);
+    fclose(f);
+    orig[nr] = 0;
+
+    PalRGB deep = { (uint8_t)(bg.r * 3 / 4), (uint8_t)(bg.g * 3 / 4), (uint8_t)(bg.b * 3 / 4) };
+    PalRGB sec = ansi[13];
+    char h_deep[10], h_bg[10], h_fg[10], h_acc[10], h_sec[10];
+    char h_a1[10], h_a2[10], h_a3[10], h_a4[10], h_a5[10], h_a6[10];
+    snprintf(h_deep, sizeof(h_deep), "#%02X%02X%02X", deep.r, deep.g, deep.b);
+    snprintf(h_bg,   sizeof(h_bg),   "#%02X%02X%02X", bg.r, bg.g, bg.b);
+    snprintf(h_fg,   sizeof(h_fg),   "#%02X%02X%02X", fg.r, fg.g, fg.b);
+    snprintf(h_acc,  sizeof(h_acc),  "#%02X%02X%02X", accent.r, accent.g, accent.b);
+    snprintf(h_sec,  sizeof(h_sec),  "#%02X%02X%02X", sec.r, sec.g, sec.b);
+    snprintf(h_a1,   sizeof(h_a1),   "#%02X%02X%02X", ansi[1].r, ansi[1].g, ansi[1].b);
+    snprintf(h_a2,   sizeof(h_a2),   "#%02X%02X%02X", ansi[2].r, ansi[2].g, ansi[2].b);
+    snprintf(h_a3,   sizeof(h_a3),   "#%02X%02X%02X", ansi[3].r, ansi[3].g, ansi[3].b);
+    snprintf(h_a4,   sizeof(h_a4),   "#%02X%02X%02X", ansi[4].r, ansi[4].g, ansi[4].b);
+    snprintf(h_a5,   sizeof(h_a5),   "#%02X%02X%02X", ansi[5].r, ansi[5].g, ansi[5].b);
+    snprintf(h_a6,   sizeof(h_a6),   "#%02X%02X%02X", ansi[6].r, ansi[6].g, ansi[6].b);
+
+    char wb[4096];
+    snprintf(wb, sizeof(wb),
+        "{\n"
+        "        \"focusBorder\": \"#00000000\",\n"
+        "        \"sash.hoverBorder\": \"%s\",\n"
+        "        \"progressBar.background\": \"%s\",\n"
+        "        \"badge.background\": \"%s\",\n"
+        "        \"badge.foreground\": \"%s\",\n"
+        "        \"inputOption.activeBorder\": \"%s\",\n"
+        "        \"inputOption.activeBackground\": \"%s33\",\n"
+        "        \"inputOption.activeForeground\": \"%s\",\n"
+        "        \"list.focusOutline\": \"#00000000\",\n"
+        "        \"list.activeSelectionBackground\": \"%s30\",\n"
+        "        \"list.inactiveSelectionBackground\": \"%s20\",\n"
+        "        \"list.hoverBackground\": \"%s18\",\n"
+        "        \"list.highlightForeground\": \"%s\",\n"
+        "        \"pickerGroup.foreground\": \"%s\",\n"
+        "        \"panelTitle.activeBorder\": \"%s\",\n"
+        "        \"activityBar.activeBorder\": \"%s\",\n"
+        "        \"button.border\": \"#00000000\",\n"
+        "        \"editor.selectionBackground\": \"%s80\",\n"
+        "        \"editor.selectionHighlightBackground\": \"%s40\",\n"
+        "        \"titleBar.activeBackground\": \"%s\",\n"
+        "        \"titleBar.activeForeground\": \"%s\",\n"
+        "        \"titleBar.inactiveBackground\": \"%s\",\n"
+        "        \"titleBar.inactiveForeground\": \"%s\",\n"
+        "        \"tab.activeBorderTop\": \"%s\",\n"
+        "        \"editorGutter.background\": \"%s\",\n"
+        "        \"editor.background\": \"%s\",\n"
+        "        \"editor.foreground\": \"%s\",\n"
+        "        \"sideBar.background\": \"%s\",\n"
+        "        \"sideBar.foreground\": \"%s\",\n"
+        "        \"list.activeSelectionForeground\": \"%s\",\n"
+        "        \"list.inactiveSelectionForeground\": \"%s\",\n"
+        "        \"list.focusForeground\": \"%s\",\n"
+        "        \"list.hoverForeground\": \"%s\",\n"
+        "        \"activityBar.background\": \"%s\",\n"
+        "        \"activityBar.foreground\": \"%s\",\n"
+        "        \"statusBar.background\": \"%s\",\n"
+        "        \"statusBar.foreground\": \"%s\",\n"
+        "        \"terminal.ansiBlack\": \"%s\",\n"
+        "        \"terminal.ansiRed\": \"%s\",\n"
+        "        \"terminal.ansiGreen\": \"%s\",\n"
+        "        \"terminal.ansiYellow\": \"%s\",\n"
+        "        \"terminal.ansiBlue\": \"%s\",\n"
+        "        \"terminal.ansiMagenta\": \"%s\",\n"
+        "        \"terminal.ansiCyan\": \"%s\",\n"
+        "        \"terminal.ansiWhite\": \"%s\",\n"
+        "        \"editorStickyScroll.background\": \"%s\",\n"
+        "        \"editorStickyScrollHover.background\": \"%s\",\n"
+        "        \"tab.activeBackground\": \"%s\",\n"
+        "        \"tab.inactiveBackground\": \"%s\",\n"
+        "        \"tab.activeForeground\": \"%s\",\n"
+        "        \"tab.activeUnfocusedForeground\": \"%s\",\n"
+        "        \"breadcrumb.foreground\": \"%s\",\n"
+        "        \"breadcrumb.focusForeground\": \"%s\",\n"
+        "        \"textLink.foreground\": \"%s\",\n"
+        "        \"textLink.activeForeground\": \"%s\",\n"
+        "        \"button.background\": \"%s\",\n"
+        "        \"button.foreground\": \"%s\",\n"
+        "        \"button.hoverBackground\": \"%s\",\n"
+        "        \"button.secondaryBackground\": \"%s\",\n"
+        "        \"button.secondaryForeground\": \"%s\"\n"
+        "    }",
+        h_acc, h_acc, h_acc, h_deep,
+        h_acc, h_acc, h_fg,
+        h_acc, h_sec, h_sec, h_acc,
+        h_acc, h_acc, h_acc,
+        h_sec, h_sec,
+        h_deep, h_deep, h_deep, h_deep,
+        h_acc, h_deep, h_deep, h_fg,
+        h_deep, h_acc, h_acc, h_acc, h_acc, h_acc,
+        h_deep, h_acc, h_deep, h_fg,
+        h_bg, h_a1, h_a2, h_a3, h_a4, h_a5, h_a6, h_fg,
+        h_deep, h_deep, h_deep, h_deep,
+        h_acc, h_acc, h_acc, h_fg,
+        h_fg, h_acc,
+        h_acc, h_deep, h_sec, h_deep, h_fg);
+
+    char tok[3072];
+    snprintf(tok, sizeof(tok),
+        "{\n"
+        "        \"comments\": \"%s\",\n"
+        "        \"textMateRules\": [\n"
+        "            {\n"
+        "                \"scope\": [\n"
+        "                    \"keyword.operator\",\n"
+        "                    \"keyword.other.directive.using.cs\",\n"
+        "                    \"storage\",\n"
+        "                    \"constant.language\",\n"
+        "                    \"punctuation\",\n"
+        "                    \"punctuation.separator\",\n"
+        "                    \"punctuation.terminator\",\n"
+        "                    \"punctuation.terminator.statement.cs\",\n"
+        "                    \"punctuation.parenthesis.open.cs\",\n"
+        "                    \"punctuation.parenthesis.close.cs\",\n"
+        "                    \"punctuation.curlybrace.open.cs\",\n"
+        "                    \"punctuation.curlybrace.close.cs\"\n"
+        "                ],\n"
+        "                \"settings\": {\n"
+        "                    \"foreground\": \"%s\"\n"
+        "                }\n"
+        "            },\n"
+        "            {\n"
+        "                \"scope\": [\n"
+        "                    \"variable.language\",\n"
+        "                    \"variable.language.base.cs\",\n"
+        "                    \"variable.language.this.cs\"\n"
+        "                ],\n"
+        "                \"settings\": {\n"
+        "                    \"foreground\": \"%s\"\n"
+        "                }\n"
+        "            },\n"
+        "            {\n"
+        "                \"scope\": [\n"
+        "                    \"string\",\n"
+        "                    \"string.quoted\",\n"
+        "                    \"string.quoted.double\",\n"
+        "                    \"string.quoted.single\",\n"
+        "                    \"string.template\",\n"
+        "                    \"constant.numeric\"\n"
+        "                ],\n"
+        "                \"settings\": {\n"
+        "                    \"foreground\": \"%s\"\n"
+        "                }\n"
+        "            },\n"
+        "            {\n"
+        "                \"scope\": [\n"
+        "                    \"entity.name.class\",\n"
+        "                    \"entity.name.namespace\",\n"
+        "                    \"support.class\",\n"
+        "                    \"support.type\",\n"
+        "                    \"entity.name.variable\",\n"
+        "                    \"constant.character.escape\",\n"
+        "                    \"keyword.operator.expression\",\n"
+        "                    \"constant.numeric.decimal.cs\",\n"
+        "                    \"entity.other.attribute-name.html\",\n"
+        "                    \"keyword.operator.new.js\",\n"
+        "                    \"punctuation.definition.template-expression.begin.js\",\n"
+        "                    \"string.template.js\",\n"
+        "                    \"punctuation.definition.template-expression.end.js\"\n"
+        "                ],\n"
+        "                \"settings\": {\n"
+        "                    \"foreground\": \"%s\"\n"
+        "                }\n"
+        "            }\n"
+        "        ]\n"
+        "    }",
+        h_sec, h_fg, h_acc, h_acc, h_acc);
+
+    char *step1 = pal_json_replace_object(orig, "workbench.colorCustomizations", wb);
+    char *cur = step1 ? step1 : orig;
+    char *step2 = pal_json_replace_object(cur, "editor.tokenColorCustomizations", tok);
+    char *final_s = step2 ? step2 : cur;
+
+    if (final_s != orig && strcmp(final_s, orig) != 0)
+        pal_write_atomic(path, final_s);
+
+    free(step2);
+    free(step1);
+    free(orig);
+}
+
 static void pal_export_files(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ansi[16]) {
+    pal_sync_vscodium(bg, fg, accent, ansi);
     if (g_cfg.palette_export_underterm[0]) {
         char buf[1024];
         int n = snprintf(buf, sizeof(buf),
