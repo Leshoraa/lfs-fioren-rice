@@ -81,6 +81,26 @@ fioren-nix-apps             # runtime tools + Firefox, VSCodium, Antigravity IDE
 fioren-nix-apps --core-only # runtime tools only (pipewire, grim, slurp, wl-clipboard, git, gh, btop)
 ```
 
+## Configuration Files
+
+After a fresh install, system-wide configs live under `/etc/` (most support an optional per-user override under `~/.config/` and hot-reload automatically):
+
+| Area | Primary Config | User Override / Notes |
+|---|---|---|
+| Bar, launcher, OSD, notifications, palette (`fioren-bar`) | `/etc/fioren-bar/config.conf` | `~/.config/fioren-bar/config.conf` — hot-reloads every 500 ms (or `pkill -USR2 -x fioren-bar`) |
+| Compositor, animations, blur, borders, keybinds (`progressive`) | `/etc/progressive/config.py` | `~/.config/progressive/config.py` — hot-reloads live via `inotify` |
+| Screen recorder (`fioren-rec`) | `Super+R` binding in `/etc/progressive/config.py` | CLI flags: `fioren-rec toggle [--fps 60] [--crf 18] [--no-audio] [-o file.mp4]`; saves to `~/Videos/Recordings/` |
+| Screenshots (`fioren-shot`) | `/usr/local/bin/fioren-shot` | Bindings in `/etc/progressive/config.py`; saves to `~/Pictures/Screenshots/` |
+| File manager (`fioren-fm`) | `/etc/fioren-fm/config.conf` | `~/.config/fioren-fm/config.conf` — hot-reloads every 500 ms |
+| Terminal (`underterm`) | `/etc/underterm/config` | Live palette exported to `/tmp/fioren-theme/colors` (`$UNDERTERM_COLORS`) |
+| Shell prompt (`starship`) | `/etc/starship.toml` | Loaded via `/etc/profile.d/starship.sh` |
+| GTK3 theme, font & DPI | `/etc/gtk-3.0/settings.ini` | `~/.config/gtk-3.0/settings.ini` |
+| Audio (`PipeWire` / `WirePlumber` / `ALSA`) | `/etc/asound.conf`, `/etc/pipewire/*.conf.d/50-minimal.conf`, `/etc/wireplumber/wireplumber.conf.d/50-minimal.conf` | Low-RAM profile; full audio quality preserved |
+| Hardware state & boot hooks | `/etc/local.d/vivobook-sysfs.start`, `/etc/udev/rules.d/*.rules` | Persisted states in `/etc/fioren-{wallpaper,power-profile,charge-limit,brightness,audio,bluetooth}` |
+| Session env & TTY1 auto-start | `/etc/profile.d/{wayland-apps,lowmem,nix,zz-auto-progressive}.sh` | Session wrapper at `/usr/local/bin/start-progressive` |
+| Privileges & Nix | `/etc/doas.conf`, `/etc/nix/nix.conf` | Templates for user apps in `/etc/fioren-templates/` |
+| Desktop apps (`--with-apps`) | `~/.config/VSCodium/User/settings.json`, `~/.config/btop/btop.conf`, `~/.config/Antigravity IDE/User/settings.json` | VSCodium colors auto-sync live whenever wallpaper changes |
+
 ## Keybindings
 
 | Binding | Action |
