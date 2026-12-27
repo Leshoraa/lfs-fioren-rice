@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=wifi-tui
+Comment=Curses Wi-Fi manager
+Exec=doas wifi-tui
+Terminal=true
+Categories=Network;ConsoleOnly;

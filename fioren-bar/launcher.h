@@ -156,38 +156,59 @@ static void ln_strip_field_codes(const char *src, char *dst, size_t cap) {
     dst[j] = 0;
 }
 
-static void ln_classify_app(const char *name_lc, const char *path, bool terminal,
+static bool ln_cats_has(const char *cats, const char *needle) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", cats);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ";", &save); tok; tok = strtok_r(NULL, ";", &save)) {
+        if (!strcasecmp(tok, needle))
+            return true;
+    }
+    return false;
+}
+
+static void ln_classify_app(const char *cats, const char *path, bool terminal,
                             const char **out_ico, const char **out_tag) {
     bool is_nix = (strstr(path, ".nix-profile") || strstr(path, "/nix/store"));
-    const char *ico = "\U000f01a7";
-    const char *tag = is_nix ? "nix" : "app";
+    const char *ico = terminal ? "\U000f018d" : "\U000f01a7";
+    const char *tag = is_nix ? "nix" : (terminal ? "term" : "app");
 
-    if (strstr(name_lc, "underterm") || strstr(name_lc, "kitty") || strstr(name_lc, "alacritty") ||
-        strstr(name_lc, "wezterm") || strstr(name_lc, "foot") || strstr(name_lc, "terminal") || terminal) {
+    if (ln_cats_has(cats, "TerminalEmulator")) {
         ico = "\U000f018d";
         if (!is_nix) tag = "term";
-    } else if (strstr(name_lc, "firefox")) {
-        ico = "\uf269";
-        if (!is_nix) tag = "web";
-    } else if (strstr(name_lc, "chrom") || strstr(name_lc, "brave") || strstr(name_lc, "zen") || strstr(name_lc, "browser")) {
+    } else if (ln_cats_has(cats, "WebBrowser")) {
         ico = "\U000f0239";
         if (!is_nix) tag = "web";
-    } else if (strstr(name_lc, "antigravity") || strstr(name_lc, "code") || strstr(name_lc, "nvim") ||
-               strstr(name_lc, "vim") || strstr(name_lc, "zed")) {
+    } else if (ln_cats_has(cats, "IDE") || ln_cats_has(cats, "Development") ||
+               ln_cats_has(cats, "TextEditor")) {
         ico = "\uf121";
         if (!is_nix) tag = "code";
-    } else if (strstr(name_lc, "wifi")) {
-        ico = "\U000f05a9";
-        tag = "tui";
-    } else if (strstr(name_lc, "btop") || strstr(name_lc, "htop") || strstr(name_lc, "top")) {
-        ico = "\U000f01a7";
-        if (!is_nix) tag = "tui";
-    } else if (strstr(name_lc, "spotify") || strstr(name_lc, "mpv") || strstr(name_lc, "vlc") || strstr(name_lc, "music")) {
-        ico = "\uf001";
-        if (!is_nix) tag = "media";
-    } else if (strstr(name_lc, "file") || strstr(name_lc, "thunar") || strstr(name_lc, "yazi") || strstr(name_lc, "ranger")) {
+    } else if (ln_cats_has(cats, "FileManager")) {
         ico = "\uf07b";
         if (!is_nix) tag = "files";
+    } else if (ln_cats_has(cats, "AudioVideo") || ln_cats_has(cats, "Audio") ||
+               ln_cats_has(cats, "Video") || ln_cats_has(cats, "Music") ||
+               ln_cats_has(cats, "Player")) {
+        ico = "\uf001";
+        if (!is_nix) tag = "media";
+    } else if (ln_cats_has(cats, "Network")) {
+        ico = "\U000f05a9";
+        if (!is_nix) tag = terminal ? "tui" : "net";
+    } else if (ln_cats_has(cats, "Monitor") || ln_cats_has(cats, "System")) {
+        ico = "\U000f01a7";
+        if (!is_nix) tag = terminal ? "tui" : "sys";
+    } else if (ln_cats_has(cats, "Graphics") || ln_cats_has(cats, "Photography")) {
+        ico = "\uf03e";
+        if (!is_nix) tag = "gfx";
+    } else if (ln_cats_has(cats, "Game")) {
+        ico = "\uf11b";
+        if (!is_nix) tag = "game";
+    } else if (ln_cats_has(cats, "Settings")) {
+        ico = "\uf013";
+        if (!is_nix) tag = "cfg";
+    } else if (ln_cats_has(cats, "Office")) {
+        ico = "\uf15c";
+        if (!is_nix) tag = "docs";
     }
     *out_ico = ico;
     *out_tag = tag;
@@ -197,7 +218,7 @@ static void ln_parse_desktop_file(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return;
     bool in_main = false, nodisplay = false, hidden = false, term = false;
-    char type[32] = "", name[96] = "", exec_raw[320] = "", line[512];
+    char type[32] = "", name[96] = "", exec_raw[320] = "", cats[256] = "", line[512];
     while (fgets(line, sizeof(line), f)) {
         size_t n = strlen(line);
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
@@ -210,6 +231,7 @@ static void ln_parse_desktop_file(const char *path) {
         if (!strncmp(line, "Type=", 5)) snprintf(type, sizeof(type), "%.31s", line + 5);
         else if (!strncmp(line, "Name=", 5) && !name[0]) snprintf(name, sizeof(name), "%.95s", line + 5);
         else if (!strncmp(line, "Exec=", 5) && !exec_raw[0]) snprintf(exec_raw, sizeof(exec_raw), "%.319s", line + 5);
+        else if (!strncmp(line, "Categories=", 11) && !cats[0]) snprintf(cats, sizeof(cats), "%.255s", line + 11);
         else if (!strcmp(line, "NoDisplay=true")) nodisplay = true;
         else if (!strcmp(line, "Hidden=true")) hidden = true;
         else if (!strcmp(line, "Terminal=true")) term = true;
@@ -218,11 +240,10 @@ static void ln_parse_desktop_file(const char *path) {
     if (nodisplay || hidden || !name[0] || !exec_raw[0]) return;
     if (type[0] && strcmp(type, "Application") != 0) return;
 
-    char exec_clean[320], name_lc[96];
+    char exec_clean[320];
     ln_strip_field_codes(exec_raw, exec_clean, sizeof(exec_clean));
-    ln_str_lower(name, name_lc, sizeof(name_lc));
     const char *ico = NULL, *tag = NULL;
-    ln_classify_app(name_lc, path, term, &ico, &tag);
+    ln_classify_app(cats, path, term, &ico, &tag);
     ln_push_entry(name, exec_clean, ico, tag, term);
 }
 
@@ -265,8 +286,6 @@ static void ln_scan_apps(void) {
         snprintf(buf, sizeof(buf), "%s/applications", tok);
         ln_scan_desktop_dir(buf);
     }
-    if (access("/usr/local/sbin/wifi-tui", X_OK) == 0)
-        ln_push_entry("wifi-tui", "doas wifi-tui", "\U000f05a9", "tui", true);
     if (g_ln_nall > 1)
         qsort(g_ln_all, (size_t)g_ln_nall, sizeof(*g_ln_all), ln_cmp_entry);
 }
