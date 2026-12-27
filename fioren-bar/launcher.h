@@ -58,7 +58,16 @@ static int g_ln_nfilt = 0;
 
 static cairo_surface_t *g_ln_wp_surf = NULL;
 static double g_ln_wp_scale = 0.0;
+static char g_ln_wp_loaded_path[384] = "";
 static const char *g_ln_wp_override = NULL;
+static pthread_mutex_t g_ln_wp_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t *g_ln_wp_pending_px = NULL;
+static int g_ln_wp_pending_w = 0;
+static int g_ln_wp_pending_h = 0;
+static double g_ln_wp_pending_sc = 0.0;
+static char g_ln_wp_pending_path[384] = "";
+static bool g_ln_wp_loading = false;
+static char g_ln_wp_loading_path[384] = "";
 
 static struct wl_keyboard *g_kbd = NULL;
 static struct xkb_context *g_xkb_ctx = NULL;
@@ -94,6 +103,7 @@ static void ln_free_wp(void) {
         cairo_surface_destroy(g_ln_wp_surf);
         g_ln_wp_surf = NULL;
         g_ln_wp_scale = 0.0;
+        g_ln_wp_loaded_path[0] = 0;
     }
 }
 
@@ -435,30 +445,84 @@ static void ln_find_wallpaper_path(char *out, size_t cap) {
     snprintf(out, cap, "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg");
 }
 
-static void ln_ensure_wp(double sc) {
-    if (sc < 1.0) sc = 1.0;
-    if (g_ln_wp_surf && fabs(g_ln_wp_scale - sc) < 0.01) return;
-    ln_free_wp();
-
+typedef struct {
     char path[384];
-    ln_find_wallpaper_path(path, sizeof(path));
+    int dw, dh;
+    double sc;
+} LnWpJob;
+
+static uint64_t ln_wp_fnv1a(const char *s) {
+    uint64_t h = 14695981039346656037ull;
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static uint32_t *ln_wp_load_cache(const char *path, int dw, int dh) {
+    struct stat st;
+    if (stat(path, &st) != 0) return NULL;
+    char cp[256];
+    snprintf(cp, sizeof(cp), "/tmp/fioren-wall-thumbs/ln_%016llx_%dx%d.raw",
+             (unsigned long long)ln_wp_fnv1a(path), dw, dh);
+    FILE *f = fopen(cp, "rb");
+    if (!f) return NULL;
+    struct { uint32_t magic, w, h; int64_t fsize, fmtime; } hdr;
+    size_t npx = (size_t)dw * (size_t)dh;
+    uint32_t *px = NULL;
+    if (fread(&hdr, sizeof(hdr), 1, f) == 1 &&
+        hdr.magic == 0x46575431u &&
+        (int)hdr.w == dw && (int)hdr.h == dh &&
+        hdr.fsize == (int64_t)st.st_size && hdr.fmtime == (int64_t)st.st_mtime) {
+        px = malloc(npx * sizeof(uint32_t));
+        if (px && fread(px, sizeof(uint32_t), npx, f) != npx) {
+            free(px);
+            px = NULL;
+        }
+    }
+    fclose(f);
+    return px;
+}
+
+static void ln_wp_save_cache(const char *path, int dw, int dh, const uint32_t *px) {
+    struct stat st;
+    if (stat(path, &st) != 0) return;
+    mkdir("/tmp/fioren-wall-thumbs", 0755);
+    char cp[256], tmp[288];
+    snprintf(cp, sizeof(cp), "/tmp/fioren-wall-thumbs/ln_%016llx_%dx%d.raw",
+             (unsigned long long)ln_wp_fnv1a(path), dw, dh);
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cp, (long)getpid());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    struct { uint32_t magic, w, h; int64_t fsize, fmtime; } hdr = {
+        0x46575431u, (uint32_t)dw, (uint32_t)dh, (int64_t)st.st_size, (int64_t)st.st_mtime
+    };
+    size_t npx = (size_t)dw * (size_t)dh;
+    if (fwrite(&hdr, sizeof(hdr), 1, f) == 1 && fwrite(px, sizeof(uint32_t), npx, f) == npx) {
+        fclose(f);
+        if (rename(tmp, cp) != 0) unlink(tmp);
+    } else {
+        fclose(f);
+        unlink(tmp);
+    }
+}
+
+static uint32_t *ln_wp_decode_resize(const char *path, int dw, int dh) {
     int iw = 0, ih = 0, comp = 0;
     unsigned char *px = stbi_load(path, &iw, &ih, &comp, 4);
     if (!px || iw <= 0 || ih <= 0) {
         if (px) stbi_image_free(px);
-        return;
+        return NULL;
     }
-
-    int dw = (int)ceil(g_cfg.ln_left_w * sc);
-    int dh = (int)ceil((g_cfg.ln_body_h - 16.0) * sc);
-    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
-    unsigned char *dst = cairo_image_surface_get_data(surf);
-    int stride = cairo_image_surface_get_stride(surf);
-
+    uint32_t *out = malloc((size_t)dw * (size_t)dh * sizeof(uint32_t));
+    if (!out) {
+        stbi_image_free(px);
+        return NULL;
+    }
     double scale = fmax((double)dw / (double)iw, (double)dh / (double)ih) * 1.15;
     double ox = (iw - dw / scale) * 0.5;
     double oy = (ih - dh / scale) * 0.35;
-
     for (int y = 0; y < dh; y++) {
         double sy = oy + y / scale;
         int y0 = (int)floor(sy);
@@ -466,7 +530,7 @@ static void ln_ensure_wp(double sc) {
         if (y0 < 0) { y0 = 0; fy = 0; }
         if (y0 >= ih - 1) { y0 = ih - 1; fy = 0; }
         int y1 = (y0 + 1 < ih) ? y0 + 1 : y0;
-        uint32_t *row = (uint32_t *)(dst + y * stride);
+        uint32_t *row = out + (size_t)y * (size_t)dw;
         for (int x = 0; x < dw; x++) {
             double sx = ox + x / scale;
             int x0 = (int)floor(sx);
@@ -474,10 +538,10 @@ static void ln_ensure_wp(double sc) {
             if (x0 < 0) { x0 = 0; fx = 0; }
             if (x0 >= iw - 1) { x0 = iw - 1; fx = 0; }
             int x1 = (x0 + 1 < iw) ? x0 + 1 : x0;
-            const unsigned char *p00 = px + (y0 * iw + x0) * 4;
-            const unsigned char *p10 = px + (y0 * iw + x1) * 4;
-            const unsigned char *p01 = px + (y1 * iw + x0) * 4;
-            const unsigned char *p11 = px + (y1 * iw + x1) * 4;
+            const unsigned char *p00 = px + ((size_t)y0 * iw + x0) * 4;
+            const unsigned char *p10 = px + ((size_t)y0 * iw + x1) * 4;
+            const unsigned char *p01 = px + ((size_t)y1 * iw + x0) * 4;
+            const unsigned char *p11 = px + ((size_t)y1 * iw + x1) * 4;
             unsigned rgb[3];
             for (int c = 0; c < 3; c++) {
                 double top = p00[c] + (p10[c] - p00[c]) * fx;
@@ -485,14 +549,117 @@ static void ln_ensure_wp(double sc) {
                 rgb[c] = (unsigned)(top + (bot - top) * fy + 0.5);
                 if (rgb[c] > 255) rgb[c] = 255;
             }
-            /* Cairo ARGB32 little-endian: B, G, R, A */
             row[x] = (0xFFu << 24) | (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
         }
     }
     stbi_image_free(px);
+    ln_wp_save_cache(path, dw, dh, out);
+    return out;
+}
+
+static void *ln_wp_loader_main(void *arg) {
+    LnWpJob *job = arg;
+    uint32_t *out = ln_wp_decode_resize(job->path, job->dw, job->dh);
+    pthread_mutex_lock(&g_ln_wp_lock);
+    if (out) {
+        free(g_ln_wp_pending_px);
+        g_ln_wp_pending_px = out;
+        g_ln_wp_pending_w = job->dw;
+        g_ln_wp_pending_h = job->dh;
+        g_ln_wp_pending_sc = job->sc;
+        snprintf(g_ln_wp_pending_path, sizeof(g_ln_wp_pending_path), "%s", job->path);
+    }
+    g_ln_wp_loading = false;
+    pthread_mutex_unlock(&g_ln_wp_lock);
+    free(job);
+    return NULL;
+}
+
+static void ln_wp_upload_px(const uint32_t *src, int dw, int dh, double sc, const char *path) {
+    ln_free_wp();
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
+    unsigned char *dst = cairo_image_surface_get_data(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+    for (int y = 0; y < dh; y++)
+        memcpy(dst + y * stride, src + (size_t)y * (size_t)dw, (size_t)dw * sizeof(uint32_t));
     cairo_surface_mark_dirty(surf);
     g_ln_wp_surf = surf;
     g_ln_wp_scale = sc;
+    snprintf(g_ln_wp_loaded_path, sizeof(g_ln_wp_loaded_path), "%s", path);
+}
+
+static void ln_wp_poll_ready(void) {
+    uint32_t *px = NULL;
+    int dw = 0, dh = 0;
+    double sc = 0.0;
+    char path[384] = "";
+    pthread_mutex_lock(&g_ln_wp_lock);
+    if (g_ln_wp_pending_px) {
+        px = g_ln_wp_pending_px;
+        dw = g_ln_wp_pending_w;
+        dh = g_ln_wp_pending_h;
+        sc = g_ln_wp_pending_sc;
+        snprintf(path, sizeof(path), "%s", g_ln_wp_pending_path);
+        g_ln_wp_pending_px = NULL;
+    }
+    pthread_mutex_unlock(&g_ln_wp_lock);
+    if (px) {
+        ln_wp_upload_px(px, dw, dh, sc, path);
+        free(px);
+        g_dirty = true;
+    }
+}
+
+static void ln_ensure_wp(double sc) {
+    if (sc < 1.0) sc = 1.0;
+    char path[384];
+    ln_find_wallpaper_path(path, sizeof(path));
+    if (g_ln_wp_surf && fabs(g_ln_wp_scale - sc) < 0.01 && strcmp(g_ln_wp_loaded_path, path) == 0)
+        return;
+
+    int dw = (int)ceil(g_cfg.ln_left_w * sc);
+    int dh = (int)ceil((g_cfg.ln_body_h - 16.0) * sc);
+    if (dw <= 0 || dh <= 0) return;
+
+    /* Fast path: disk thumbnail cache (< 0.2 ms) or sync render for offline asset generator. */
+    uint32_t *cached = ln_wp_load_cache(path, dw, dh);
+    if (cached) {
+        ln_wp_upload_px(cached, dw, dh, sc, path);
+        free(cached);
+        return;
+    }
+    if (g_ln_wp_override && g_ln_wp_override[0]) {
+        uint32_t *px = ln_wp_decode_resize(path, dw, dh);
+        if (px) {
+            ln_wp_upload_px(px, dw, dh, sc, path);
+            free(px);
+        }
+        return;
+    }
+
+    /* Cold cache miss: decode on background thread so Super+D opens instantly. */
+    ln_free_wp();
+    pthread_mutex_lock(&g_ln_wp_lock);
+    bool skip = g_ln_wp_loading && strcmp(g_ln_wp_loading_path, path) == 0;
+    if (!skip) {
+        LnWpJob *job = malloc(sizeof(*job));
+        if (job) {
+            snprintf(job->path, sizeof(job->path), "%s", path);
+            job->dw = dw; job->dh = dh; job->sc = sc;
+            g_ln_wp_loading = true;
+            snprintf(g_ln_wp_loading_path, sizeof(g_ln_wp_loading_path), "%s", path);
+            pthread_t th;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&th, &attr, ln_wp_loader_main, job) != 0) {
+                g_ln_wp_loading = false;
+                free(job);
+            }
+            pthread_attr_destroy(&attr);
+        }
+    }
+    pthread_mutex_unlock(&g_ln_wp_lock);
 }
 
 static void ln_set_kbd_interactivity(bool exclusive) {
@@ -633,7 +800,6 @@ static void ln_tick_anim(void) {
             if (!g_ln_open && g_ln_prog <= 0.001) {
                 g_ln_prog = 0.0;
                 ln_free_entries();
-                ln_free_wp();
                 wp_free_all();
                 clip_free_surfaces();
             }
@@ -661,6 +827,7 @@ static void ln_tick_anim(void) {
     if (anim_tick(&g_ln_w_anim)) g_dirty = true;
     if (anim_tick(&g_ln_h_anim)) g_dirty = true;
     if (anim_tick(&g_ln_content_a)) g_dirty = true;
+    ln_wp_poll_ready();
 }
 
 static void ln_launch_selected(void) {
@@ -694,6 +861,11 @@ static void ln_switch_mode(int mode) {
     if (mode != 3) clip_free_surfaces();
     g_ln_query[0] = 0;
     ln_load_entries();
+    if (mode < 2) {
+        double sc = g_cfg.force_scale > 0.25 ? g_cfg.force_scale
+                  : (g_frac_scale > 0.0 ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
+        ln_ensure_wp(sc);
+    }
 
     g_ln_w_anim.cur = cur_w;
     g_ln_h_anim.cur = cur_h;

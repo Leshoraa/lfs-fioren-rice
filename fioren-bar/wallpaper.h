@@ -349,8 +349,9 @@ static void wp_save_state(const char *path) {
 
 static void wp_apply_selected(void) {
     if (g_wp_count <= 0 || g_wp_sel < 0 || g_wp_sel >= g_wp_count) return;
+    int sel = g_wp_sel;
     char path[512];
-    snprintf(path, sizeof(path), "%s", g_wp_items[g_wp_sel].path);
+    snprintf(path, sizeof(path), "%s", g_wp_items[sel].path);
     snprintf(g_ipc_wp_path, sizeof(g_ipc_wp_path), "%.383s", path);
     wp_save_state(path);
 
@@ -358,8 +359,18 @@ static void wp_apply_selected(void) {
     snprintf(cmd, sizeof(cmd), "rootimage %s\n", path);
     ipc_send_cmd(cmd);
     ln_free_wp();
-    pal_refresh();
+
+    /* Extract palette from the already-decoded 180x108 thumbnail (sub-ms, zero stbi_load stall). */
+    bool used_thumb = false;
+    pthread_mutex_lock(&g_wp_lock);
+    if (g_wp_items[sel].state == WP_READY && g_wp_items[sel].px) {
+        pal_refresh_from_argb(path, g_wp_items[sel].px, WP_THUMB_W, WP_THUMB_H);
+        used_thumb = true;
+    }
+    pthread_mutex_unlock(&g_wp_lock);
     ln_close();
+    if (!used_thumb)
+        pal_refresh();
 }
 
 static cairo_surface_t *wp_item_surface(int i) {

@@ -181,47 +181,11 @@ static void pal_export_files(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB a
 }
 
 /* Salience-weighted dark palette extraction (mirrors wallust resized/salience/dark). */
-static bool pal_generate_from_image(const char *path, PalRGB *out_bg, PalRGB *out_fg,
-                                    PalRGB *out_c1, PalRGB *out_accent, PalRGB *out_sec,
-                                    PalRGB ansi[16]) {
-    int iw = 0, ih = 0, comp = 0;
-    unsigned char *px = stbi_load(path, &iw, &ih, &comp, 3);
-    if (!px || iw <= 0 || ih <= 0) {
-        if (px) stbi_image_free(px);
-        return false;
-    }
-
+static bool pal_finish_from_bins(double b_wt[24], double b_sin[24], double b_cos[24],
+                                 double b_sat[24], double sat_hist[20], double total_px,
+                                 PalRGB *out_bg, PalRGB *out_fg, PalRGB *out_c1,
+                                 PalRGB *out_accent, PalRGB *out_sec, PalRGB ansi[16]) {
     const int bins = 24;
-    double b_wt[24] = {0}, b_sin[24] = {0}, b_cos[24] = {0}, b_sat[24] = {0};
-    double sat_hist[20] = {0};
-    double total_px = 0.0;
-    int gw = iw < 64 ? iw : 64;
-    int gh = ih < 64 ? ih : 64;
-
-    for (int gy = 0; gy < gh; gy++) {
-        int sy = (int)((long long)gy * ih / gh);
-        for (int gx = 0; gx < gw; gx++) {
-            int sx = (int)((long long)gx * iw / gw);
-            const unsigned char *p = px + ((size_t)sy * (size_t)iw + (size_t)sx) * 3;
-            PalRGB c = { p[0], p[1], p[2] };
-            double h, s, l;
-            pal_rgb_to_hsl(c, &h, &s, &l);
-            total_px += 1.0;
-            int sb = (int)(s * 19.99);
-            if (sb >= 0 && sb < 20) sat_hist[sb] += 1.0;
-            if (l < 0.07 || l > 0.94 || s < 0.06) continue;
-            double clarity = 1.0 - fabs(2.0 * l - 1.0);
-            double w = pow(s, 1.35) * (0.25 + 0.75 * clarity);
-            int bi = (int)(h / (360.0 / bins)) % bins;
-            double rad = h * M_PI / 180.0;
-            b_wt[bi] += w;
-            b_sin[bi] += w * sin(rad);
-            b_cos[bi] += w * cos(rad);
-            b_sat[bi] += w * s;
-        }
-    }
-    stbi_image_free(px);
-
     /* Compute 90th-percentile saturation to keep monochrome wallpapers neutral. */
     double acc = 0.0, sat_p90 = 0.0;
     for (int i = 0; i < 20; i++) {
@@ -307,20 +271,111 @@ static bool pal_generate_from_image(const char *path, PalRGB *out_bg, PalRGB *ou
     return true;
 }
 
-static void pal_refresh(void) {
-    char wp[384] = "";
-    ln_find_wallpaper_path(wp, sizeof(wp));
-    g_pal_watch.cfg_stamp = cfg_stat_path("/etc/progressive/config.py");
-    g_pal_watch.wp_stamp = cfg_stat_path(wp);
-    snprintf(g_pal_watch.wp_path, sizeof(g_pal_watch.wp_path), "%s", wp);
-    g_pal_watch.valid = true;
+static void pal_sample_pixel(PalRGB c, double b_wt[24], double b_sin[24], double b_cos[24],
+                             double b_sat[24], double sat_hist[20], double *total_px) {
+    const int bins = 24;
+    double h, s, l;
+    pal_rgb_to_hsl(c, &h, &s, &l);
+    *total_px += 1.0;
+    int sb = (int)(s * 19.99);
+    if (sb >= 0 && sb < 20) sat_hist[sb] += 1.0;
+    if (l < 0.07 || l > 0.94 || s < 0.06) return;
+    double clarity = 1.0 - fabs(2.0 * l - 1.0);
+    double w = pow(s, 1.35) * (0.25 + 0.75 * clarity);
+    int bi = (int)(h / (360.0 / bins)) % bins;
+    double rad = h * M_PI / 180.0;
+    b_wt[bi] += w;
+    b_sin[bi] += w * sin(rad);
+    b_cos[bi] += w * cos(rad);
+    b_sat[bi] += w * s;
+}
 
-    if (!g_cfg.auto_palette || !wp[0]) return;
+static bool pal_generate_from_argb32(const uint32_t *px, int iw, int ih,
+                                     PalRGB *out_bg, PalRGB *out_fg, PalRGB *out_c1,
+                                     PalRGB *out_accent, PalRGB *out_sec, PalRGB ansi[16]) {
+    if (!px || iw <= 0 || ih <= 0) return false;
+    double b_wt[24] = {0}, b_sin[24] = {0}, b_cos[24] = {0}, b_sat[24] = {0};
+    double sat_hist[20] = {0}, total_px = 0.0;
+    int gw = iw < 64 ? iw : 64;
+    int gh = ih < 64 ? ih : 64;
+    for (int gy = 0; gy < gh; gy++) {
+        int sy = (int)((long long)gy * ih / gh);
+        for (int gx = 0; gx < gw; gx++) {
+            int sx = (int)((long long)gx * iw / gw);
+            uint32_t v = px[(size_t)sy * (size_t)iw + (size_t)sx];
+            PalRGB c = { (uint8_t)((v >> 16) & 0xFFu), (uint8_t)((v >> 8) & 0xFFu), (uint8_t)(v & 0xFFu) };
+            pal_sample_pixel(c, b_wt, b_sin, b_cos, b_sat, sat_hist, &total_px);
+        }
+    }
+    return pal_finish_from_bins(b_wt, b_sin, b_cos, b_sat, sat_hist, total_px,
+                                out_bg, out_fg, out_c1, out_accent, out_sec, ansi);
+}
 
-    PalRGB bg, fg, c1, accent, sec, ansi[16];
-    if (!pal_generate_from_image(wp, &bg, &fg, &c1, &accent, &sec, ansi))
-        return;
+static bool pal_generate_from_image(const char *path, PalRGB *out_bg, PalRGB *out_fg,
+                                    PalRGB *out_c1, PalRGB *out_accent, PalRGB *out_sec,
+                                    PalRGB ansi[16]) {
+    int iw = 0, ih = 0, comp = 0;
+    unsigned char *px = stbi_load(path, &iw, &ih, &comp, 3);
+    if (!px || iw <= 0 || ih <= 0) {
+        if (px) stbi_image_free(px);
+        return false;
+    }
+    double b_wt[24] = {0}, b_sin[24] = {0}, b_cos[24] = {0}, b_sat[24] = {0};
+    double sat_hist[20] = {0}, total_px = 0.0;
+    int gw = iw < 64 ? iw : 64;
+    int gh = ih < 64 ? ih : 64;
+    for (int gy = 0; gy < gh; gy++) {
+        int sy = (int)((long long)gy * ih / gh);
+        for (int gx = 0; gx < gw; gx++) {
+            int sx = (int)((long long)gx * iw / gw);
+            const unsigned char *p = px + ((size_t)sy * (size_t)iw + (size_t)sx) * 3;
+            PalRGB c = { p[0], p[1], p[2] };
+            pal_sample_pixel(c, b_wt, b_sin, b_cos, b_sat, sat_hist, &total_px);
+        }
+    }
+    stbi_image_free(px);
+    return pal_finish_from_bins(b_wt, b_sin, b_cos, b_sat, sat_hist, total_px,
+                                out_bg, out_fg, out_c1, out_accent, out_sec, ansi);
+}
 
+static uint64_t pal_fnv1a(const char *s) {
+    uint64_t h = 14695981039346656037ull;
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static uint32_t *pal_try_load_wp_thumb(const char *img_path, int *out_w, int *out_h) {
+    struct stat st;
+    if (stat(img_path, &st) != 0) return NULL;
+    char cp[256];
+    snprintf(cp, sizeof(cp), "/tmp/fioren-wall-thumbs/%016llx.raw",
+             (unsigned long long)pal_fnv1a(img_path));
+    FILE *f = fopen(cp, "rb");
+    if (!f) return NULL;
+    struct { uint32_t magic, w, h; int64_t fsize, fmtime; } hdr;
+    uint32_t *px = NULL;
+    if (fread(&hdr, sizeof(hdr), 1, f) == 1 &&
+        hdr.magic == 0x46575431u &&
+        hdr.w > 0 && hdr.w <= 512 && hdr.h > 0 && hdr.h <= 512 &&
+        hdr.fsize == (int64_t)st.st_size && hdr.fmtime == (int64_t)st.st_mtime) {
+        size_t npx = (size_t)hdr.w * (size_t)hdr.h;
+        px = malloc(npx * sizeof(uint32_t));
+        if (px && fread(px, sizeof(uint32_t), npx, f) == npx) {
+            *out_w = (int)hdr.w;
+            *out_h = (int)hdr.h;
+        } else {
+            free(px);
+            px = NULL;
+        }
+    }
+    fclose(f);
+    return px;
+}
+
+static void pal_commit(PalRGB bg, PalRGB fg, PalRGB c1, PalRGB accent, PalRGB sec, const PalRGB ansi[16]) {
     g_cfg.bg = pal_to_color(bg);
     g_cfg.fg = pal_to_color(fg);
     g_cfg.color0 = pal_to_color(bg);
@@ -329,6 +384,40 @@ static void pal_refresh(void) {
     g_cfg.secondary = pal_to_color(sec);
     cfg_sync_palette();
     pal_export_files(bg, fg, accent, ansi);
+}
+
+static void pal_refresh_from_argb(const char *wp, const uint32_t *argb, int w, int h) {
+    g_pal_watch.cfg_stamp = cfg_stat_path("/etc/progressive/config.py");
+    g_pal_watch.wp_stamp = cfg_stat_path(wp);
+    snprintf(g_pal_watch.wp_path, sizeof(g_pal_watch.wp_path), "%.383s", wp);
+    g_pal_watch.valid = true;
+
+    if (!g_cfg.auto_palette || !argb || w <= 0 || h <= 0) return;
+    PalRGB bg, fg, c1, accent, sec, ansi[16];
+    if (pal_generate_from_argb32(argb, w, h, &bg, &fg, &c1, &accent, &sec, ansi))
+        pal_commit(bg, fg, c1, accent, sec, ansi);
+}
+
+static void pal_refresh(void) {
+    char wp[384] = "";
+    ln_find_wallpaper_path(wp, sizeof(wp));
+    g_pal_watch.cfg_stamp = cfg_stat_path("/etc/progressive/config.py");
+    g_pal_watch.wp_stamp = cfg_stat_path(wp);
+    snprintf(g_pal_watch.wp_path, sizeof(g_pal_watch.wp_path), "%.383s", wp);
+    g_pal_watch.valid = true;
+
+    if (!g_cfg.auto_palette || !wp[0]) return;
+
+    PalRGB bg, fg, c1, accent, sec, ansi[16];
+    int tw = 0, th = 0;
+    uint32_t *tpx = pal_try_load_wp_thumb(wp, &tw, &th);
+    if (tpx) {
+        bool ok = pal_generate_from_argb32(tpx, tw, th, &bg, &fg, &c1, &accent, &sec, ansi);
+        free(tpx);
+        if (ok) { pal_commit(bg, fg, c1, accent, sec, ansi); return; }
+    }
+    if (pal_generate_from_image(wp, &bg, &fg, &c1, &accent, &sec, ansi))
+        pal_commit(bg, fg, c1, accent, sec, ansi);
 }
 
 static bool pal_sources_changed(void) {

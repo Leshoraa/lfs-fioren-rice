@@ -937,18 +937,29 @@ static void clip_open_preview(void) {
             int iw = 0, ih = 0, comp = 0;
             unsigned char *rgba = stbi_load_from_memory(raw, (int)sz, &iw, &ih, &comp, 4);
             if (rgba && iw > 0 && ih > 0) {
-                cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, iw, ih);
+                /* Cap preview surface to 1280px so 4K/8K clipboard images don't stall or eat ~90 MB. */
+                int dw = iw, dh = ih;
+                const int max_dim = 1280;
+                if (dw > max_dim || dh > max_dim) {
+                    if (dw >= dh) { dh = (int)((long long)dh * max_dim / dw); dw = max_dim; }
+                    else          { dw = (int)((long long)dw * max_dim / dh); dh = max_dim; }
+                    if (dw < 1) dw = 1;
+                    if (dh < 1) dh = 1;
+                }
+                cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
                 unsigned char *dst = cairo_image_surface_get_data(s);
                 int st = cairo_image_surface_get_stride(s);
-                for (int y = 0; y < ih; y++) {
+                for (int y = 0; y < dh; y++) {
+                    int sy = (int)((long long)y * ih / dh);
                     uint32_t *row = (uint32_t *)(dst + y * st);
-                    for (int x = 0; x < iw; x++) {
-                        const unsigned char *p = rgba + ((size_t)y * iw + x) * 4;
-                        double af = p[3] / 255.0;
-                        unsigned r = (unsigned)(p[0] * af + 0.5);
-                        unsigned g = (unsigned)(p[1] * af + 0.5);
-                        unsigned b = (unsigned)(p[2] * af + 0.5);
-                        row[x] = ((uint32_t)p[3] << 24) | (r << 16) | (g << 8) | b;
+                    for (int x = 0; x < dw; x++) {
+                        int sx = (int)((long long)x * iw / dw);
+                        const unsigned char *p = rgba + ((size_t)sy * iw + sx) * 4;
+                        unsigned a = p[3];
+                        unsigned r = (p[0] * a + 127u) / 255u;
+                        unsigned g = (p[1] * a + 127u) / 255u;
+                        unsigned b = (p[2] * a + 127u) / 255u;
+                        row[x] = (a << 24) | (r << 16) | (g << 8) | b;
                     }
                 }
                 cairo_surface_mark_dirty(s);
