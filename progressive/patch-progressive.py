@@ -259,6 +259,130 @@ def main():
         ),
     ])
 
+    # 4b. ipc.h/ipc.c: defer client free when ipc_broadcast fails inside ipc_client_read
+    patch_file(root, "src/ipc/ipc.h", [
+        (
+            "\tbool overflow;             /* discarding an over-long line */\n"
+            "\tvoid *src;                 /* owned by the compositor (event source) */",
+            "\tbool overflow;             /* discarding an over-long line */\n"
+            "\tbool in_read;              /* inside ipc_client_read(); defer close */\n"
+            "\tbool dead;                 /* broadcast failed while in_read */\n"
+            "\tvoid *src;                 /* owned by the compositor (event source) */"
+        ),
+    ])
+
+    patch_file(root, "src/ipc/ipc.c", [
+        (
+            "\ts->out[0] = 0;\n"
+            "\ts->handle(s->ud, p, s->out, sizeof(s->out));\n"
+            "\tif (!s->out[0])\n"
+            "\t\tsnprintf(s->out, sizeof(s->out), \"{\\\"ok\\\":false,\\\"error\\\":\\\"no response\\\"}\");\n"
+            "\treturn reply(c, s->out);",
+            "\ts->out[0] = 0;\n"
+            "\ts->handle(s->ud, p, s->out, sizeof(s->out));\n"
+            "\tif (c->dead)\n"
+            "\t\treturn false;\n"
+            "\tif (!s->out[0])\n"
+            "\t\tsnprintf(s->out, sizeof(s->out), \"{\\\"ok\\\":false,\\\"error\\\":\\\"no response\\\"}\");\n"
+            "\treturn reply(c, s->out);"
+        ),
+        (
+            "bool\nipc_client_read(IpcServer *s, IpcClient *c)\n{\n"
+            "\tfor (;;) {\n"
+            "\t\tssize_t n = recv(c->fd, c->buf + c->len, sizeof(c->buf) - 1 - c->len, MSG_DONTWAIT);\n"
+            "\t\tchar *nl;\n\n"
+            "\t\tif (n == 0)\n"
+            "\t\t\treturn false;\n"
+            "\t\tif (n < 0)\n"
+            "\t\t\treturn errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;\n"
+            "\t\tc->len += (size_t)n;\n"
+            "\t\tc->buf[c->len] = 0;\n"
+            "\t\twhile ((nl = memchr(c->buf, '\\n', c->len))) {\n"
+            "\t\t\tsize_t linelen = (size_t)(nl - c->buf);\n"
+            "\t\t\t*nl = 0;\n"
+            "\t\t\tif (c->overflow)\n"
+            "\t\t\t\tc->overflow = false;  /* tail of an over-long line: ignore */\n"
+            "\t\t\telse if (linelen > 0 && !run_line(s, c, c->buf))\n"
+            "\t\t\t\treturn false;\n"
+            "\t\t\tc->len -= linelen + 1;\n"
+            "\t\t\tmemmove(c->buf, nl + 1, c->len);\n"
+            "\t\t\tc->buf[c->len] = 0;\n"
+            "\t\t}\n"
+            "\t\tif (c->len >= sizeof(c->buf) - 1) {\n"
+            "\t\t\tc->len = 0;\n"
+            "\t\t\tc->overflow = true;\n"
+            "\t\t\tif (!reply(c, \"{\\\"ok\\\":false,\\\"error\\\":\\\"line too long\\\"}\"))\n"
+            "\t\t\t\treturn false;\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}",
+            "bool\nipc_client_read(IpcServer *s, IpcClient *c)\n{\n"
+            "\tc->in_read = true;\n"
+            "\tfor (;;) {\n"
+            "\t\tssize_t n = recv(c->fd, c->buf + c->len, sizeof(c->buf) - 1 - c->len, MSG_DONTWAIT);\n"
+            "\t\tchar *nl;\n\n"
+            "\t\tif (n == 0) {\n"
+            "\t\t\tc->in_read = false;\n"
+            "\t\t\treturn false;\n"
+            "\t\t}\n"
+            "\t\tif (n < 0) {\n"
+            "\t\t\tc->in_read = false;\n"
+            "\t\t\treturn !c->dead && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);\n"
+            "\t\t}\n"
+            "\t\tc->len += (size_t)n;\n"
+            "\t\tc->buf[c->len] = 0;\n"
+            "\t\twhile ((nl = memchr(c->buf, '\\n', c->len))) {\n"
+            "\t\t\tsize_t linelen = (size_t)(nl - c->buf);\n"
+            "\t\t\t*nl = 0;\n"
+            "\t\t\tif (c->overflow)\n"
+            "\t\t\t\tc->overflow = false;  /* tail of an over-long line: ignore */\n"
+            "\t\t\telse if (linelen > 0 && (!run_line(s, c, c->buf) || c->dead)) {\n"
+            "\t\t\t\tc->in_read = false;\n"
+            "\t\t\t\treturn false;\n"
+            "\t\t\t}\n"
+            "\t\t\tc->len -= linelen + 1;\n"
+            "\t\t\tmemmove(c->buf, nl + 1, c->len);\n"
+            "\t\t\tc->buf[c->len] = 0;\n"
+            "\t\t}\n"
+            "\t\tif (c->len >= sizeof(c->buf) - 1) {\n"
+            "\t\t\tc->len = 0;\n"
+            "\t\t\tc->overflow = true;\n"
+            "\t\t\tif (!reply(c, \"{\\\"ok\\\":false,\\\"error\\\":\\\"line too long\\\"}\")) {\n"
+            "\t\t\t\tc->in_read = false;\n"
+            "\t\t\t\treturn false;\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}"
+        ),
+        (
+            "\tfor (i = 0; i < IPC_MAX_CLIENTS; i++) {\n"
+            "\t\tIpcClient *c = s->clients[i];\n"
+            "\t\tif (!c || !(c->topics & topic))\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (!reply(c, json)) {\n"
+            "\t\t\tif (drop)\n"
+            "\t\t\t\tdrop(c);\n"
+            "\t\t\tipc_client_close(s, c);\n"
+            "\t\t}\n"
+            "\t}",
+            "\tfor (i = 0; i < IPC_MAX_CLIENTS; i++) {\n"
+            "\t\tIpcClient *c = s->clients[i];\n"
+            "\t\tif (!c || c->dead || !(c->topics & topic))\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (!reply(c, json)) {\n"
+            "\t\t\tif (c->in_read) {\n"
+            "\t\t\t\tc->dead = true;\n"
+            "\t\t\t\tcontinue;\n"
+            "\t\t\t}\n"
+            "\t\t\tif (drop)\n"
+            "\t\t\t\tdrop(c);\n"
+            "\t\t\tipc_client_close(s, c);\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+    ])
+
     # 5. progressive.c:
     #    - forward declare grab_check_mods() BEFORE #include "input/keyboard.h"!
     #    - define helpers RIGHT BEFORE run_action() (AFTER action_detach, planetary_apply, next_client)!
