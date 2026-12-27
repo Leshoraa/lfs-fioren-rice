@@ -1,14 +1,7 @@
 #!/usr/bin/env bash
-# End-to-end installer for lfs-fioren-rice (zero dotfiles under /home/<user>).
-# Usage:
-#   sudo ./install.sh /dev/sdXN [flags]
-# Flags:
-#   --with-doas          Build and install OpenDoas v6.8.2 (shadow + timestamp, no PAM)
-#   --with-nix           Install Nix 2.36.1 single-user + tuned /etc/nix/nix.conf
-#   --skip-progressive   Skip cloning/patching/building nszmak35/progressive
-#   --skip-underterm     Skip cloning/building tarilka0gg/underterm
-#   --user <name>        Target LFS username for Nix ownership (default: fioren)
-#   --all-walls          Accepted as no-op (all bundled wallpapers always install)
+# Installer for lfs-fioren-rice.
+# Default installs natively inside a booted LFS system (writes to /).
+# Automatically falls back to flake.nix (--via-nix) when BLFS Wayland libraries are absent.
 set -euo pipefail
 
 PROGRESSIVE_REPO="https://github.com/nszmak35/progressive.git"
@@ -16,42 +9,95 @@ PROGRESSIVE_REF="85ff702"
 UNDERTERM_REPO="https://github.com/tarilka0gg/underterm.git"
 UNDERTERM_REF="5e32030"
 
-if [ "$(id -u)" -ne 0 ]; then
-    echo "Run as root: sudo $0 <dev-root-lfs> [flags]" >&2
-    exit 1
-fi
+usage() {
+    cat <<EOF
+Usage:
+  Inside LFS (default):
+    doas $0 [flags]
+    su -c '$0 --with-doas --with-apps --user fioren'
 
-DEV="${1:-}"
-if [ -z "$DEV" ] || [ ! -b "$DEV" ]; then
-    echo "Usage: sudo $0 /dev/sdXN [--with-doas] [--with-nix] [--skip-progressive] [--skip-underterm] [--user <name>]" >&2
-    exit 1
-fi
-shift
+  From another host OS (mount + chroot):
+    sudo $0 --host /dev/nvme0n1pX [flags]
 
+Flags:
+  --host <dev>         Mount LFS root partition <dev> and install via chroot
+  --via-nix            Force flake.nix desktop stack (auto-enabled on pure LFS without BLFS)
+  --native-only        Fail if BLFS dev libraries are missing instead of falling back to Nix
+  --with-doas          Build and install OpenDoas v6.8.2 (shadow + timestamp, no PAM)
+  --with-nix           Install Nix 2.36.1 single-user + /etc/nix/nix.conf
+  --with-apps          Install Nix runtime tools & desktop apps for --user
+  --skip-progressive   Skip building nszmak35/progressive (native mode)
+  --skip-underterm     Skip building tarilka0gg/underterm (native mode)
+  --skip-rec           Skip building fioren-rec (native mode)
+  --user <name>        Target LFS username (default: DOAS_USER/SUDO_USER or fioren)
+EOF
+}
+
+HOST_MODE=0
+DEV=""
+VIA_NIX=0
+NATIVE_ONLY=0
 WITH_DOAS=0
 WITH_NIX=0
+WITH_APPS=0
 SKIP_PG=0
 SKIP_UT=0
-TARGET_USER="fioren"
+SKIP_REC=0
+TARGET_USER="${DOAS_USER:-${SUDO_USER:-fioren}}"
+[ "$TARGET_USER" = "root" ] && TARGET_USER="fioren"
+
 while [ $# -gt 0 ]; do
     case "$1" in
+        --host)
+            shift
+            DEV="${1:-}"
+            [ -n "$DEV" ] && [ -b "$DEV" ] || { echo "ERROR: --host requires a valid block device (e.g. /dev/nvme0n1p2)" >&2; exit 1; }
+            HOST_MODE=1
+            ;;
+        --via-nix)          VIA_NIX=1 ;;
+        --native-only)      NATIVE_ONLY=1 ;;
         --with-doas)        WITH_DOAS=1 ;;
         --with-nix)         WITH_NIX=1 ;;
+        --with-apps)        WITH_APPS=1 ;;
         --skip-progressive) SKIP_PG=1 ;;
         --skip-underterm)   SKIP_UT=1 ;;
+        --skip-rec)         SKIP_REC=1 ;;
         --all-walls)        ;;
         --user)
             shift
             TARGET_USER="${1:-}"
             [ -n "$TARGET_USER" ] || { echo "ERROR: --user requires a username" >&2; exit 1; }
             ;;
-        *) echo "Unknown flag: $1" >&2; exit 1 ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        /dev/*)
+            [ -b "$1" ] || { echo "ERROR: not a block device: $1" >&2; exit 1; }
+            DEV="$1"
+            HOST_MODE=1
+            ;;
+        *)
+            echo "Unknown flag: $1" >&2
+            usage >&2
+            exit 1
+            ;;
     esac
     shift
 done
 
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run as root (doas $0 ... or su -c '$0 ...' or sudo $0 --host /dev/sdXN ...)" >&2
+    exit 1
+fi
+
 REPO="$(cd "$(dirname "$0")" && pwd)"
-TARGET="/mnt/lfs-install"
+if [ "$HOST_MODE" -eq 1 ]; then
+    TARGET="/mnt/lfs-install"
+else
+    TARGET=""
+fi
+
 PG_WORK="$TARGET/tmp/progressive-build"
 UT_WORK="$TARGET/tmp/underterm-build"
 BAR_WORK="$TARGET/tmp/fioren-bar-build"
@@ -59,8 +105,28 @@ FM_WORK="$TARGET/tmp/fioren-fm-build"
 REC_WORK="$TARGET/tmp/fioren-rec-build"
 DOAS_WORK="$TARGET/tmp/opendoas-build"
 NIX_WORK="$TARGET/tmp/nix-install"
+FLAKE_WORK="$TARGET/tmp/fioren-flake"
 RES_BAK=""
 DID_MOUNT=0
+
+run_in_target() {
+    if [ "$HOST_MODE" -eq 1 ]; then
+        chroot "$TARGET" "$@"
+    else
+        "$@"
+    fi
+}
+
+ensure_target_dns() {
+    if [ "$HOST_MODE" -eq 1 ] && [ -z "$RES_BAK" ]; then
+        if [ -e "$TARGET/etc/resolv.conf" ] || [ -L "$TARGET/etc/resolv.conf" ]; then
+            RES_BAK="$(mktemp)"
+            cp -a "$TARGET/etc/resolv.conf" "$RES_BAK"
+        fi
+        rm -f "$TARGET/etc/resolv.conf"
+        cp -L /etc/resolv.conf "$TARGET/etc/resolv.conf"
+    fi
+}
 
 cleanup() {
     set +e
@@ -71,45 +137,40 @@ cleanup() {
         fi
         rm -f "$RES_BAK"
     fi
-    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK"
-    for d in dev/pts dev sys proc; do
-        mountpoint -q "$TARGET/$d" && umount "$TARGET/$d"
-    done
-    if [ "$DID_MOUNT" -eq 1 ] && mountpoint -q "$TARGET"; then
-        sync
-        umount "$TARGET"
+    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK" "$FLAKE_WORK"
+    if [ "$HOST_MODE" -eq 1 ]; then
+        for d in dev/pts dev sys proc; do
+            mountpoint -q "$TARGET/$d" && umount "$TARGET/$d"
+        done
+        if [ "$DID_MOUNT" -eq 1 ] && mountpoint -q "$TARGET"; then
+            sync
+            umount "$TARGET"
+        fi
+        rmdir "$TARGET" 2>/dev/null || true
     fi
-    rmdir "$TARGET" 2>/dev/null || true
 }
 trap cleanup EXIT
 
-if mountpoint -q "$TARGET"; then
-    echo "ERROR: $TARGET is already mounted." >&2
-    exit 1
+if [ "$HOST_MODE" -eq 1 ]; then
+    if mountpoint -q "$TARGET"; then
+        echo "ERROR: $TARGET is already mounted." >&2
+        exit 1
+    fi
+    mkdir -p "$TARGET"
+    mount "$DEV" "$TARGET"
+    DID_MOUNT=1
+    mount --bind /proc "$TARGET/proc"
+    mount --bind /sys "$TARGET/sys"
+    mount --bind /dev "$TARGET/dev"
+    mount --bind /dev/pts "$TARGET/dev/pts"
+    echo "[mode] Host chroot install -> $DEV ($TARGET)"
+else
+    echo "[mode] Live LFS install -> / (user: $TARGET_USER)"
 fi
 
-for hcmd in python3; do
-    command -v "$hcmd" >/dev/null 2>&1 || { echo "ERROR: host missing $hcmd" >&2; exit 1; }
-done
-if [ "$SKIP_PG" -eq 0 ] || [ "$SKIP_UT" -eq 0 ]; then
-    command -v git >/dev/null 2>&1 || { echo "ERROR: host missing git (needed to fetch progressive/underterm)" >&2; exit 1; }
-fi
-if [ "$WITH_DOAS" -eq 1 ] || [ "$WITH_NIX" -eq 1 ]; then
-    command -v curl >/dev/null 2>&1 || { echo "ERROR: host missing curl (needed for --with-doas/--with-nix)" >&2; exit 1; }
-fi
-
-mkdir -p "$TARGET"
-mount "$DEV" "$TARGET"
-DID_MOUNT=1
-
-mount --bind /proc "$TARGET/proc"
-mount --bind /sys "$TARGET/sys"
-mount --bind /dev "$TARGET/dev"
-mount --bind /dev/pts "$TARGET/dev/pts"
-
-# 1. Pre-flight check inside LFS chroot
-echo "=== [1/8] Checking LFS prerequisites ==="
-SKIP_PG="$SKIP_PG" SKIP_UT="$SKIP_UT" chroot "$TARGET" /bin/sh -eu -c '
+# Detect whether native BLFS build dependencies are present; fall back to flake.nix on pure LFS.
+echo "[1/8] Checking target prerequisites"
+MISSING_NATIVE="$(SKIP_PG="$SKIP_PG" SKIP_UT="$SKIP_UT" run_in_target /bin/sh -c '
 missing=""
 req_bins="cc make pkg-config wayland-scanner"
 [ "${SKIP_PG:-0}" -eq 0 ] && req_bins="$req_bins python3"
@@ -117,33 +178,54 @@ req_bins="cc make pkg-config wayland-scanner"
 for b in $req_bins; do
     command -v "$b" >/dev/null 2>&1 || missing="$missing bin:$b"
 done
-
 req_pkgs="wayland-client cairo pangocairo pango gobject-2.0 gio-2.0 alsa xkbcommon zlib libpng16"
 [ "${SKIP_PG:-0}" -eq 0 ] && req_pkgs="$req_pkgs wlroots-0.20 scenefx-0.5 wayland-server libinput pixman-1 libdrm"
 [ "${SKIP_UT:-0}" -eq 0 ] && req_pkgs="$req_pkgs wayland-cursor pixman-1 fontconfig freetype2 harfbuzz libpng zlib"
 for p in $req_pkgs; do
     pkg-config --exists "$p" 2>/dev/null || missing="$missing pkg:$p"
 done
+echo "$missing"
+' || true)"
 
-if [ -n "$missing" ]; then
-    echo "ERROR: missing required LFS packages:$missing" >&2
-    echo "Install them inside LFS (or see README.md Prerequisites) and re-run." >&2
-    exit 1
+if [ "$VIA_NIX" -eq 0 ] && [ -n "$MISSING_NATIVE" ]; then
+    if [ "$NATIVE_ONLY" -eq 1 ]; then
+        echo "ERROR: missing required BLFS packages:$MISSING_NATIVE" >&2
+        echo "Install them inside LFS or drop --native-only to use the automatic flake.nix stack." >&2
+        exit 1
+    fi
+    echo "Pure LFS / missing BLFS libraries detected ($MISSING_NATIVE)."
+    echo "Switching to flake.nix desktop bundle (--via-nix)."
+    VIA_NIX=1
 fi
 
-opt_miss=""
-for o in seatd dbus-run-session playerctl cava pipewire wireplumber pipewire-pulse notify-send grim slurp wl-copy iw wpa_supplicant dhcpcd; do
-    command -v "$o" >/dev/null 2>&1 || opt_miss="$opt_miss $o"
-done
-[ -n "$opt_miss" ] && echo "WARN: optional runtime tools not found:$opt_miss"
-echo "PREREQ_OK"
-'
+if [ "$VIA_NIX" -eq 1 ]; then
+    if ! run_in_target /bin/sh -c "test -x /home/$TARGET_USER/.nix-profile/bin/nix || command -v nix >/dev/null 2>&1"; then
+        WITH_NIX=1
+    fi
+else
+    for hcmd in python3; do
+        command -v "$hcmd" >/dev/null 2>&1 || { echo "ERROR: missing $hcmd" >&2; exit 1; }
+    done
+    if [ "$SKIP_PG" -eq 0 ] || [ "$SKIP_UT" -eq 0 ]; then
+        command -v git >/dev/null 2>&1 || { echo "ERROR: missing git (needed to fetch progressive/underterm)" >&2; exit 1; }
+    fi
+    if [ "$SKIP_REC" -eq 0 ]; then
+        if ! run_in_target /bin/sh -c 'for p in libavformat libavcodec libavutil libswscale libswresample libpipewire-0.3; do pkg-config --exists "$p" 2>/dev/null || exit 1; done'; then
+            echo "WARN: ffmpeg/libpipewire dev packages missing; skipping native fioren-rec build"
+            SKIP_REC=1
+        fi
+    fi
+fi
 
-# 2. System-wide /etc & /usr/local (zero dotfiles under /home/<user>)
-echo "=== [2/8] Installing /etc configs & /usr/local helpers ==="
+if [ "$WITH_DOAS" -eq 1 ] || [ "$WITH_NIX" -eq 1 ]; then
+    command -v curl >/dev/null 2>&1 || { echo "ERROR: missing curl (needed for --with-doas/--with-nix)" >&2; exit 1; }
+fi
+
+echo "[2/8] Installing /etc configs & /usr/local helpers"
 install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d" \
     "$TARGET/etc/udev/rules.d" "$TARGET/etc/fioren-bar" "$TARGET/etc/progressive" \
     "$TARGET/etc/underterm" "$TARGET/etc/fioren-fm" "$TARGET/etc/gtk-3.0" \
+    "$TARGET/etc/fonts" "$TARGET/etc/fioren-templates" \
     "$TARGET/etc/wireplumber/wireplumber.conf.d" \
     "$TARGET/etc/pipewire/pipewire.conf.d" \
     "$TARGET/etc/pipewire/client.conf.d" \
@@ -151,6 +233,8 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
     "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-rec"
 
+install -m 644 "$REPO/etc/asound.conf"                  "$TARGET/etc/asound.conf"
+install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local.conf"
 install -m 644 "$REPO/etc/fioren-bar/config.conf"       "$TARGET/etc/fioren-bar/config.conf"
 install -m 644 "$REPO/etc/fioren-fm/config.conf"        "$TARGET/etc/fioren-fm/config.conf"
 install -m 644 "$REPO/etc/gtk-3.0/settings.ini"         "$TARGET/etc/gtk-3.0/settings.ini"
@@ -164,12 +248,15 @@ install -m 644 "$REPO/etc/profile.d/zz-auto-progressive.sh" "$TARGET/etc/profile
 install -m 644 "$REPO/etc/wireplumber/wireplumber.conf.d/50-minimal.conf" "$TARGET/etc/wireplumber/wireplumber.conf.d/50-minimal.conf"
 install -m 644 "$REPO/etc/pipewire/pipewire.conf.d/50-minimal.conf"       "$TARGET/etc/pipewire/pipewire.conf.d/50-minimal.conf"
 install -m 644 "$REPO/etc/pipewire/client.conf.d/50-minimal.conf"         "$TARGET/etc/pipewire/client.conf.d/50-minimal.conf"
+install -m 644 "$REPO/etc/fioren-templates/btop.conf"             "$TARGET/etc/fioren-templates/btop.conf"
+install -m 644 "$REPO/etc/fioren-templates/vscodium-settings.json" "$TARGET/etc/fioren-templates/vscodium-settings.json"
 install -m 644 "$REPO/etc/nix/nix.conf"                 "$TARGET/etc/nix/nix.conf"
 install -m 755 "$REPO/etc/local.d/vivobook-sysfs.start" "$TARGET/etc/local.d/vivobook-sysfs.start"
 install -m 644 "$REPO/etc/udev/rules.d/50-amd-epp.rules"   "$TARGET/etc/udev/rules.d/50-amd-epp.rules"
 install -m 644 "$REPO/etc/udev/rules.d/90-backlight.rules" "$TARGET/etc/udev/rules.d/90-backlight.rules"
 install -m 644 "$REPO/etc/udev/rules.d/92-bluetooth-rfkill.rules" "$TARGET/etc/udev/rules.d/92-bluetooth-rfkill.rules"
 install -m 644 "$REPO/etc/udev/rules.d/99-battery-charge-threshold.rules" "$TARGET/etc/udev/rules.d/99-battery-charge-threshold.rules"
+install -m 644 "$REPO/progressive/config.py"            "$TARGET/etc/progressive/config.py"
 
 if [ ! -e "$TARGET/etc/fioren-power-profile" ]; then
     echo "balanced" > "$TARGET/etc/fioren-power-profile"
@@ -182,9 +269,16 @@ if [ ! -e "$TARGET/etc/fioren-charge-limit" ]; then
 fi
 for sf in /etc/fioren-power-profile /etc/fioren-wallpaper /etc/fioren-charge-limit /etc/fioren-audio /etc/fioren-brightness /etc/fioren-bluetooth; do
     [ -e "$TARGET$sf" ] || : > "$TARGET$sf"
-    chroot "$TARGET" chgrp video "$sf" 2>/dev/null || true
+    run_in_target chgrp video "$sf" 2>/dev/null || true
     chmod 664 "$TARGET$sf"
 done
+
+if run_in_target id "$TARGET_USER" >/dev/null 2>&1; then
+    for grp in video audio input wheel; do
+        run_in_target getent group "$grp" >/dev/null 2>&1 && \
+            run_in_target usermod -aG "$grp" "$TARGET_USER" 2>/dev/null || true
+    done
+fi
 
 if [ -e "$TARGET/etc/init.d/local" ] && [ -d "$TARGET/etc/runlevels/default" ] && [ ! -e "$TARGET/etc/runlevels/default/local" ]; then
     ln -s /etc/init.d/local "$TARGET/etc/runlevels/default/local"
@@ -195,120 +289,26 @@ install -m 755 "$REPO/bin/fioren-shot"       "$TARGET/usr/local/bin/fioren-shot"
 install -m 755 "$REPO/bin/brightness"        "$TARGET/usr/local/bin/brightness"
 install -m 755 "$REPO/bin/volume"            "$TARGET/usr/local/bin/volume"
 install -m 755 "$REPO/bin/wl-run"            "$TARGET/usr/local/bin/wl-run"
+install -m 755 "$REPO/install-nix-apps.sh"   "$TARGET/usr/local/bin/fioren-nix-apps"
 install -m 755 "$REPO/bin/wifi-tui"          "$TARGET/usr/local/sbin/wifi-tui"
 install -m 755 "$REPO/bin/fioren-suspend"    "$TARGET/usr/local/sbin/fioren-suspend"
 install -m 644 "$REPO/share/applications/wifi-tui.desktop" "$TARGET/usr/share/applications/wifi-tui.desktop"
 install -m 644 "$REPO/share/applications/fioren-fm.desktop" "$TARGET/usr/share/applications/fioren-fm.desktop"
 
-# 3. Fonts & wallpapers
-echo "=== [3/8] Installing font & wallpapers ==="
+echo "[3/8] Installing font & wallpapers"
 install -m 644 "$REPO/fonts/NotoSerif-SemiBoldItalic.ttf" "$TARGET/usr/share/fonts/noto/NotoSerif-SemiBoldItalic.ttf"
 cp -a "$REPO/wallpapers"/. "$TARGET/usr/share/wallpapers/Walls/"
 chown -R root:root "$TARGET/usr/share/wallpapers"
 find "$TARGET/usr/share/wallpapers" -type d -exec chmod 755 {} +
 find "$TARGET/usr/share/wallpapers" -type f -exec chmod 644 {} +
-chroot "$TARGET" /bin/sh -c 'command -v fc-cache >/dev/null && fc-cache -f || true'
 
-# 4. Progressive (nszmak35/progressive @ 85ff702, patched without XWayland)
-if [ "$SKIP_PG" -eq 0 ]; then
-    echo "=== [4/8] Fetching, patching & building Progressive ($PROGRESSIVE_REF) ==="
-    rm -rf "$PG_WORK" "$TARGET/usr/src/progressive"
-    git clone "$PROGRESSIVE_REPO" "$PG_WORK"
-    git -C "$PG_WORK" checkout --detach "$PROGRESSIVE_REF"
-    rm -rf "$PG_WORK/.git"
-    python3 "$REPO/progressive/patch-progressive.py" "$PG_WORK"
-    cp -a "$PG_WORK" "$TARGET/usr/src/progressive"
-    chown -R root:root "$TARGET/usr/src/progressive"
-    chroot "$TARGET" /bin/bash -c '
-    set -euo pipefail
-    cd /tmp/progressive-build
-    make clean && make PREFIX=/usr SYSCONFDIR=/etc XWAYLAND= XLIBS=
-    make PREFIX=/usr SYSCONFDIR=/etc XWAYLAND= XLIBS= install
-    ldd /usr/bin/progressive | grep "not found" || echo "PG_LDD_OK"
-    '
-else
-    echo "=== [4/8] Skipping Progressive build (--skip-progressive) ==="
-fi
-
-if [ -f "$REPO/progressive/config.py" ]; then
-    install -m 644 "$REPO/progressive/config.py" "$TARGET/etc/progressive/config.py"
-elif [ -f "$TARGET/etc/progressive/config.py" ]; then
-    python3 "$REPO/progressive/patch-config.py" "$TARGET/etc/progressive/config.py"
-fi
-
-# 5. underterm (tarilka0gg/underterm @ 5e32030, Wayland-only)
-if [ "$SKIP_UT" -eq 0 ]; then
-    echo "=== [5/8] Fetching & building underterm ($UNDERTERM_REF, Wayland) ==="
-    rm -rf "$UT_WORK" "$TARGET/usr/src/underterm"
-    git clone "$UNDERTERM_REPO" "$UT_WORK"
-    git -C "$UT_WORK" checkout --detach "$UNDERTERM_REF"
-    rm -rf "$UT_WORK/.git"
-    cp -a "$UT_WORK" "$TARGET/usr/src/underterm"
-    chown -R root:root "$TARGET/usr/src/underterm"
-    chroot "$TARGET" /bin/bash -c '
-    set -euo pipefail
-    cd /tmp/underterm-build
-    make clean && make PREFIX=/usr wayland
-    make PREFIX=/usr install
-    ldd /usr/bin/underterm | grep "not found" || echo "UT_LDD_OK"
-    '
-else
-    echo "=== [5/8] Skipping underterm build (--skip-underterm) ==="
-fi
-
-# 6. fioren-bar (bar + C2 launcher + OSD/notifications + palette + Walls + Clip)
-echo "=== [6/8] Building & installing fioren-bar ==="
-rm -rf "$BAR_WORK"
-mkdir -p "$BAR_WORK"
-cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$BAR_WORK/"
-cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$TARGET/usr/src/fioren-bar/"
-chroot "$TARGET" /bin/bash -c '
-set -euo pipefail
-cd /tmp/fioren-bar-build
-make clean && make
-install -m 755 fioren-bar /usr/bin/fioren-bar
-strip --strip-unneeded /usr/bin/fioren-bar 2>/dev/null || true
-ldd /usr/bin/fioren-bar | grep "not found" || echo "BAR_LDD_OK"
-'
-
-# 6b. fioren-fm (native Wayland file manager + zip/tar + image compress + D&D)
-echo "=== [6b/8] Building & installing fioren-fm ==="
-rm -rf "$FM_WORK"
-mkdir -p "$FM_WORK"
-cp -a "$REPO/fioren-fm"/{fioren-fm.c,config.h,fs_ops.h,zip_ops.h,img_ops.h,render.h,stb_image.h,Makefile} "$FM_WORK/"
-cp -a "$REPO/fioren-fm"/{fioren-fm.c,config.h,fs_ops.h,zip_ops.h,img_ops.h,render.h,stb_image.h,Makefile} "$TARGET/usr/src/fioren-fm/"
-chroot "$TARGET" /bin/bash -c '
-set -euo pipefail
-cd /tmp/fioren-fm-build
-make clean && make
-install -m 755 fioren-fm /usr/bin/fioren-fm
-strip --strip-unneeded /usr/bin/fioren-fm 2>/dev/null || true
-ldd /usr/bin/fioren-fm | grep "not found" || echo "FM_LDD_OK"
-'
-
-# 6c. fioren-rec (native C Wayland screen recorder: wlr-screencopy + x264 + PipeWire)
-echo "=== [6c/8] Building & installing fioren-rec ==="
-rm -rf "$REC_WORK"
-mkdir -p "$REC_WORK"
-cp -a "$REPO/fioren-rec"/{fioren-rec.c,Makefile,wlr-screencopy-unstable-v1.xml} "$REC_WORK/"
-cp -a "$REPO/fioren-rec"/{fioren-rec.c,Makefile,wlr-screencopy-unstable-v1.xml} "$TARGET/usr/src/fioren-rec/"
-chroot "$TARGET" /bin/bash -c '
-set -euo pipefail
-cd /tmp/fioren-rec-build
-make clean && make
-install -m 755 fioren-rec /usr/bin/fioren-rec
-strip --strip-unneeded /usr/bin/fioren-rec 2>/dev/null || true
-ldd /usr/bin/fioren-rec | grep "not found" || echo "REC_LDD_OK"
-'
-
-# 7. Optional: OpenDoas v6.8.2 (no PAM)
 if [ "$WITH_DOAS" -eq 1 ]; then
-    echo "=== [7/8] Building & installing OpenDoas v6.8.2 ==="
+    echo "[4/8] Building & installing OpenDoas v6.8.2"
     rm -rf "$DOAS_WORK"
     mkdir -p "$DOAS_WORK"
     curl -fL "https://github.com/Duncaen/OpenDoas/releases/download/v6.8.2/opendoas-6.8.2.tar.xz" -o "$DOAS_WORK/opendoas.tar.xz"
     tar -xJf "$DOAS_WORK/opendoas.tar.xz" -C "$DOAS_WORK"
-    chroot "$TARGET" /bin/bash -c '
+    run_in_target /bin/bash -c '
     set -euo pipefail
     cd /tmp/opendoas-build/opendoas-6.8.2
     ./configure --prefix=/usr --sysconfdir=/etc --with-shadow --with-timestamp
@@ -318,26 +318,20 @@ if [ "$WITH_DOAS" -eq 1 ]; then
     chmod 4755 /usr/bin/doas
     '
     install -o root -g root -m 0400 "$REPO/etc/doas.conf" "$TARGET/etc/doas.conf"
-    chroot "$TARGET" /bin/sh -c 'doas -C /etc/doas.conf && echo "DOAS_OK"'
+    run_in_target /bin/sh -c 'doas -C /etc/doas.conf && echo "DOAS_OK"'
 else
-    echo "=== [7/8] Skipping OpenDoas (pass --with-doas to install) ==="
+    echo "[4/8] Skipping OpenDoas (pass --with-doas to install)"
 fi
 
-# 8. Optional: Nix 2.36.1 single-user
 if [ "$WITH_NIX" -eq 1 ]; then
-    echo "=== [8/8] Installing Nix 2.36.1 (single-user for $TARGET_USER) ==="
-    if ! chroot "$TARGET" id "$TARGET_USER" >/dev/null 2>&1; then
-        echo "ERROR: user '$TARGET_USER' does not exist in $DEV (pass --user <name>)." >&2
+    echo "[5/8] Installing Nix 2.36.1 (single-user for $TARGET_USER)"
+    if ! run_in_target id "$TARGET_USER" >/dev/null 2>&1; then
+        echo "ERROR: user '$TARGET_USER' does not exist (pass --user <name>)." >&2
         exit 1
     fi
-    T_UID="$(chroot "$TARGET" id -u "$TARGET_USER")"
-    T_GID="$(chroot "$TARGET" id -g "$TARGET_USER")"
-    if [ -e "$TARGET/etc/resolv.conf" ] || [ -L "$TARGET/etc/resolv.conf" ]; then
-        RES_BAK="$(mktemp)"
-        cp -a "$TARGET/etc/resolv.conf" "$RES_BAK"
-    fi
-    rm -f "$TARGET/etc/resolv.conf"
-    cp -L /etc/resolv.conf "$TARGET/etc/resolv.conf"
+    T_UID="$(run_in_target id -u "$TARGET_USER")"
+    T_GID="$(run_in_target id -g "$TARGET_USER")"
+    ensure_target_dns
 
     rm -rf "$NIX_WORK"
     mkdir -p "$NIX_WORK/unpack"
@@ -350,7 +344,7 @@ if [ "$WITH_NIX" -eq 1 ]; then
     mkdir -p "$TARGET/nix"
     chown -R "$T_UID:$T_GID" "$TARGET/nix"
 
-    TARGET_USER="$TARGET_USER" chroot "$TARGET" su - "$TARGET_USER" -c '
+    TARGET_USER="$TARGET_USER" run_in_target su - "$TARGET_USER" -c '
     set -eu
     export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
     export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
@@ -361,8 +355,172 @@ if [ "$WITH_NIX" -eq 1 ]; then
     '
     install -m 644 "$REPO/etc/nix/nix.conf" "$TARGET/etc/nix/nix.conf"
 else
-    echo "=== [8/8] Skipping Nix (pass --with-nix to install) ==="
+    echo "[5/8] Skipping Nix installation"
 fi
 
-chroot "$TARGET" /bin/sh -c 'command -v ldconfig >/dev/null && ldconfig || true'
-echo "=== DONE: installed to $DEV ==="
+if [ "$VIA_NIX" -eq 1 ]; then
+    echo "[6/8] Building & installing fioren-desktop via flake.nix (pure LFS / portable mode)"
+    if ! run_in_target id "$TARGET_USER" >/dev/null 2>&1; then
+        echo "ERROR: user '$TARGET_USER' does not exist (pass --user <name>)." >&2
+        exit 1
+    fi
+    ensure_target_dns
+    rm -rf "$FLAKE_WORK"
+    mkdir -p "$FLAKE_WORK"
+    cp -a "$REPO/flake.nix" "$FLAKE_WORK/"
+    [ -f "$REPO/flake.lock" ] && cp -a "$REPO/flake.lock" "$FLAKE_WORK/"
+    cp -a "$REPO/fioren-bar" "$REPO/fioren-fm" "$REPO/fioren-rec" "$REPO/progressive" "$FLAKE_WORK/"
+    chmod -R a+rX "$FLAKE_WORK"
+
+    run_in_target su - "$TARGET_USER" -c '
+    set -eu
+    export PATH="$HOME/.nix-profile/bin:/usr/local/bin:/usr/bin:/bin"
+    export NIX_CONF_DIR=/etc/nix
+    export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    nix profile remove fioren-desktop 2>/dev/null || true
+    nix profile add path:/tmp/fioren-flake#fioren-desktop
+    '
+
+    T_HOME="$(run_in_target sh -c "eval echo ~$TARGET_USER")"
+    if [ -d "$TARGET$T_HOME/.nix-profile/share/fonts" ]; then
+        ln -sfn "$T_HOME/.nix-profile/share/fonts" "$TARGET/usr/share/fonts/nix"
+    fi
+    if [ -x "$TARGET$T_HOME/.nix-profile/bin/seatd" ] && [ ! -x "$TARGET/usr/bin/seatd" ]; then
+        ln -sfn "$T_HOME/.nix-profile/bin/seatd" "$TARGET/usr/local/bin/seatd"
+    fi
+    if [ -x "$TARGET/sbin/openrc-run" ] && [ ! -e "$TARGET/etc/init.d/seatd" ]; then
+        SEATD_BIN="/usr/bin/seatd"
+        [ -x "$TARGET$SEATD_BIN" ] || SEATD_BIN="/usr/local/bin/seatd"
+        cat > "$TARGET/etc/init.d/seatd" <<EOF
+#!/sbin/openrc-run
+
+description="Seat management daemon"
+
+command=$SEATD_BIN
+command_args="-g video"
+command_background=yes
+pidfile="/run/\${RC_SVCNAME}.pid"
+
+depend() {
+  after udev-trigger
+  provide seatd
+}
+EOF
+        chmod 755 "$TARGET/etc/init.d/seatd"
+        if [ -d "$TARGET/etc/runlevels/default" ] && [ ! -e "$TARGET/etc/runlevels/default/seatd" ]; then
+            ln -s /etc/init.d/seatd "$TARGET/etc/runlevels/default/seatd"
+        fi
+        if [ "$HOST_MODE" -eq 0 ] && command -v rc-service >/dev/null 2>&1; then
+            rc-service seatd start 2>/dev/null || true
+        fi
+    fi
+else
+    if [ "$SKIP_PG" -eq 0 ]; then
+        echo "[6a/8] Fetching, patching & building Progressive ($PROGRESSIVE_REF)"
+        rm -rf "$PG_WORK" "$TARGET/usr/src/progressive"
+        git clone "$PROGRESSIVE_REPO" "$PG_WORK"
+        git -C "$PG_WORK" checkout --detach "$PROGRESSIVE_REF"
+        rm -rf "$PG_WORK/.git"
+        python3 "$REPO/progressive/patch-progressive.py" "$PG_WORK"
+        cp -a "$PG_WORK" "$TARGET/usr/src/progressive"
+        chown -R root:root "$TARGET/usr/src/progressive"
+        run_in_target /bin/bash -c '
+        set -euo pipefail
+        cd /tmp/progressive-build
+        make clean && make PREFIX=/usr SYSCONFDIR=/etc XWAYLAND= XLIBS=
+        make PREFIX=/usr SYSCONFDIR=/etc XWAYLAND= XLIBS= install
+        ldd /usr/bin/progressive | grep "not found" || echo "PG_LDD_OK"
+        '
+        install -m 644 "$REPO/progressive/config.py" "$TARGET/etc/progressive/config.py"
+    else
+        echo "[6a/8] Skipping Progressive build (--skip-progressive)"
+    fi
+
+    if [ "$SKIP_UT" -eq 0 ]; then
+        echo "[6b/8] Fetching & building underterm ($UNDERTERM_REF, Wayland)"
+        rm -rf "$UT_WORK" "$TARGET/usr/src/underterm"
+        git clone "$UNDERTERM_REPO" "$UT_WORK"
+        git -C "$UT_WORK" checkout --detach "$UNDERTERM_REF"
+        rm -rf "$UT_WORK/.git"
+        cp -a "$UT_WORK" "$TARGET/usr/src/underterm"
+        chown -R root:root "$TARGET/usr/src/underterm"
+        run_in_target /bin/bash -c '
+        set -euo pipefail
+        cd /tmp/underterm-build
+        make clean && make PREFIX=/usr wayland
+        make PREFIX=/usr install
+        ldd /usr/bin/underterm | grep "not found" || echo "UT_LDD_OK"
+        '
+    else
+        echo "[6b/8] Skipping underterm build (--skip-underterm)"
+    fi
+
+    echo "[6c/8] Building & installing fioren-bar"
+    rm -rf "$BAR_WORK"
+    mkdir -p "$BAR_WORK"
+    cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$BAR_WORK/"
+    cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$TARGET/usr/src/fioren-bar/"
+    run_in_target /bin/bash -c '
+    set -euo pipefail
+    cd /tmp/fioren-bar-build
+    make clean && make
+    install -m 755 fioren-bar /usr/bin/fioren-bar
+    strip --strip-unneeded /usr/bin/fioren-bar 2>/dev/null || true
+    ldd /usr/bin/fioren-bar | grep "not found" || echo "BAR_LDD_OK"
+    '
+
+    echo "[6d/8] Building & installing fioren-fm"
+    rm -rf "$FM_WORK"
+    mkdir -p "$FM_WORK"
+    cp -a "$REPO/fioren-fm"/{fioren-fm.c,config.h,fs_ops.h,zip_ops.h,img_ops.h,render.h,stb_image.h,Makefile} "$FM_WORK/"
+    cp -a "$REPO/fioren-fm"/{fioren-fm.c,config.h,fs_ops.h,zip_ops.h,img_ops.h,render.h,stb_image.h,Makefile} "$TARGET/usr/src/fioren-fm/"
+    run_in_target /bin/bash -c '
+    set -euo pipefail
+    cd /tmp/fioren-fm-build
+    make clean && make
+    install -m 755 fioren-fm /usr/bin/fioren-fm
+    strip --strip-unneeded /usr/bin/fioren-fm 2>/dev/null || true
+    ldd /usr/bin/fioren-fm | grep "not found" || echo "FM_LDD_OK"
+    '
+
+    if [ "$SKIP_REC" -eq 0 ]; then
+        echo "[6e/8] Building & installing fioren-rec"
+        rm -rf "$REC_WORK"
+        mkdir -p "$REC_WORK"
+        cp -a "$REPO/fioren-rec"/{fioren-rec.c,Makefile,wlr-screencopy-unstable-v1.xml} "$REC_WORK/"
+        cp -a "$REPO/fioren-rec"/{fioren-rec.c,Makefile,wlr-screencopy-unstable-v1.xml} "$TARGET/usr/src/fioren-rec/"
+        run_in_target /bin/bash -c '
+        set -euo pipefail
+        cd /tmp/fioren-rec-build
+        make clean && make
+        install -m 755 fioren-rec /usr/bin/fioren-rec
+        strip --strip-unneeded /usr/bin/fioren-rec 2>/dev/null || true
+        ldd /usr/bin/fioren-rec | grep "not found" || echo "REC_LDD_OK"
+        '
+    else
+        echo "[6e/8] Skipping fioren-rec build"
+    fi
+fi
+
+if [ "$WITH_APPS" -eq 1 ]; then
+    echo "[7/8] Installing Nix runtime tools & desktop apps for $TARGET_USER"
+    if ! run_in_target id "$TARGET_USER" >/dev/null 2>&1; then
+        echo "ERROR: user '$TARGET_USER' does not exist (pass --user <name>)." >&2
+        exit 1
+    fi
+    ensure_target_dns
+    run_in_target su - "$TARGET_USER" -c '/usr/local/bin/fioren-nix-apps'
+else
+    echo "[7/8] Skipping extra Nix apps (pass --with-apps or run fioren-nix-apps later)"
+fi
+
+echo "[8/8] Refreshing font & library caches"
+run_in_target /bin/sh -c 'command -v fc-cache >/dev/null && fc-cache -f || true'
+run_in_target /bin/sh -c 'command -v ldconfig >/dev/null && ldconfig || true'
+
+if [ "$HOST_MODE" -eq 1 ]; then
+    echo "DONE: installed to $DEV (mode: $([ "$VIA_NIX" -eq 1 ] && echo flake.nix || echo native))"
+else
+    echo "DONE: installed to / (mode: $([ "$VIA_NIX" -eq 1 ] && echo flake.nix || echo native)) — reboot or run start-progressive"
+fi

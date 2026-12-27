@@ -1,0 +1,63 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1798263493,
+        "narHash": "sha256-Xzd94Vb2UCVgPn2bCJ3LAsga+oRiIb8/d8sUdNqcZNY=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "dc6ea0273c338051f4e9a3cbfc6f6525e1a04aa0",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "progressive-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798056070,
+        "narHash": "sha256-V78W9yP+wOUOKiYFif1K7wicmXOl5ZsXapmjpU6JDcU=",
+        "owner": "nszmak35",
+        "repo": "progressive",
+        "rev": "85ff70237a195a497d9049682f6327c8407fb9bb",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nszmak35",
+        "ref": "85ff702",
+        "repo": "progressive",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "progressive-src": "progressive-src",
+        "underterm-src": "underterm-src"
+      }
+    },
+    "underterm-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798279734,
+        "narHash": "sha256-f+/T70uLg/EZCDAb6X1Hkl/IT1MHK8gCuZLF0Gt/G8s=",
+        "owner": "tarilka0gg",
+        "repo": "underterm",
+        "rev": "5e32030dc522f80ed440836abcba9a84d4e92334",
+        "type": "github"
+      },
+      "original": {
+        "owner": "tarilka0gg",
+        "ref": "5e32030",
+        "repo": "underterm",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

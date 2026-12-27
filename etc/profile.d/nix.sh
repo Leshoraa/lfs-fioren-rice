@@ -17,3 +17,10 @@ if [ -d "$HOME/.nix-profile/share" ]; then
         *) export XDG_DATA_DIRS="$HOME/.nix-profile/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" ;;
     esac
 fi
+
+if [ -d "$HOME/.nix-profile/share/terminfo" ]; then
+    case ":${TERMINFO_DIRS:-/usr/share/terminfo}:" in
+        *":$HOME/.nix-profile/share/terminfo:"*) ;;
+        *) export TERMINFO_DIRS="$HOME/.nix-profile/share/terminfo:${TERMINFO_DIRS:-/usr/share/terminfo}" ;;
+    esac
+fi

@@ -1,0 +1,165 @@
+{
+    "window.titleBarStyle": "native",
+    "window.menuBarVisibility": "hidden",
+    "window.zoomLevel": 0.8,
+    "workbench.activityBar.location": "hidden",
+    "editor.padding.top": 12,
+    "editor.minimap.enabled": false,
+    "editor.scrollbar.vertical": "auto",
+    "editor.scrollbar.horizontal": "hidden",
+    "editor.stickyScroll.enabled": false,
+    "window.commandCenter": false,
+    "editor.fontFamily": "'JetBrainsMono Nerd Font', 'JetBrains Mono', 'FiraCode Nerd Font', monospace",
+    "editor.fontSize": 12.2,
+    "editor.lineHeight": 20,
+    "editor.fontWeight": "600",
+    "editor.fontLigatures": true,
+    "terminal.integrated.fontFamily": "'JetBrainsMono Nerd Font', monospace",
+    "workbench.layoutControl.enabled": false,
+    "workbench.editor.showTabs": "single",
+    "workbench.editor.enablePreview": true,
+    "workbench.editor.limit.enabled": false,
+    "workbench.editor.editorActionsLocation": "hidden",
+    "workbench.statusBar.visible": false,
+    "editor.semanticHighlighting.enabled": false,
+    "editor.bracketPairColorization.enabled": false,
+    "workbench.colorCustomizations": {
+        "focusBorder": "#00000000",
+        "sash.hoverBorder": "#959798",
+        "progressBar.background": "#959798",
+        "badge.background": "#959798",
+        "badge.foreground": "#080809",
+        "inputOption.activeBorder": "#959798",
+        "inputOption.activeBackground": "#95979833",
+        "inputOption.activeForeground": "#DBDCDE",
+        "list.focusOutline": "#00000000",
+        "list.activeSelectionBackground": "#95979830",
+        "list.inactiveSelectionBackground": "#8C8D8F20",
+        "list.hoverBackground": "#8C8D8F18",
+        "list.highlightForeground": "#959798",
+        "pickerGroup.foreground": "#959798",
+        "panelTitle.activeBorder": "#959798",
+        "activityBar.activeBorder": "#959798",
+        "button.border": "#00000000",
+        "editor.selectionBackground": "#8C8D8F80",
+        "editor.selectionHighlightBackground": "#8C8D8F40",
+        "titleBar.activeBackground": "#080809",
+        "titleBar.activeForeground": "#080809",
+        "titleBar.inactiveBackground": "#080809",
+        "titleBar.inactiveForeground": "#080809",
+        "tab.activeBorderTop": "#959798",
+        "editorGutter.background": "#080809",
+        "editor.background": "#080809",
+        "editor.foreground": "#DBDCDE",
+        "sideBar.background": "#080809",
+        "sideBar.foreground": "#959798",
+        "list.activeSelectionForeground": "#959798",
+        "list.inactiveSelectionForeground": "#959798",
+        "list.focusForeground": "#959798",
+        "list.hoverForeground": "#959798",
+        "activityBar.background": "#080809",
+        "activityBar.foreground": "#959798",
+        "statusBar.background": "#080809",
+        "statusBar.foreground": "#DBDCDE",
+        "terminal.ansiBlack": "#0B0B0C",
+        "terminal.ansiRed": "#9C8686",
+        "terminal.ansiGreen": "#8E9C8F",
+        "terminal.ansiYellow": "#A39C8C",
+        "terminal.ansiBlue": "#7D7F82",
+        "terminal.ansiMagenta": "#948F99",
+        "terminal.ansiCyan": "#8C8E91",
+        "terminal.ansiWhite": "#DBDCDE",
+        "editorStickyScroll.background": "#080809",
+        "editorStickyScrollHover.background": "#080809",
+        "tab.activeBackground": "#080809",
+        "tab.inactiveBackground": "#080809",
+        "tab.activeForeground": "#959798",
+        "tab.activeUnfocusedForeground": "#959798",
+        "breadcrumb.foreground": "#959798",
+        "breadcrumb.focusForeground": "#DBDCDE",
+        "textLink.foreground": "#DBDCDE",
+        "textLink.activeForeground": "#959798",
+        "button.background": "#959798",
+        "button.foreground": "#080809",
+        "button.hoverBackground": "#8C8D8F",
+        "button.secondaryBackground": "#080809",
+        "button.secondaryForeground": "#DBDCDE"
+    },
+    "editor.tokenColorCustomizations": {
+        "comments": "#8C8D8F",
+        "textMateRules": [
+            {
+                "scope": [
+                    "keyword.operator",
+                    "keyword.other.directive.using.cs",
+                    "storage",
+                    "constant.language",
+                    "punctuation",
+                    "punctuation.separator",
+                    "punctuation.terminator",
+                    "punctuation.terminator.statement.cs",
+                    "punctuation.parenthesis.open.cs",
+                    "punctuation.parenthesis.close.cs",
+                    "punctuation.curlybrace.open.cs",
+                    "punctuation.curlybrace.close.cs"
+                ],
+                "settings": {
+                    "foreground": "#DBDCDE"
+                }
+            },
+            {
+                "scope": [
+                    "variable.language",
+                    "variable.language.base.cs",
+                    "variable.language.this.cs"
+                ],
+                "settings": {
+                    "foreground": "#959798"
+                }
+            },
+            {
+                "scope": [
+                    "string",
+                    "string.quoted",
+                    "string.quoted.double",
+                    "string.quoted.single",
+                    "string.template",
+                    "constant.numeric"
+                ],
+                "settings": {
+                    "foreground": "#959798"
+                }
+            },
+            {
+                "scope": [
+                    "entity.name.class",
+                    "entity.name.namespace",
+                    "support.class",
+                    "support.type",
+                    "entity.name.variable",
+                    "constant.character.escape",
+                    "keyword.operator.expression",
+                    "constant.numeric.decimal.cs",
+                    "entity.other.attribute-name.html",
+                    "keyword.operator.new.js",
+                    "punctuation.definition.template-expression.begin.js",
+                    "string.template.js",
+                    "punctuation.definition.template-expression.end.js"
+                ],
+                "settings": {
+                    "foreground": "#959798"
+                }
+            }
+        ]
+    },
+    "files.autoSave": "afterDelay",
+    "editor.cursorSmoothCaretAnimation": "on",
+    "chat.experimental.incrementalRendering.animationStyle": "blur",
+    "editor.smoothScrolling": true,
+    "editor.cursorBlinking": "expand",
+    "terminal.integrated.smoothScrolling": true,
+    "workbench.list.smoothScrolling": true,
+    "workbench.iconTheme": "material-icon-theme",
+    "telemetry.telemetryLevel": "off",
+    "update.mode": "none"
+}
