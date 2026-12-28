@@ -285,234 +285,57 @@ static inline void v_fmt_time(double sec, char *out, size_t cap) {
     else snprintf(out, cap, "%02d:%02d", m, rem);
 }
 
-/* Crisp geometric vector icons (cairo_new_path prevents stray Pango links) */
+/* Unified JetBrainsMono Nerd Font icons (tinted directly by /tmp/fioren-theme/colors) */
+#define V_FONT_ICON "JetBrainsMono Nerd Font"
+
+static inline void v_ic_glyph(cairo_t *cr, const char *glyph, double cx, double cy, double px, VCol c) {
+    v_txt_c(cr, glyph, V_FONT_ICON, PANGO_WEIGHT_NORMAL, px, cx, cy, c);
+}
+
 static inline void v_ic_image(cairo_t *cr, double cx, double cy, double sz, VCol c) {
-    double w = sz, h = sz * 0.78;
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.5);
-    v_rrect(cr, cx - w * 0.5, cy - h * 0.5, w, h, 2.5);
-    cairo_stroke(cr);
-    cairo_arc(cr, cx - w * 0.2, cy - h * 0.16, sz * 0.09, 0, M_PI * 2);
-    cairo_fill(cr);
-    cairo_move_to(cr, cx - w * 0.42, cy + h * 0.36);
-    cairo_line_to(cr, cx - w * 0.12, cy + h * 0.02);
-    cairo_line_to(cr, cx + w * 0.08, cy + h * 0.20);
-    cairo_line_to(cr, cx + w * 0.24, cy - h * 0.04);
-    cairo_line_to(cr, cx + w * 0.42, cy + h * 0.36);
-    cairo_stroke(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, "\U000f02e9", cx, cy, sz * 1.15, c);
 }
-
 static inline void v_ic_film(cairo_t *cr, double cx, double cy, double sz, VCol c) {
-    double w = sz, h = sz * 0.76;
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.5);
-    v_rrect(cr, cx - w * 0.5, cy - h * 0.5, w, h, 2.2);
-    cairo_stroke(cr);
-    cairo_move_to(cr, cx - w * 0.26, cy - h * 0.5); cairo_line_to(cr, cx - w * 0.26, cy + h * 0.5);
-    cairo_move_to(cr, cx + w * 0.26, cy - h * 0.5); cairo_line_to(cr, cx + w * 0.26, cy + h * 0.5);
-    cairo_move_to(cr, cx - w * 0.5, cy); cairo_line_to(cr, cx - w * 0.26, cy);
-    cairo_move_to(cr, cx + w * 0.26, cy); cairo_line_to(cr, cx + w * 0.5, cy);
-    cairo_stroke(cr);
-    cairo_move_to(cr, cx - sz * 0.08, cy - sz * 0.15);
-    cairo_line_to(cr, cx + sz * 0.13, cy);
-    cairo_line_to(cr, cx - sz * 0.08, cy + sz * 0.15);
-    cairo_close_path(cr);
-    cairo_fill(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, "\U000f0567", cx, cy, sz * 1.18, c);
 }
-
 static inline void v_ic_chev(cairo_t *cr, double cx, double cy, double sz, int dir, VCol c) {
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.7);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    double dx = dir * sz * 0.24, dy = sz * 0.36;
-    cairo_move_to(cr, cx - dx, cy - dy);
-    cairo_line_to(cr, cx + dx, cy);
-    cairo_line_to(cr, cx - dx, cy + dy);
-    cairo_stroke(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, dir < 0 ? "\U000f0141" : "\U000f0142", cx, cy, sz * 1.38, c);
 }
-
 static inline void v_ic_pm(cairo_t *cr, double cx, double cy, double sz, bool plus, VCol c) {
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.6);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    double r = sz * 0.36;
-    cairo_move_to(cr, cx - r, cy); cairo_line_to(cr, cx + r, cy);
-    if (plus) { cairo_move_to(cr, cx, cy - r); cairo_line_to(cr, cx, cy + r); }
-    cairo_stroke(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, plus ? "\U000f0415" : "\U000f0374", cx, cy, sz * 1.24, c);
 }
-
 static inline void v_ic_rotate(cairo_t *cr, double cx, double cy, double sz, VCol c) {
-    /* Standard clockwise rotate icon: 280-deg arc ending at 12:30 with tangent arrowhead */
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.5);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    double r = sz * 0.39;
-    double a0 = 0.22 * M_PI;   /* ~4 o'clock (open gap on upper-right) */
-    double a1 = 1.62 * M_PI;   /* ~12:30 (arrowhead tip) */
-    cairo_arc(cr, cx, cy, r, a0, a1);
-    cairo_stroke(cr);
-    /* Tangent unit vector at a1 moving clockwise (increasing angle in screen coords) */
-    double ax = cx + r * cos(a1), ay = cy + r * sin(a1);
-    double tx = -sin(a1), ty = cos(a1);   /* forward tangent */
-    double nx =  cos(a1), ny = sin(a1);   /* outward normal */
-    double hl = sz * 0.21, hw = sz * 0.20;
-    cairo_new_path(cr);
-    cairo_move_to(cr, ax - tx * hl * 0.8 + nx * hw, ay - ty * hl * 0.8 + ny * hw);
-    cairo_line_to(cr, ax + tx * 1.1, ay + ty * 1.1);
-    cairo_line_to(cr, ax - tx * hl * 1.1 - nx * hw, ay - ty * hl * 1.1 - ny * hw);
-    cairo_stroke(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, "\U000f0467", cx, cy, sz * 1.25, c);
 }
-
 static inline void v_ic_flip(cairo_t *cr, double cx, double cy, double sz, VCol c) {
-    /* Symmetric horizontal flip icon: clean axis + balanced solid/outlined triangles */
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.35);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    double hy = sz * 0.38, ox = sz * 0.42, gap = sz * 0.12;
-    cairo_move_to(cr, cx, cy - hy); cairo_line_to(cr, cx, cy + hy);
-    cairo_stroke(cr);
-    /* Left filled triangle */
-    cairo_new_path(cr);
-    cairo_move_to(cr, cx - gap, cy - hy * 0.68);
-    cairo_line_to(cr, cx - ox,  cy + hy * 0.68);
-    cairo_line_to(cr, cx - gap, cy + hy * 0.68);
-    cairo_close_path(cr);
-    cairo_fill(cr);
-    /* Right outlined triangle (exact mirror) */
-    cairo_new_path(cr);
-    cairo_move_to(cr, cx + gap, cy - hy * 0.68);
-    cairo_line_to(cr, cx + ox,  cy + hy * 0.68);
-    cairo_line_to(cr, cx + gap, cy + hy * 0.68);
-    cairo_close_path(cr);
-    cairo_stroke(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, "\U000f10e7", cx, cy, sz * 1.25, c);
 }
-
 static inline void v_ic_fullscreen(cairo_t *cr, double cx, double cy, double sz, VCol c) {
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.6);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    double r = sz * 0.36, k = sz * 0.20;
-    cairo_move_to(cr, cx - r, cy - r + k); cairo_line_to(cr, cx - r, cy - r); cairo_line_to(cr, cx - r + k, cy - r);
-    cairo_move_to(cr, cx + r - k, cy - r); cairo_line_to(cr, cx + r, cy - r); cairo_line_to(cr, cx + r, cy - r + k);
-    cairo_move_to(cr, cx - r, cy + r - k); cairo_line_to(cr, cx - r, cy + r); cairo_line_to(cr, cx - r + k, cy + r);
-    cairo_move_to(cr, cx + r - k, cy + r); cairo_line_to(cr, cx + r, cy + r); cairo_line_to(cr, cx + r, cy + r - k);
-    cairo_stroke(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, "\U000f0293", cx, cy, sz * 1.25, c);
 }
-
 static inline void v_ic_close(cairo_t *cr, double cx, double cy, double sz, VCol c) {
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.6);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    double r = sz * 0.30;
-    cairo_move_to(cr, cx - r, cy - r); cairo_line_to(cr, cx + r, cy + r);
-    cairo_move_to(cr, cx + r, cy - r); cairo_line_to(cr, cx - r, cy + r);
-    cairo_stroke(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, "\U000f0156", cx, cy, sz * 1.22, c);
 }
-
+static inline void v_ic_info(cairo_t *cr, double cx, double cy, double sz, VCol c) {
+    v_ic_glyph(cr, "\U000f02fd", cx, cy, sz * 1.20, c);
+}
 static inline void v_ic_play(cairo_t *cr, double cx, double cy, double sz, VCol c) {
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c);
-    cairo_move_to(cr, cx - sz * 0.26 + 1.5, cy - sz * 0.36);
-    cairo_line_to(cr, cx + sz * 0.38 + 1.5, cy);
-    cairo_line_to(cr, cx - sz * 0.26 + 1.5, cy + sz * 0.36);
-    cairo_close_path(cr);
-    cairo_fill(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, "\U000f040a", cx + sz * 0.04, cy, sz * 1.35, c);
 }
-
 static inline void v_ic_pause(cairo_t *cr, double cx, double cy, double sz, VCol c) {
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c);
-    double bw = sz * 0.22, bh = sz * 0.68, gap = sz * 0.14;
-    v_rrect(cr, cx - gap - bw, cy - bh * 0.5, bw, bh, 1.4); cairo_fill(cr);
-    v_rrect(cr, cx + gap, cy - bh * 0.5, bw, bh, 1.4); cairo_fill(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, "\U000f03e4", cx, cy, sz * 1.28, c);
 }
-
 static inline void v_ic_step(cairo_t *cr, double cx, double cy, double sz, int dir, VCol c) {
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c);
-    double r = sz * 0.28;
-    cairo_move_to(cr, cx - dir * r, cy - r);
-    cairo_line_to(cr, cx + dir * r * 0.5, cy);
-    cairo_line_to(cr, cx - dir * r, cy + r);
-    cairo_close_path(cr);
-    cairo_fill(cr);
-    double bx = cx + dir * r * 0.85;
-    cairo_rectangle(cr, bx - 1.0, cy - r, 2.0, r * 2);
-    cairo_fill(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, dir < 0 ? "\U000f04ae" : "\U000f04ad", cx, cy, sz * 1.30, c);
 }
-
 static inline void v_ic_skip5(cairo_t *cr, double cx, double cy, double sz, int dir, VCol c) {
-    cairo_save(cr);
-    cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.45);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    double r = sz * 0.52, acy = cy + 1.0;
-    if (dir > 0) cairo_arc(cr, cx, acy, r, -M_PI * 0.08, M_PI * 1.48);
-    else cairo_arc_negative(cr, cx, acy, r, M_PI * 1.08, -M_PI * 0.48);
-    cairo_stroke(cr);
-    double tx = cx + dir * 1.6, ty = acy - r;
-    cairo_new_path(cr);
-    cairo_move_to(cr, tx - dir * 3.8, ty - 3.4);
-    cairo_line_to(cr, tx + dir * 0.8, ty);
-    cairo_line_to(cr, tx - dir * 3.8, ty + 3.4);
-    cairo_stroke(cr);
-    v_txt_c(cr, "5", "JetBrainsMono Nerd Font", PANGO_WEIGHT_MEDIUM, 9.2, cx, acy + 0.5, c);
-    cairo_restore(cr);
+    v_ic_glyph(cr, dir < 0 ? "\U000f11f9" : "\U000f11f8", cx, cy, sz * 1.15, c);
 }
-
 static inline void v_ic_speaker(cairo_t *cr, double cx, double cy, double sz, bool muted, VCol c) {
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c);
-    cairo_move_to(cr, cx - sz * 0.38, cy - sz * 0.18);
-    cairo_line_to(cr, cx - sz * 0.14, cy - sz * 0.18);
-    cairo_line_to(cr, cx + sz * 0.10, cy - sz * 0.38);
-    cairo_line_to(cr, cx + sz * 0.10, cy + sz * 0.38);
-    cairo_line_to(cr, cx - sz * 0.14, cy + sz * 0.18);
-    cairo_line_to(cr, cx - sz * 0.38, cy + sz * 0.18);
-    cairo_close_path(cr);
-    cairo_fill(cr);
-    cairo_set_line_width(cr, 1.5); cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    if (muted) {
-        cairo_move_to(cr, cx + sz * 0.22, cy - sz * 0.18);
-        cairo_line_to(cr, cx + sz * 0.48, cy + sz * 0.18);
-        cairo_move_to(cr, cx + sz * 0.48, cy - sz * 0.18);
-        cairo_line_to(cr, cx + sz * 0.22, cy + sz * 0.18);
-        cairo_stroke(cr);
-    } else {
-        cairo_arc(cr, cx + sz * 0.10, cy, sz * 0.24, -0.7, 0.7); cairo_stroke(cr);
-        cairo_new_path(cr);
-        cairo_arc(cr, cx + sz * 0.10, cy, sz * 0.42, -0.7, 0.7); cairo_stroke(cr);
-    }
-    cairo_restore(cr);
+    v_ic_glyph(cr, muted ? "\U000f0581" : "\U000f057e", cx, cy, sz * 1.22, c);
 }
-
 static inline void v_ic_loop(cairo_t *cr, double cx, double cy, double sz, VCol c) {
-    cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.5);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    double w = sz * 0.40, h = sz * 0.24;
-    cairo_move_to(cr, cx - w, cy - 1); cairo_line_to(cr, cx - w, cy - h); cairo_line_to(cr, cx + w, cy - h);
-    cairo_move_to(cr, cx + w - 4, cy - h - 3.5); cairo_line_to(cr, cx + w, cy - h); cairo_line_to(cr, cx + w - 4, cy - h + 3.5);
-    cairo_move_to(cr, cx + w, cy + 1); cairo_line_to(cr, cx + w, cy + h); cairo_line_to(cr, cx - w, cy + h);
-    cairo_move_to(cr, cx - w + 4, cy + h - 3.5); cairo_line_to(cr, cx - w, cy + h); cairo_line_to(cr, cx - w + 4, cy + h + 3.5);
-    cairo_stroke(cr);
-    cairo_restore(cr);
+    v_ic_glyph(cr, "\U000f0456", cx, cy, sz * 1.20, c);
 }
 
 static inline void v_diamond_slider(cairo_t *cr, double x, double w, double cy,
@@ -750,8 +573,8 @@ static inline void v_render(cairo_t *cr, VRenderState *st, const VPal *p) {
             v_rrect(cr, bx_info - 13.5, cy - 13.5, 27.0, 27.0, 7.0);
             v_setc(cr, v_with_a(p->accent, a)); cairo_fill(cr);
         }
-        v_txt_c(cr, "i", "Noto Serif", PANGO_WEIGHT_BOLD, 14.5, bx_info, cy,
-                st->info_open ? v_with_a(p->bg, a) : v_with_a(p->fg, 0.88 * a));
+        v_ic_info(cr, bx_info, cy, 15.0,
+                  st->info_open ? v_with_a(p->bg, a) : v_with_a(p->fg, 0.88 * a));
         v_ic_close(cr, bx_close, cy, 15.0, v_with_a(p->fg, 0.84 * a));
         v_hit_push(st, bx_info - 16.0, 16.0, 32.0, th, VHIT_INFO);
         v_hit_push(st, bx_close - 16.0, 16.0, 32.0, th, VHIT_CLOSE);
