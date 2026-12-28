@@ -1214,7 +1214,7 @@ static int run_record_gsr(const char *out_path, int fps, bool want_audio, bool s
             }
         }
 
-        const char *argv[24];
+        const char *argv[28];
         int i = 0;
         argv[i++] = gsr_bin;
         argv[i++] = "-w";
@@ -1225,6 +1225,10 @@ static int run_record_gsr(const char *out_path, int fps, bool want_audio, bool s
         argv[i++] = "h264";
         argv[i++] = "-q";
         argv[i++] = "very_high";
+        argv[i++] = "-encoder";
+        argv[i++] = "gpu";
+        argv[i++] = "-fallback-cpu-encoding";
+        argv[i++] = "no";
         if (want_audio) {
             argv[i++] = "-a";
             argv[i++] = "default_output";
