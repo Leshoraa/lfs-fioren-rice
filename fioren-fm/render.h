@@ -466,20 +466,22 @@ static void fm_draw_thumb(cairo_t *cr, const FmEntry *e, double bx, double by,
 
     (void)selected;
     if (fs_is_video(e->name) && dw >= 38.0 && dh >= 28.0) {
-        double br = fmin(10.0, fmax(7.0, dh * 0.13));
-        double bcx = tx + dw - br - 5.0;
-        double bcy = ty + dh - br - 5.0;
-        cairo_new_path(cr);
-        cairo_arc(cr, bcx, bcy, br, 0, M_PI * 2);
+        double bs = fmin(20.0, fmax(14.0, dh * 0.26));
+        double rad = bs * (6.0 / 25.0); /* match fioren-bar radius/height ratio */
+        double bx0 = tx + dw - bs - 5.0;
+        double by0 = ty + dh - bs - 5.0;
+        double bcx = bx0 + bs * 0.5;
+        double bcy = by0 + bs * 0.5;
+        fm_rrect(cr, bx0, by0, bs, bs, rad);
         cairo_set_source_rgba(cr, 0.04, 0.04, 0.05, 0.78);
         cairo_fill_preserve(cr);
         cairo_set_source_rgba(cr, pal->fg.r, pal->fg.g, pal->fg.b, 0.42);
         cairo_set_line_width(cr, 0.8);
         cairo_stroke(cr);
-        double tr = br * 0.42;
-        cairo_move_to(cr, bcx - tr * 0.65 + 0.6, bcy - tr * 0.85);
-        cairo_line_to(cr, bcx + tr * 0.95 + 0.6, bcy);
-        cairo_line_to(cr, bcx - tr * 0.65 + 0.6, bcy + tr * 0.85);
+        double tr = bs * 0.21;
+        cairo_move_to(cr, bcx - tr * 0.65 + 0.5, bcy - tr * 0.85);
+        cairo_line_to(cr, bcx + tr * 0.95 + 0.5, bcy);
+        cairo_line_to(cr, bcx - tr * 0.65 + 0.5, bcy + tr * 0.85);
         cairo_close_path(cr);
         fm_set_c(cr, fm_with_a(pal->fg, 0.95));
         cairo_fill(cr);
