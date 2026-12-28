@@ -333,6 +333,13 @@ static void nt_dock_sync_geom(int compact_w, int target_w, int target_h,
 static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
                          double osd_h, const double card_h[8]);
 static bool nt_dock_needs_frame(void);
+static double nt_dock_last_open_h(void);
+static bool nt_dock_has_ghost(void);
+static bool nt_dock_has_active_content(void);
+static void nt_dock_set_blend_alpha(double a);
+static void nt_dock_clear_blend(void);
+static void nt_dock_handoff_from_panel(double cur_w, double cur_ext_h,
+                                       double target_w, double target_h, double start_a);
 
 /* Wayland VSync frame callback for smooth animations & drain bar */
 static struct wl_callback *g_frame_cb = NULL;
@@ -2522,20 +2529,75 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     int bar_h = g_cfg.bar_height;
     double rad = g_cfg.radius;
     bool dock_crit = false;
+    bool ln_close_dock = false;
+    double ln_close_dock_a = 0.0;
+    double ln_close_panel_fade = 1.0;
     if (g_ln_prog > 0.001) {
         lt = g_ln_prog > 1.0 ? 1.0 : g_ln_prog;
         double panel_w = (g_ln_w_anim.cur > 0.5) ? g_ln_w_anim.cur : ln_mode_w(g_ln_mode);
         double panel_h = (g_ln_h_anim.cur > 0.5) ? g_ln_h_anim.cur : ln_mode_h(g_ln_mode);
         double target_w = fmax((double)compact_w, panel_w);
-        bar_w = (int)ceil(compact_w + (target_w - compact_w) * lt);
-        bar_h = (int)ceil(g_cfg.bar_height + (panel_h + 2.0) * lt);
-        rad = g_cfg.radius + (10.0 - g_cfg.radius) * lt;
+        double p_bar_w = ceil(compact_w + (target_w - compact_w) * lt);
+        double panel_cur_ext = (panel_h + 2.0) * lt;
+        if (!g_ln_open && g_cfg.dock_mode && nt_dock_has_active_content()) {
+            int dw = compact_w, dh = 0;
+            nt_dock_measure_rows(cr, compact_w, &dw, &dh, &dock_osd_h, dock_card_h);
+            if (dh > 0) {
+                if (panel_cur_ext <= (double)dh + 0.5) {
+                    /* Hand off seamlessly to dock springs — never collapse past toast height to 0! */
+                    double start_a = (panel_cur_ext >= (double)dh - 4.0) ? 1.0 : 0.0;
+                    double handoff_ext = (panel_cur_ext >= (double)dh - 16.0) ? (double)dh : panel_cur_ext;
+                    nt_dock_handoff_from_panel(fmax((double)dw, p_bar_w), handoff_ext,
+                                               (double)dw, (double)dh, start_a);
+                    g_ln_prog = 0.0;
+                    g_ln_animating = false;
+                    ln_free_entries();
+                    wp_free_all();
+                    clip_free_surfaces();
+                    lt = 0.0;
+                    bar_w = (int)lround(fmax((double)dw, p_bar_w));
+                    bar_h = (int)lround(g_cfg.bar_height + fmax(0.0, handoff_ext));
+                    dock_a = start_a;
+                    rad = 8.0;
+                    dock_crit = nt_has_critical_toast();
+                } else {
+                    ln_close_dock = true;
+                    double rem = panel_cur_ext - (double)dh;
+                    ln_close_dock_a = 1.0 - rem / 64.0;
+                    if (ln_close_dock_a < 0.0) ln_close_dock_a = 0.0;
+                    if (ln_close_dock_a > 1.0) ln_close_dock_a = 1.0;
+                    ln_close_panel_fade = rem / 72.0;
+                    if (ln_close_panel_fade < 0.0) ln_close_panel_fade = 0.0;
+                    if (ln_close_panel_fade > 1.0) ln_close_panel_fade = 1.0;
+                    nt_dock_set_blend_alpha(ln_close_dock_a);
+                    bar_w = (int)ceil(fmax((double)dw, p_bar_w));
+                    bar_h = (int)ceil(g_cfg.bar_height + panel_cur_ext);
+                    double denom = fmax(panel_h - (double)dh, 1.0);
+                    double rt = rem / denom;
+                    if (rt > 1.0) rt = 1.0;
+                    rad = 8.0 + (10.0 - 8.0) * rt;
+                    dock_crit = (ln_close_dock_a > 0.5) && nt_has_critical_toast();
+                }
+            } else {
+                nt_dock_clear_blend();
+                bar_w = (int)p_bar_w;
+                bar_h = (int)ceil(g_cfg.bar_height + panel_cur_ext);
+                rad = g_cfg.radius + (10.0 - g_cfg.radius) * lt;
+            }
+        } else {
+            nt_dock_clear_blend();
+            bar_w = (int)p_bar_w;
+            bar_h = (int)ceil(g_cfg.bar_height + panel_cur_ext);
+            rad = g_cfg.radius + (10.0 - g_cfg.radius) * lt;
+        }
     } else if (g_cfg.dock_mode) {
         int dw = compact_w, dh = 0;
         nt_dock_measure_rows(cr, compact_w, &dw, &dh, &dock_osd_h, dock_card_h);
         nt_dock_sync_geom(compact_w, dw, dh, &bar_w, &bar_h, &dock_a);
         if (bar_h > g_cfg.bar_height) {
-            double dp = (double)(bar_h - g_cfg.bar_height) / (dh > 0 ? (double)dh : 34.0);
+            double open_h = nt_dock_last_open_h();
+            double denom = dh > 0 ? (double)dh : (open_h > 1.0 ? open_h : 58.0);
+            double dp = (double)(bar_h - g_cfg.bar_height) / denom;
             if (dp > 1.0) dp = 1.0;
             rad = g_cfg.radius + (8.0 - g_cfg.radius) * dp;
             dock_crit = nt_has_critical_toast();
@@ -2768,7 +2830,7 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             double ba = (lt - 0.18) / 0.82;
             if (ba < 0.0) ba = 0.0;
             if (ba > 1.0) ba = 1.0;
-            ba *= g_ln_content_a.cur;
+            ba *= g_ln_content_a.cur * ln_close_panel_fade;
             double panel_w = ln_mode_w(g_ln_mode);
             double panel_h = ln_mode_h(g_ln_mode);
             double lw_full = fmax((double)compact_w, panel_w);
@@ -2777,6 +2839,12 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             cairo_save(cr);
             rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
             cairo_clip(cr);
+            if (ln_close_dock && ln_close_dock_a > 0.01) {
+                int saved_hits_d = g_nhits;
+                nt_dock_draw(cr, g_cfg.border_w * 0.5, g_cfg.bar_height, bar_w - g_cfg.border_w,
+                             ln_close_dock_a, dock_osd_h, dock_card_h);
+                g_nhits = saved_hits_d;
+            }
             bool use_cache = (g_ln_animating && !g_ln_query[0] && !g_ln_sel_anim && ba > 0.01);
             if (use_cache) {
                 double csc = g_render_sc > 0.25 ? g_render_sc : 1.0;
@@ -2835,7 +2903,7 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             cairo_restore(cr);
         } else {
             if (g_panel_cache) panel_cache_free();
-            if (g_cfg.dock_mode && dock_a > 0.01) {
+            if (g_cfg.dock_mode && (dock_a > 0.01 || nt_dock_has_ghost())) {
                 cairo_save(cr);
                 rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
                 cairo_clip(cr);

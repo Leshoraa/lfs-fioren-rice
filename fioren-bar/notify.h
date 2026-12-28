@@ -149,12 +149,68 @@ static void nt_toggle_dnd(void) {
     g_dirty = true;
 }
 
-/* Bar-docked morph animation state (dock_mode = true) */
-static AnimScalar g_dock_prog = {0};
-static AnimScalar g_dock_h_anim = {0};
-static AnimScalar g_dock_w_anim = {0};
-static double g_dock_last_h = 0.0;
-static double g_dock_last_w = 0.0;
+/* Bar-docked critically damped spring morph animation state (dock_mode = true) */
+typedef struct {
+    double pos;
+    double vel;
+    double target;
+    double omega;
+    double last_ts;
+    bool active;
+} DockSpring;
+
+static DockSpring g_dock_h_spr = { .omega = 20.0 };
+static DockSpring g_dock_w_spr = { .omega = 20.0 };
+static DockSpring g_dock_a_spr = { .omega = 22.0 };
+static DockSpring g_dock_ghost_a = { .omega = 30.0 };
+static bool g_dock_last_want = false;
+static double g_dock_last_open_h = 0.0;
+static ToastItem g_dock_ghost[TOAST_MAX_CAP];
+static double g_dock_ghost_h[TOAST_MAX_CAP];
+static double g_dock_last_card_h[TOAST_MAX_CAP];
+static int g_dock_nghost = 0;
+
+static void dock_spring_reset(DockSpring *s, double v) {
+    s->pos = v;
+    s->vel = 0.0;
+    s->target = v;
+    s->last_ts = anim_now_sec();
+    s->active = false;
+}
+
+static void dock_spring_set_target(DockSpring *s, double target, double eps) {
+    s->target = target;
+    if (!s->active && fabs(s->pos - target) > eps) {
+        s->last_ts = anim_now_sec();
+        s->active = true;
+    }
+}
+
+/* Exact analytical critically damped harmonic oscillator (zeta = 1.0):
+ * C1 continuous in both position and velocity — zero snap on mid-flight reversal. */
+static bool dock_spring_tick(DockSpring *s, double now, double eps_x, double eps_v) {
+    if (!s->active) return false;
+    double dt = now - s->last_ts;
+    s->last_ts = now;
+    if (dt < 0.0) dt = 0.0;
+    if (dt > 0.05) dt = 0.05;
+    if (dt > 0.0) {
+        double w = s->omega > 1.0 ? s->omega : 20.0;
+        double x0 = s->pos - s->target;
+        double c2 = s->vel + w * x0;
+        double e = exp(-w * dt);
+        double x = (x0 + c2 * dt) * e;
+        double v = (c2 - w * (x0 + c2 * dt)) * e;
+        s->pos = s->target + x;
+        s->vel = v;
+    }
+    if (fabs(s->pos - s->target) <= eps_x && fabs(s->vel) <= eps_v) {
+        s->pos = s->target;
+        s->vel = 0.0;
+        s->active = false;
+    }
+    return true;
+}
 static struct wl_surface *g_toast_surface = NULL;
 static struct zwlr_layer_surface_v1 *g_toast_layer = NULL;
 static struct wp_viewport *g_toast_viewport = NULL;
@@ -621,8 +677,21 @@ static void nt_click_toast_at(int idx) {
 
 static void nt_remove_toast_at(int idx, uint32_t reason) {
     if (idx < 0 || idx >= g_ntoasts) return;
+    if (g_cfg.dock_mode && g_ntoasts == 1 && g_ln_prog <= 0.001) {
+        g_dock_ghost[0] = g_toasts[0];
+        g_dock_ghost_h[0] = g_dock_last_card_h[idx] >= 58.0 ? g_dock_last_card_h[idx] : 58.0;
+        g_dock_nghost = 1;
+        g_dock_ghost_a.pos = g_dock_a_spr.pos;
+        g_dock_ghost_a.vel = 0.0;
+        g_dock_ghost_a.target = 0.0;
+        g_dock_ghost_a.last_ts = anim_now_sec();
+        g_dock_ghost_a.active = (g_dock_ghost_a.pos > 0.01);
+    }
     uint32_t id = g_toasts[idx].id;
-    for (int i = idx; i < g_ntoasts - 1; i++) g_toasts[i] = g_toasts[i + 1];
+    for (int i = idx; i < g_ntoasts - 1; i++) {
+        g_toasts[i] = g_toasts[i + 1];
+        g_dock_last_card_h[i] = g_dock_last_card_h[i + 1];
+    }
     g_ntoasts--;
     nt_emit_closed(id, reason);
     if (g_cfg.dock_mode) {
@@ -658,7 +727,7 @@ static const char *nt_app_display(const char *app) {
 
 static const char *nt_app_icon(const char *app, const char *icon, const char *summary, int urg) {
     char hay[256];
-    snprintf(hay, sizeof(hay), "%s %s %s", icon ? icon : "", app ? app : "", summary ? summary : "");
+    snprintf(hay, sizeof(hay), "%.63s %.47s %.140s", icon ? icon : "", app ? app : "", summary ? summary : "");
     for (char *p = hay; *p; p++) *p = (char)tolower((unsigned char)*p);
     if (strstr(hay, "camera-video") || strstr(hay, "media-record") ||
         strstr(hay, "screen recorder") || strstr(hay, "fioren-rec") ||
@@ -712,6 +781,7 @@ static void nt_dock_measure_rows(cairo_t *cr, int compact_w, int *out_w, int *ou
                 h += 2.5;
             if (h < 58.0) h = 58.0;
             card_h[i] = h;
+            g_dock_last_card_h[i] = h;
             th += h;
         }
     }
@@ -721,51 +791,109 @@ static void nt_dock_measure_rows(cairo_t *cr, int compact_w, int *out_w, int *ou
     if (out_h) *out_h = (int)ceil(th);
 }
 
+static double nt_dock_last_open_h(void) { return g_dock_last_open_h; }
+static bool nt_dock_has_ghost(void) { return g_dock_nghost > 0; }
+static bool nt_dock_has_active_content(void) {
+    return (g_cfg.toast_enabled && g_ntoasts > 0) || (g_cfg.osd_enabled && g_osd.active);
+}
+static bool g_dock_blend_active = false;
+static void nt_dock_clear_blend(void) { g_dock_blend_active = false; }
+
+static void nt_dock_set_blend_alpha(double a) {
+    g_dock_a_spr.pos = a;
+    g_dock_a_spr.vel = 0.0;
+    g_dock_a_spr.target = a;
+    g_dock_a_spr.active = false;
+    g_dock_blend_active = true;
+}
+
+static void nt_dock_handoff_from_panel(double cur_w, double cur_ext_h,
+                                       double target_w, double target_h, double start_a) {
+    double now = anim_now_sec();
+    g_dock_w_spr.pos = cur_w;
+    g_dock_w_spr.vel = 0.0;
+    g_dock_w_spr.target = target_w;
+    g_dock_w_spr.last_ts = now;
+    g_dock_w_spr.active = (fabs(cur_w - target_w) > 0.25);
+
+    g_dock_h_spr.pos = cur_ext_h < 0.0 ? 0.0 : cur_ext_h;
+    g_dock_h_spr.vel = 0.0;
+    g_dock_h_spr.target = target_h;
+    g_dock_h_spr.last_ts = now;
+    g_dock_h_spr.active = (fabs(g_dock_h_spr.pos - target_h) > 0.25);
+
+    double a0 = g_dock_blend_active ? g_dock_a_spr.pos : start_a;
+    if (a0 < 0.0) a0 = 0.0;
+    if (a0 > 1.0) a0 = 1.0;
+    g_dock_a_spr.pos = a0;
+    g_dock_a_spr.vel = 0.0;
+    g_dock_a_spr.target = 1.0;
+    g_dock_a_spr.last_ts = now;
+    g_dock_a_spr.active = (a0 < 0.996);
+
+    dock_spring_reset(&g_dock_ghost_a, 0.0);
+    g_dock_nghost = 0;
+    g_dock_last_want = true;
+    g_dock_last_open_h = target_h;
+    g_dock_blend_active = false;
+    g_dirty = true;
+}
+
 static void nt_dock_sync_geom(int compact_w, int target_w, int target_h,
                               int *out_bar_w, int *out_bar_h, double *out_alpha) {
     bool want = (g_cfg.dock_mode && g_ln_prog <= 0.001 && target_h > 0);
     double want_w = want ? (double)target_w : (double)compact_w;
     double want_h = want ? (double)target_h : 0.0;
 
-    if (want) {
-        if (g_dock_last_h <= 0.0 && g_dock_h_anim.cur <= 0.5) {
-            /* Fresh open from fully closed compact bar: anchor width/height at compact size. */
-            g_dock_w_anim.cur = g_dock_w_anim.from = (double)compact_w;
-            g_dock_h_anim.cur = g_dock_h_anim.from = 0.0;
+    if (g_ln_prog > 0.001) {
+        if (!g_dock_blend_active) {
+            dock_spring_reset(&g_dock_h_spr, 0.0);
+            dock_spring_reset(&g_dock_w_spr, (double)compact_w);
+            dock_spring_reset(&g_dock_a_spr, 0.0);
         }
-        anim_set_target_dur(&g_dock_prog, 1.0, 0.24);
-        anim_set_target_dur(&g_dock_w_anim, want_w, 0.22);
-        anim_set_target_dur(&g_dock_h_anim, want_h, 0.22);
-        g_dock_last_h = want_h;
-        g_dock_last_w = want_w;
+        dock_spring_reset(&g_dock_ghost_a, 0.0);
+        g_dock_nghost = 0;
+        g_dock_last_want = false;
+        g_dock_last_open_h = 0.0;
+    } else if (want) {
+        g_dock_blend_active = false;
+        if (!g_dock_h_spr.active && g_dock_h_spr.pos <= 0.5) {
+            /* Fresh open from settled compact bar: anchor width cleanly. */
+            g_dock_w_spr.pos = (double)compact_w;
+            g_dock_w_spr.vel = 0.0;
+            g_dock_h_spr.pos = 0.0;
+            g_dock_h_spr.vel = 0.0;
+        }
+        if (!g_dock_last_want) {
+            /* Crossfade newly arrived content in smoothly from 0 while ghost fades out. */
+            g_dock_a_spr.pos = 0.0;
+            g_dock_a_spr.vel = 0.0;
+            g_dock_a_spr.last_ts = anim_now_sec();
+            g_dock_a_spr.active = true;
+        }
+        dock_spring_set_target(&g_dock_h_spr, want_h, 0.25);
+        dock_spring_set_target(&g_dock_w_spr, want_w, 0.25);
+        dock_spring_set_target(&g_dock_a_spr, 1.0, 0.004);
+        g_dock_last_want = true;
+        g_dock_last_open_h = want_h;
     } else {
-        if (g_ln_prog > 0.001) {
-            g_dock_prog.cur = g_dock_prog.from = g_dock_prog.to = 0.0;
-            g_dock_prog.anim = false;
-            g_dock_h_anim.cur = g_dock_h_anim.from = g_dock_h_anim.to = 0.0;
-            g_dock_h_anim.anim = false;
-            g_dock_w_anim.cur = g_dock_w_anim.from = g_dock_w_anim.to = (double)compact_w;
-            g_dock_w_anim.anim = false;
-            g_dock_last_h = 0.0;
-            g_dock_last_w = 0.0;
-        } else {
-            anim_set_target_dur(&g_dock_prog, 0.0, 0.20);
-            anim_set_target_dur(&g_dock_w_anim, (double)compact_w, 0.20);
-            anim_set_target_dur(&g_dock_h_anim, 0.0, 0.20);
-            if (!g_dock_prog.anim && !g_dock_h_anim.anim && g_dock_h_anim.cur <= 0.5) {
-                g_dock_last_h = 0.0;
-                g_dock_last_w = 0.0;
-            }
+        dock_spring_set_target(&g_dock_h_spr, 0.0, 0.25);
+        dock_spring_set_target(&g_dock_w_spr, (double)compact_w, 0.25);
+        dock_spring_set_target(&g_dock_a_spr, 0.0, 0.004);
+        if (!g_dock_h_spr.active && g_dock_h_spr.pos <= 0.5) {
+            g_dock_last_open_h = 0.0;
+            g_dock_nghost = 0;
+            dock_spring_reset(&g_dock_ghost_a, 0.0);
         }
+        g_dock_last_want = false;
     }
 
-    double pe = g_dock_prog.cur;
-    double active_h = g_dock_h_anim.cur;
-    double active_w = g_dock_w_anim.cur;
+    double active_h = g_dock_h_spr.pos;
+    double active_w = g_dock_w_spr.pos;
     if (active_h < 0.0) active_h = 0.0;
     if (active_w < (double)compact_w) active_w = (double)compact_w;
 
-    if (pe <= 0.001 && active_h <= 0.5) {
+    if (active_h <= 0.5 && !g_dock_h_spr.active && g_dock_a_spr.pos <= 0.005) {
         *out_bar_w = compact_w;
         *out_bar_h = g_cfg.bar_height;
         *out_alpha = 0.0;
@@ -774,19 +902,98 @@ static void nt_dock_sync_geom(int compact_w, int target_w, int target_h,
 
     *out_bar_w = (int)lround(active_w);
     *out_bar_h = (int)lround(g_cfg.bar_height + active_h);
-    double ba = (pe - 0.18) / 0.82;
+    double ba = g_dock_a_spr.pos;
     if (ba < 0.0) ba = 0.0;
     if (ba > 1.0) ba = 1.0;
     *out_alpha = ba;
 }
 
+static void nt_dock_draw_toast_card(cairo_t *cr, ToastItem *t, int hit_idx,
+                                    double x, double ry, double w, double h,
+                                    double a, double pad_y, double inner_w, double now) {
+    set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
+    cairo_rectangle(cr, x + 14.0, ry + 0.5, w - 28.0, 1.0);
+    cairo_fill(cr);
+
+    if (hit_idx >= 0 && g_nhits < MAX_HITS)
+        g_hits[g_nhits++] = (HitBox){ x, ry, w, h, HIT_TOAST, hit_idx };
+
+    const char *ico = nt_app_icon(t->app, t->icon, t->summary, t->urgency);
+    PangoLayout *li = make_layout(cr, ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, 14.5, NULL, NULL);
+    draw_layout_center(cr, li, x + 22.0, ry + h * 0.5,
+                       with_alpha(t->urgency == 2 ? g_pal.color12 : g_pal.fg, a));
+    g_object_unref(li);
+
+    const char *app = nt_app_display(t->app);
+    PangoLayout *la = make_layout_styled(cr, app, g_cfg.font_serif,
+                                         PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 11.2, NULL, NULL);
+    draw_layout_left_vcenter(cr, la, x + 44.0, ry + pad_y + 8.0,
+                             with_alpha(g_pal.fg, (t->urgency == 2 ? 0.94 : 0.72) * a));
+    g_object_unref(la);
+
+    char meta[16];
+    if (t->urgency == 2) {
+        snprintf(meta, sizeof(meta), "crit");
+    } else {
+        double age = now - t->born_at;
+        if (age < 1.0) snprintf(meta, sizeof(meta), "now");
+        else if (age < 60.0) snprintf(meta, sizeof(meta), "%ds", (int)age);
+        else snprintf(meta, sizeof(meta), "%dm", (int)(age / 60.0));
+    }
+    PangoLayout *lm = make_layout(cr, meta, g_cfg.font_main,
+                                  t->urgency == 2 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL,
+                                  9.2, NULL, NULL);
+    PangoRectangle mink;
+    pango_layout_get_extents(lm, &mink, NULL);
+    set_color(cr, with_alpha(t->urgency == 2 ? g_pal.color12 : g_pal.fg,
+                             (t->urgency == 2 ? 0.95 : 0.52) * a));
+    cairo_move_to(cr, x + w - 16.0 - ((double)mink.x + mink.width) / PANGO_SCALE,
+                  ry + pad_y + 8.0 - ((double)mink.y + mink.height * 0.5) / PANGO_SCALE);
+    pango_cairo_show_layout(cr, lm);
+    g_object_unref(lm);
+
+    int sh = 0;
+    double sy = ry + pad_y + 16.0 + 4.0;
+    PangoLayout *ls = nt_make_wrapped(cr, t->summary, g_cfg.font_main,
+                                      PANGO_WEIGHT_BOLD, 10.8, inner_w, &sh);
+    set_color(cr, with_alpha(g_pal.fg, a));
+    cairo_move_to(cr, x + 44.0, sy);
+    pango_cairo_show_layout(cr, ls);
+    g_object_unref(ls);
+
+    if (t->body[0]) {
+        PangoLayout *lb = nt_make_wrapped(cr, t->body, g_cfg.font_main,
+                                          PANGO_WEIGHT_NORMAL, 9.8, inner_w, NULL);
+        set_color(cr, with_alpha(g_pal.fg, 0.78 * a));
+        cairo_move_to(cr, x + 44.0, sy + sh + 3.0);
+        pango_cairo_show_layout(cr, lb);
+        g_object_unref(lb);
+    }
+
+    if (hit_idx >= 0 && g_cfg.notify_drain_bar && t->duration > 0.0 && t->duration < 3600.0) {
+        double rem = t->expire_at - now;
+        double frac = rem / t->duration;
+        if (frac < 0.0) frac = 0.0;
+        if (frac > 1.0) frac = 1.0;
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.08 * a);
+        cairo_rectangle(cr, x, ry + h - 2.5, w, 2.5);
+        cairo_fill(cr);
+        set_color(cr, with_alpha(t->urgency == 2 ? g_pal.fg : g_pal.color12, a));
+        cairo_rectangle(cr, x, ry + h - 2.5, w * frac, 2.5);
+        cairo_fill(cr);
+    }
+}
+
 static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
                          double osd_h, const double card_h[TOAST_MAX_CAP]) {
-    if (a <= 0.01) return;
+    double ga = (g_dock_nghost > 0) ? g_dock_ghost_a.pos : 0.0;
+    if (ga < 0.0) ga = 0.0;
+    if (ga > 1.0) ga = 1.0;
+    if (a <= 0.01 && ga <= 0.01) return;
     double ry = y;
     double now = anim_now_sec();
 
-    if (osd_h > 0.5 && g_cfg.osd_enabled && g_osd.active) {
+    if (a > 0.01 && osd_h > 0.5 && g_cfg.osd_enabled && g_osd.active) {
         set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
         cairo_rectangle(cr, x + 12.0, ry + 0.5, w - 24.0, 1.0);
         cairo_fill(cr);
@@ -838,86 +1045,21 @@ static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
         ry += osd_h;
     }
 
-    if (g_cfg.toast_enabled && g_ntoasts > 0) {
-        double pad_y = g_cfg.toast_pad_y + 2.0;
-        double inner_w = w - 44.0 - 16.0;
-        if (inner_w < 80.0) inner_w = 80.0;
+    double pad_y = g_cfg.toast_pad_y + 2.0;
+    double inner_w = w - 44.0 - 16.0;
+    if (inner_w < 80.0) inner_w = 80.0;
+    if (g_dock_nghost > 0 && ga > 0.01) {
+        double gy = ry;
+        for (int i = 0; i < g_dock_nghost; i++) {
+            double gh = g_dock_ghost_h[i] >= 58.0 ? g_dock_ghost_h[i] : 58.0;
+            nt_dock_draw_toast_card(cr, &g_dock_ghost[i], -1, x, gy, w, gh, ga, pad_y, inner_w, now);
+            gy += gh;
+        }
+    }
+    if (a > 0.01 && g_cfg.toast_enabled && g_ntoasts > 0) {
         for (int i = 0; i < g_ntoasts; i++) {
-            ToastItem *t = &g_toasts[i];
-            double h = card_h[i];
-
-            set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
-            cairo_rectangle(cr, x + 14.0, ry + 0.5, w - 28.0, 1.0);
-            cairo_fill(cr);
-
-            if (g_nhits < MAX_HITS)
-                g_hits[g_nhits++] = (HitBox){ x, ry, w, h, HIT_TOAST, i };
-
-            const char *ico = nt_app_icon(t->app, t->icon, t->summary, t->urgency);
-            PangoLayout *li = make_layout(cr, ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, 14.5, NULL, NULL);
-            draw_layout_center(cr, li, x + 22.0, ry + h * 0.5,
-                               with_alpha(t->urgency == 2 ? g_pal.color12 : g_pal.fg, a));
-            g_object_unref(li);
-
-            const char *app = nt_app_display(t->app);
-            PangoLayout *la = make_layout_styled(cr, app, g_cfg.font_serif,
-                                                 PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 11.2, NULL, NULL);
-            draw_layout_left_vcenter(cr, la, x + 44.0, ry + pad_y + 8.0,
-                                     with_alpha(g_pal.fg, (t->urgency == 2 ? 0.94 : 0.72) * a));
-            g_object_unref(la);
-
-            char meta[16];
-            if (t->urgency == 2) {
-                snprintf(meta, sizeof(meta), "crit");
-            } else {
-                double age = now - t->born_at;
-                if (age < 1.0) snprintf(meta, sizeof(meta), "now");
-                else if (age < 60.0) snprintf(meta, sizeof(meta), "%ds", (int)age);
-                else snprintf(meta, sizeof(meta), "%dm", (int)(age / 60.0));
-            }
-            PangoLayout *lm = make_layout(cr, meta, g_cfg.font_main,
-                                          t->urgency == 2 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL,
-                                          9.2, NULL, NULL);
-            PangoRectangle mink;
-            pango_layout_get_extents(lm, &mink, NULL);
-            set_color(cr, with_alpha(t->urgency == 2 ? g_pal.color12 : g_pal.fg,
-                                     (t->urgency == 2 ? 0.95 : 0.52) * a));
-            cairo_move_to(cr, x + w - 16.0 - ((double)mink.x + mink.width) / PANGO_SCALE,
-                          ry + pad_y + 8.0 - ((double)mink.y + mink.height * 0.5) / PANGO_SCALE);
-            pango_cairo_show_layout(cr, lm);
-            g_object_unref(lm);
-
-            int sh = 0;
-            double sy = ry + pad_y + 16.0 + 4.0;
-            PangoLayout *ls = nt_make_wrapped(cr, t->summary, g_cfg.font_main,
-                                              PANGO_WEIGHT_BOLD, 10.8, inner_w, &sh);
-            set_color(cr, with_alpha(g_pal.fg, a));
-            cairo_move_to(cr, x + 44.0, sy);
-            pango_cairo_show_layout(cr, ls);
-            g_object_unref(ls);
-
-            if (t->body[0]) {
-                PangoLayout *lb = nt_make_wrapped(cr, t->body, g_cfg.font_main,
-                                                  PANGO_WEIGHT_NORMAL, 9.8, inner_w, NULL);
-                set_color(cr, with_alpha(g_pal.fg, 0.78 * a));
-                cairo_move_to(cr, x + 44.0, sy + sh + 3.0);
-                pango_cairo_show_layout(cr, lb);
-                g_object_unref(lb);
-            }
-
-            if (g_cfg.notify_drain_bar && t->duration > 0.0 && t->duration < 3600.0) {
-                double rem = t->expire_at - now;
-                double frac = rem / t->duration;
-                if (frac < 0.0) frac = 0.0;
-                if (frac > 1.0) frac = 1.0;
-                cairo_set_source_rgba(cr, 1, 1, 1, 0.08 * a);
-                cairo_rectangle(cr, x, ry + h - 2.5, w, 2.5);
-                cairo_fill(cr);
-                set_color(cr, with_alpha(t->urgency == 2 ? g_pal.fg : g_pal.color12, a));
-                cairo_rectangle(cr, x, ry + h - 2.5, w * frac, 2.5);
-                cairo_fill(cr);
-            }
-            ry += h;
+            nt_dock_draw_toast_card(cr, &g_toasts[i], i, x, ry, w, card_h[i], a, pad_y, inner_w, now);
+            ry += card_h[i];
         }
     }
 }
@@ -1072,7 +1214,8 @@ static bool nt_dock_has_drain(void) {
 
 static bool nt_dock_needs_frame(void) {
     if (!g_cfg.dock_mode) return false;
-    if (g_dock_prog.anim || g_dock_h_anim.anim || g_dock_w_anim.anim) return true;
+    if (g_dock_h_spr.active || g_dock_w_spr.active ||
+        g_dock_a_spr.active || g_dock_ghost_a.active) return true;
     if (g_osd.active && fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05) return true;
     return nt_dock_has_drain();
 }
@@ -1081,7 +1224,8 @@ static int nt_poll_ms(void) {
     double now = anim_now_sec();
     if (g_cfg.dock_mode) {
         if (g_frame_cb) return 50;
-        if (g_dock_prog.anim || g_dock_h_anim.anim || g_dock_w_anim.anim)
+        if (g_dock_h_spr.active || g_dock_w_spr.active ||
+            g_dock_a_spr.active || g_dock_ghost_a.active)
             return 8;
         if (g_osd.active && (fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05 || now >= g_osd.hide_at))
             return 8;
@@ -1114,9 +1258,12 @@ static void nt_tick_and_render(void) {
 
     if (g_cfg.dock_mode) {
         bool dock_ch = false;
-        dock_ch |= anim_tick(&g_dock_prog);
-        dock_ch |= anim_tick(&g_dock_h_anim);
-        dock_ch |= anim_tick(&g_dock_w_anim);
+        dock_ch |= dock_spring_tick(&g_dock_h_spr, now, 0.25, 3.0);
+        dock_ch |= dock_spring_tick(&g_dock_w_spr, now, 0.25, 3.0);
+        dock_ch |= dock_spring_tick(&g_dock_a_spr, now, 0.004, 0.05);
+        dock_ch |= dock_spring_tick(&g_dock_ghost_a, now, 0.005, 0.05);
+        if (!g_dock_ghost_a.active && g_dock_ghost_a.pos <= 0.01)
+            g_dock_nghost = 0;
         if (dock_ch) g_dirty = true;
 
         if (g_osd.active) {
