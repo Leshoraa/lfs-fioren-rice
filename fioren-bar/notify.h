@@ -304,8 +304,10 @@ static void osd_show(OsdKind kind, const char *icon, int pct, bool muted, const 
     g_osd.pct = pct;
     snprintf(g_osd.icon, sizeof(g_osd.icon), "%s", icon);
     snprintf(g_osd.label, sizeof(g_osd.label), "%s", label);
-    g_osd.from_pct = same ? g_osd.shown_pct : (double)pct;
+    bool rapid = (same && (now - g_osd.val_t0) < 0.085);
+    g_osd.from_pct = rapid ? (double)pct : (same ? g_osd.shown_pct : (double)pct);
     g_osd.to_pct = (double)pct;
+    if (rapid) g_osd.shown_pct = (double)pct;
     g_osd.val_t0 = now;
     g_osd.hide_at = now + g_cfg.osd_hold_sec;
     g_osd.alpha = 1.0;

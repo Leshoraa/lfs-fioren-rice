@@ -180,6 +180,7 @@ static volatile sig_atomic_t g_toggle_clip = 0;
 static volatile sig_atomic_t g_toggle_control = 0;
 static volatile sig_atomic_t g_toggle_power = 0;
 static volatile sig_atomic_t g_rec_check = 0;
+static volatile sig_atomic_t g_bl_check = 0;
 
 typedef struct {
     bool active;
@@ -387,6 +388,8 @@ static void on_sig(int sig) {
         g_toggle_power = 1;
     else if (sig == SIGRTMIN + 5)
         g_rec_check = 1;
+    else if (sig == SIGRTMIN + 6)
+        g_bl_check = 1;
     else
         g_running = 0;
 }
@@ -3427,6 +3430,7 @@ int main(void) {
     signal(SIGRTMIN + 3, on_sig);
     signal(SIGRTMIN + 4, on_sig);
     signal(SIGRTMIN + 5, on_sig);
+    signal(SIGRTMIN + 6, on_sig);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, on_sigchld);
 
@@ -3560,6 +3564,16 @@ int main(void) {
         if (g_rec_check) {
             g_rec_check = 0;
             update_rec_state();
+        }
+        if (g_bl_check) {
+            g_bl_check = 0;
+            int old_bl = g_bl.pct;
+            update_backlight();
+            if (old_bl != g_bl.pct) {
+                save_backlight_state(g_bl.pct);
+                if (g_bat_hover) g_dirty = true;
+                osd_show_brightness(g_bl.pct);
+            }
         }
         ln_tick_anim();
         wp_poll_pending_pal();
