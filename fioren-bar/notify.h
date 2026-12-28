@@ -682,25 +682,26 @@ static void nt_dock_measure_rows(cairo_t *cr, int compact_w, int *out_w, int *ou
 
     double osd_h = has_osd ? (double)g_cfg.osd_dock_h : 0.0;
     double th = osd_h;
-    double inner_w = tw - 36.0 - 14.0;
+    double inner_w = tw - 44.0 - 16.0;
     if (inner_w < 80.0) inner_w = 80.0;
 
     if (has_toast) {
+        double pad_y = g_cfg.toast_pad_y + 2.0;
         for (int i = 0; i < g_ntoasts; i++) {
             int sh = 0, bh = 0;
             PangoLayout *ls = nt_make_wrapped(cr, g_toasts[i].summary, g_cfg.font_main,
-                                              PANGO_WEIGHT_BOLD, 9.2, inner_w, &sh);
+                                              PANGO_WEIGHT_BOLD, 10.8, inner_w, &sh);
             g_object_unref(ls);
             if (g_toasts[i].body[0]) {
                 PangoLayout *lb = nt_make_wrapped(cr, g_toasts[i].body, g_cfg.font_main,
-                                                  PANGO_WEIGHT_NORMAL, 8.4, inner_w, &bh);
+                                                  PANGO_WEIGHT_NORMAL, 9.8, inner_w, &bh);
                 g_object_unref(lb);
             }
-            /* header line (~13 px) + gap (3) + summary + optional body + vertical pad */
-            double h = g_cfg.toast_pad_y + 13.0 + 3.0 + sh + (bh > 0 ? (2.0 + bh) : 0.0) + g_cfg.toast_pad_y;
+            /* header line (~16 px) + gap (4) + summary + optional body + vertical pad */
+            double h = pad_y + 16.0 + 4.0 + sh + (bh > 0 ? (3.0 + bh) : 0.0) + pad_y;
             if (g_cfg.notify_drain_bar && g_toasts[i].duration < 3600.0)
                 h += 2.5;
-            if (h < 48.0) h = 48.0;
+            if (h < 58.0) h = 58.0;
             card_h[i] = h;
             th += h;
         }
@@ -774,18 +775,18 @@ static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
         cairo_fill(cr);
 
         double cy = ry + osd_h * 0.5;
-        PangoLayout *l_ico = make_layout(cr, g_osd.icon, g_cfg.font_main, PANGO_WEIGHT_BOLD, 11.2, NULL, NULL);
-        draw_layout_left_vcenter(cr, l_ico, x + 14.0, cy, with_alpha(g_pal.fg, a));
+        PangoLayout *l_ico = make_layout(cr, g_osd.icon, g_cfg.font_main, PANGO_WEIGHT_BOLD, 12.2, NULL, NULL);
+        draw_layout_left_vcenter(cr, l_ico, x + 15.0, cy, with_alpha(g_pal.fg, a));
         g_object_unref(l_ico);
 
         const char *title = nt_osd_title();
         int tw = 0;
         PangoLayout *l_ttl = make_layout_styled(cr, title, g_cfg.font_serif,
-                                                PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 9.6, &tw, NULL);
-        draw_layout_left_vcenter(cr, l_ttl, x + 34.0, cy, with_alpha(g_pal.fg, 0.78 * a));
+                                                PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 10.8, &tw, NULL);
+        draw_layout_left_vcenter(cr, l_ttl, x + 36.0, cy, with_alpha(g_pal.fg, 0.80 * a));
         g_object_unref(l_ttl);
 
-        PangoLayout *l_lbl = make_layout(cr, g_osd.label, g_cfg.font_main, PANGO_WEIGHT_BOLD, 9.2, NULL, NULL);
+        PangoLayout *l_lbl = make_layout(cr, g_osd.label, g_cfg.font_main, PANGO_WEIGHT_BOLD, 10.2, NULL, NULL);
         PangoRectangle ink;
         pango_layout_get_extents(l_lbl, &ink, NULL);
         double lw = (double)ink.width / PANGO_SCALE;
@@ -793,12 +794,12 @@ static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
         double iy = (double)ink.y / PANGO_SCALE;
         double ih = (double)ink.height / PANGO_SCALE;
         set_color(cr, with_alpha(g_pal.fg, a));
-        cairo_move_to(cr, x + w - 14.0 - (ix + lw), cy - (iy + ih * 0.5));
+        cairo_move_to(cr, x + w - 16.0 - (ix + lw), cy - (iy + ih * 0.5));
         pango_cairo_show_layout(cr, l_lbl);
         g_object_unref(l_lbl);
 
-        double bx = x + 34.0 + tw + 10.0;
-        double bx_end = x + w - 14.0 - fmax(lw, 28.0) - 10.0;
+        double bx = x + 36.0 + tw + 10.0;
+        double bx_end = x + w - 16.0 - fmax(lw, 30.0) - 10.0;
         double bar_len = bx_end - bx;
         if (bar_len >= 24.0) {
             double track_h = 4.0;
@@ -821,30 +822,31 @@ static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
     }
 
     if (g_cfg.toast_enabled && g_ntoasts > 0) {
-        double inner_w = w - 36.0 - 14.0;
+        double pad_y = g_cfg.toast_pad_y + 2.0;
+        double inner_w = w - 44.0 - 16.0;
         if (inner_w < 80.0) inner_w = 80.0;
         for (int i = 0; i < g_ntoasts; i++) {
             ToastItem *t = &g_toasts[i];
             double h = card_h[i];
 
             set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
-            cairo_rectangle(cr, x + 12.0, ry + 0.5, w - 24.0, 1.0);
+            cairo_rectangle(cr, x + 14.0, ry + 0.5, w - 28.0, 1.0);
             cairo_fill(cr);
 
             if (g_nhits < MAX_HITS)
                 g_hits[g_nhits++] = (HitBox){ x, ry, w, h, HIT_TOAST, i };
 
             const char *ico = nt_app_icon(t->app, t->icon, t->summary, t->urgency);
-            PangoLayout *li = make_layout(cr, ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, 12.5, NULL, NULL);
-            draw_layout_left_vcenter(cr, li, x + 14.0, ry + h * 0.5,
-                                     with_alpha(t->urgency == 2 ? g_pal.color12 : g_pal.fg, a));
+            PangoLayout *li = make_layout(cr, ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, 14.5, NULL, NULL);
+            draw_layout_center(cr, li, x + 22.0, ry + h * 0.5,
+                               with_alpha(t->urgency == 2 ? g_pal.color12 : g_pal.fg, a));
             g_object_unref(li);
 
             const char *app = nt_app_display(t->app);
             PangoLayout *la = make_layout_styled(cr, app, g_cfg.font_serif,
-                                                 PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 9.2, NULL, NULL);
-            draw_layout_left_vcenter(cr, la, x + 36.0, ry + g_cfg.toast_pad_y + 6.0,
-                                     with_alpha(g_pal.fg, (t->urgency == 2 ? 0.90 : 0.62) * a));
+                                                 PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 11.2, NULL, NULL);
+            draw_layout_left_vcenter(cr, la, x + 44.0, ry + pad_y + 8.0,
+                                     with_alpha(g_pal.fg, (t->urgency == 2 ? 0.94 : 0.72) * a));
             g_object_unref(la);
 
             char meta[16];
@@ -858,30 +860,30 @@ static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
             }
             PangoLayout *lm = make_layout(cr, meta, g_cfg.font_main,
                                           t->urgency == 2 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL,
-                                          7.6, NULL, NULL);
+                                          9.2, NULL, NULL);
             PangoRectangle mink;
             pango_layout_get_extents(lm, &mink, NULL);
             set_color(cr, with_alpha(t->urgency == 2 ? g_pal.color12 : g_pal.fg,
-                                     (t->urgency == 2 ? 0.95 : 0.42) * a));
-            cairo_move_to(cr, x + w - 14.0 - ((double)mink.x + mink.width) / PANGO_SCALE,
-                          ry + g_cfg.toast_pad_y + 6.0 - ((double)mink.y + mink.height * 0.5) / PANGO_SCALE);
+                                     (t->urgency == 2 ? 0.95 : 0.52) * a));
+            cairo_move_to(cr, x + w - 16.0 - ((double)mink.x + mink.width) / PANGO_SCALE,
+                          ry + pad_y + 8.0 - ((double)mink.y + mink.height * 0.5) / PANGO_SCALE);
             pango_cairo_show_layout(cr, lm);
             g_object_unref(lm);
 
             int sh = 0;
-            double sy = ry + g_cfg.toast_pad_y + 13.0 + 2.0;
+            double sy = ry + pad_y + 16.0 + 4.0;
             PangoLayout *ls = nt_make_wrapped(cr, t->summary, g_cfg.font_main,
-                                              PANGO_WEIGHT_BOLD, 9.2, inner_w, &sh);
+                                              PANGO_WEIGHT_BOLD, 10.8, inner_w, &sh);
             set_color(cr, with_alpha(g_pal.fg, a));
-            cairo_move_to(cr, x + 36.0, sy);
+            cairo_move_to(cr, x + 44.0, sy);
             pango_cairo_show_layout(cr, ls);
             g_object_unref(ls);
 
             if (t->body[0]) {
                 PangoLayout *lb = nt_make_wrapped(cr, t->body, g_cfg.font_main,
-                                                  PANGO_WEIGHT_NORMAL, 8.4, inner_w, NULL);
-                set_color(cr, with_alpha(g_pal.fg, 0.72 * a));
-                cairo_move_to(cr, x + 36.0, sy + sh + 2.0);
+                                                  PANGO_WEIGHT_NORMAL, 9.8, inner_w, NULL);
+                set_color(cr, with_alpha(g_pal.fg, 0.78 * a));
+                cairo_move_to(cr, x + 44.0, sy + sh + 3.0);
                 pango_cairo_show_layout(cr, lb);
                 g_object_unref(lb);
             }
