@@ -347,30 +347,52 @@ static inline void v_ic_pm(cairo_t *cr, double cx, double cy, double sz, bool pl
 }
 
 static inline void v_ic_rotate(cairo_t *cr, double cx, double cy, double sz, VCol c) {
+    /* Standard clockwise rotate icon: 280-deg arc ending at 12:30 with tangent arrowhead */
     cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.6);
+    v_setc(cr, c); cairo_set_line_width(cr, 1.5);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    double r = sz * 0.38;
-    cairo_arc(cr, cx, cy, r, -M_PI * 0.2, M_PI * 1.15);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    double r = sz * 0.39;
+    double a0 = 0.22 * M_PI;   /* ~4 o'clock (open gap on upper-right) */
+    double a1 = 1.62 * M_PI;   /* ~12:30 (arrowhead tip) */
+    cairo_arc(cr, cx, cy, r, a0, a1);
     cairo_stroke(cr);
-    double ax = cx + r * cos(-M_PI * 0.2), ay = cy + r * sin(-M_PI * 0.2);
+    /* Tangent unit vector at a1 moving clockwise (increasing angle in screen coords) */
+    double ax = cx + r * cos(a1), ay = cy + r * sin(a1);
+    double tx = -sin(a1), ty = cos(a1);   /* forward tangent */
+    double nx =  cos(a1), ny = sin(a1);   /* outward normal */
+    double hl = sz * 0.21, hw = sz * 0.20;
     cairo_new_path(cr);
-    cairo_move_to(cr, ax - 4.0, ay - 2.2);
-    cairo_line_to(cr, ax + 0.2, ay + 0.2);
-    cairo_line_to(cr, ax + 2.2, ay - 4.2);
+    cairo_move_to(cr, ax - tx * hl * 0.8 + nx * hw, ay - ty * hl * 0.8 + ny * hw);
+    cairo_line_to(cr, ax + tx * 1.1, ay + ty * 1.1);
+    cairo_line_to(cr, ax - tx * hl * 1.1 - nx * hw, ay - ty * hl * 1.1 - ny * hw);
     cairo_stroke(cr);
     cairo_restore(cr);
 }
 
 static inline void v_ic_flip(cairo_t *cr, double cx, double cy, double sz, VCol c) {
+    /* Symmetric horizontal flip icon: clean axis + balanced solid/outlined triangles */
     cairo_save(cr); cairo_new_path(cr);
-    v_setc(cr, c); cairo_set_line_width(cr, 1.4);
-    double r = sz * 0.40;
-    cairo_move_to(cr, cx, cy - r); cairo_line_to(cr, cx, cy + r); cairo_stroke(cr);
-    cairo_move_to(cr, cx - 3, cy - r * 0.65); cairo_line_to(cr, cx - r * 0.95, cy + r * 0.60);
-    cairo_line_to(cr, cx - 3, cy + r * 0.60); cairo_close_path(cr); cairo_fill(cr);
-    cairo_move_to(cr, cx + 3, cy - r * 0.65); cairo_line_to(cr, cx + r * 0.95, cy + r * 0.60);
-    cairo_line_to(cr, cx + 3, cy + r * 0.60); cairo_close_path(cr); cairo_stroke(cr);
+    v_setc(cr, c); cairo_set_line_width(cr, 1.35);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    double hy = sz * 0.38, ox = sz * 0.42, gap = sz * 0.12;
+    cairo_move_to(cr, cx, cy - hy); cairo_line_to(cr, cx, cy + hy);
+    cairo_stroke(cr);
+    /* Left filled triangle */
+    cairo_new_path(cr);
+    cairo_move_to(cr, cx - gap, cy - hy * 0.68);
+    cairo_line_to(cr, cx - ox,  cy + hy * 0.68);
+    cairo_line_to(cr, cx - gap, cy + hy * 0.68);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+    /* Right outlined triangle (exact mirror) */
+    cairo_new_path(cr);
+    cairo_move_to(cr, cx + gap, cy - hy * 0.68);
+    cairo_line_to(cr, cx + ox,  cy + hy * 0.68);
+    cairo_line_to(cr, cx + gap, cy + hy * 0.68);
+    cairo_close_path(cr);
+    cairo_stroke(cr);
     cairo_restore(cr);
 }
 

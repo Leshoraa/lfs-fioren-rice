@@ -2,11 +2,15 @@
 #include <cairo/cairo.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -88,7 +92,10 @@ typedef struct {
 /* Globals */
 static volatile sig_atomic_t g_running = 1;
 static FmState g_st;
-static uint64_t g_nav_gen = 1;
+static _Atomic uint64_t g_nav_gen = 1;
+static char g_ffmpeg_path[512] = "";
+static bool g_ffmpeg_checked = false;
+static pthread_mutex_t g_ff_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 /* Wayland state */
 static struct wl_display *g_dpy = NULL;
@@ -269,22 +276,119 @@ static void push_result(const FmJobResult *r) {
     }
 }
 
-static bool decode_thumb_buf(const char *path, int max_side,
-                             unsigned char **out_px, int *out_w, int *out_h,
-                             int *out_stride, int *orig_w, int *orig_h) {
-    struct stat st;
-    if (stat(path, &st) != 0) return false;
-    if (st.st_size > (off_t)g_cfg.thumb_max_mb * 1024 * 1024) return false;
-    int iw = 0, ih = 0, comp = 0;
-    unsigned char *raw = stbi_load(path, &iw, &ih, &comp, 4);
-    if (!raw || iw <= 0 || ih <= 0) {
-        if (raw) stbi_image_free(raw);
+static const char *get_ffmpeg_bin(void) {
+    pthread_mutex_lock(&g_ff_mtx);
+    if (!g_ffmpeg_checked) {
+        g_ffmpeg_checked = true;
+        const char *path = getenv("PATH");
+        if (path) {
+            char buf[4096];
+            snprintf(buf, sizeof(buf), "%s", path);
+            char *save = NULL;
+            for (char *d = strtok_r(buf, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
+                char cand[1024];
+                snprintf(cand, sizeof(cand), "%s/ffmpeg", d);
+                if (access(cand, X_OK) == 0) {
+                    snprintf(g_ffmpeg_path, sizeof(g_ffmpeg_path), "%s", cand);
+                    break;
+                }
+            }
+        }
+        if (!g_ffmpeg_path[0]) {
+            glob_t g = {0};
+            if (glob("/nix/store/*ffmpeg*/bin/ffmpeg", 0, NULL, &g) == 0) {
+                for (size_t i = 0; i < g.gl_pathc; i++) {
+                    if (access(g.gl_pathv[i], X_OK) == 0) {
+                        snprintf(g_ffmpeg_path, sizeof(g_ffmpeg_path), "%s", g.gl_pathv[i]);
+                        break;
+                    }
+                }
+            }
+            globfree(&g);
+        }
+    }
+    pthread_mutex_unlock(&g_ff_mtx);
+    return g_ffmpeg_path[0] ? g_ffmpeg_path : NULL;
+}
+
+static uint64_t thumb_hash_key(const char *path, const struct stat *st) {
+    uint64_t h = 14695981039346656037ULL;
+    const unsigned char *p = (const unsigned char *)path;
+    while (*p) { h ^= *p++; h *= 1099511628211ULL; }
+    uint64_t meta[3] = { (uint64_t)st->st_mtim.tv_sec, (uint64_t)st->st_mtim.tv_nsec, (uint64_t)st->st_size };
+    p = (const unsigned char *)meta;
+    for (size_t i = 0; i < sizeof(meta); i++) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+static bool thumb_cache_path(const char *path, const struct stat *st, char *out, size_t cap) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return false;
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/.cache/fioren-fm/thumbs", home);
+    zip_mkdir_p(dir);
+    uint64_t h = thumb_hash_key(path, st);
+    snprintf(out, cap, "%s/%016llx.jpg", dir, (unsigned long long)h);
+    return true;
+}
+
+/* Low-CPU, nice+10, single-threaded ffmpeg frame extract with hard 4s timeout and atomic cache write. */
+static bool extract_video_thumb_cache(const char *src, const char *cache_jpg, const char *seek_ss) {
+    const char *ff = get_ffmpeg_bin();
+    if (!ff) return false;
+    char tmp[1088];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cache_jpg, (long)getpid());
+    unlink(tmp);
+
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        setpriority(PRIO_PROCESS, 0, 10);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
+        char *av[] = {
+            (char *)ff, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-threads", "1", "-ss", (char *)seek_ss, "-i", (char *)src,
+            "-an", "-sn", "-dn", "-frames:v", "1",
+            "-vf", "scale=200:200:force_original_aspect_ratio=decrease",
+            "-q:v", "5", "-y", tmp, NULL
+        };
+        execv(ff, av);
+        _exit(127);
+    }
+
+    int status = 0;
+    double deadline = now_sec() + 4.0;
+    bool done = false;
+    while (now_sec() < deadline) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) { done = true; break; }
+        if (r < 0) { done = true; status = 1; break; }
+        usleep(12000);
+    }
+    if (!done) {
+        kill(pid, SIGTERM);
+        usleep(25000);
+        if (waitpid(pid, &status, WNOHANG) == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+        }
+        unlink(tmp);
         return false;
     }
-    *orig_w = iw;
-    *orig_h = ih;
+
+    struct stat tst;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && stat(tmp, &tst) == 0 && tst.st_size > 128) {
+        if (rename(tmp, cache_jpg) == 0) return true;
+    }
+    unlink(tmp);
+    return false;
+}
+
+static bool rgba_to_thumb_argb(const unsigned char *raw, int iw, int ih, int max_side,
+                               unsigned char **out_px, int *out_w, int *out_h, int *out_stride) {
     int dw = iw, dh = ih;
-    unsigned char *use = raw;
+    unsigned char *use = (unsigned char *)raw;
     bool free_use = false;
     if (iw > max_side || ih > max_side) {
         double f = (double)max_side / (double)(iw > ih ? iw : ih);
@@ -297,7 +401,6 @@ static bool decode_thumb_buf(const char *path, int max_side,
     unsigned char *dst = calloc((size_t)stride * (size_t)dh, 1);
     if (!dst) {
         if (free_use) free(use);
-        stbi_image_free(raw);
         return false;
     }
     for (int y = 0; y < dh; y++) {
@@ -305,23 +408,91 @@ static bool decode_thumb_buf(const char *path, int max_side,
         const unsigned char *sp = use + (size_t)y * (size_t)dw * 4u;
         for (int x = 0; x < dw; x++) {
             uint32_t r = sp[x * 4 + 0], g = sp[x * 4 + 1], b = sp[x * 4 + 2], a = sp[x * 4 + 3];
-            if (a == 255) {
-                row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
-            } else if (a > 0) {
-                r = (r * a + 127) / 255;
-                g = (g * a + 127) / 255;
-                b = (b * a + 127) / 255;
+            if (a == 255) row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            else if (a > 0) {
+                r = (r * a + 127) / 255; g = (g * a + 127) / 255; b = (b * a + 127) / 255;
                 row[x] = (a << 24) | (r << 16) | (g << 8) | b;
             }
         }
     }
     if (free_use) free(use);
-    stbi_image_free(raw);
     *out_px = dst;
     *out_w = dw;
     *out_h = dh;
     *out_stride = stride;
     return true;
+}
+
+static bool decode_thumb_buf(const char *path, int max_side,
+                             unsigned char **out_px, int *out_w, int *out_h,
+                             int *out_stride, int *orig_w, int *orig_h) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
+    bool is_vid = fs_is_video(path);
+    if (!is_vid && st.st_size > (off_t)g_cfg.thumb_max_mb * 1024 * 1024) return false;
+
+    char cpath[1024] = "";
+    bool have_cache = thumb_cache_path(path, &st, cpath, sizeof(cpath));
+    if (have_cache && access(cpath, R_OK) == 0) {
+        int cw = 0, ch = 0, cc = 0;
+        unsigned char *cr = stbi_load(cpath, &cw, &ch, &cc, 4);
+        if (cr && cw > 0 && ch > 0) {
+            *orig_w = cw; *orig_h = ch;
+            bool ok = rgba_to_thumb_argb(cr, cw, ch, max_side, out_px, out_w, out_h, out_stride);
+            stbi_image_free(cr);
+            if (ok) return true;
+        }
+        if (cr) stbi_image_free(cr);
+    }
+
+    if (is_vid) {
+        if (!have_cache) return false;
+        if (!extract_video_thumb_cache(path, cpath, "1") &&
+            !extract_video_thumb_cache(path, cpath, "0"))
+            return false;
+        int cw = 0, ch = 0, cc = 0;
+        unsigned char *cr = stbi_load(cpath, &cw, &ch, &cc, 4);
+        if (!cr || cw <= 0 || ch <= 0) { if (cr) stbi_image_free(cr); return false; }
+        *orig_w = cw; *orig_h = ch;
+        bool ok = rgba_to_thumb_argb(cr, cw, ch, max_side, out_px, out_w, out_h, out_stride);
+        stbi_image_free(cr);
+        return ok;
+    }
+
+    int iw = 0, ih = 0, comp = 0;
+    unsigned char *raw = stbi_load(path, &iw, &ih, &comp, 4);
+    if (!raw || iw <= 0 || ih <= 0) {
+        if (raw) stbi_image_free(raw);
+        return false;
+    }
+    *orig_w = iw;
+    *orig_h = ih;
+#if FIOREN_HAVE_JPEG
+    /* Save opaque scaled RGB JPEG thumbnail to disk cache for instant subsequent opens */
+    if (have_cache && comp == 3 && (iw > 320 || ih > 320)) {
+        double f = 200.0 / (double)(iw > ih ? iw : ih);
+        int cw = (int)fmax(1.0, lround(iw * f));
+        int ch = (int)fmax(1.0, lround(ih * f));
+        unsigned char *crs = img_box_resize(raw, iw, ih, 4, cw, ch);
+        unsigned char *rgb = crs ? malloc((size_t)cw * (size_t)ch * 3u) : NULL;
+        if (crs && rgb) {
+            for (size_t i = 0; i < (size_t)cw * (size_t)ch; i++) {
+                rgb[i * 3 + 0] = crs[i * 4 + 0];
+                rgb[i * 3 + 1] = crs[i * 4 + 1];
+                rgb[i * 3 + 2] = crs[i * 4 + 2];
+            }
+            char tmp[1088];
+            snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cpath, (long)getpid());
+            if (img_write_jpeg(tmp, rgb, cw, ch, 82)) rename(tmp, cpath);
+            else unlink(tmp);
+        }
+        free(rgb);
+        free(crs);
+    }
+#endif
+    bool ok = rgba_to_thumb_argb(raw, iw, ih, max_side, out_px, out_w, out_h, out_stride);
+    stbi_image_free(raw);
+    return ok;
 }
 
 static void *worker_main(void *arg) {
@@ -349,6 +520,7 @@ static void *worker_main(void *arg) {
         char err[160] = "";
         switch (j.kind) {
         case JOB_THUMB:
+            if (j.gen != atomic_load(&g_nav_gen)) { free_job(&j); continue; }
             res.ok = decode_thumb_buf(j.out_path, j.thumb_max, &res.thumb_px,
                                       &res.thumb_w, &res.thumb_h, &res.thumb_stride,
                                       &res.img_w, &res.img_h);
@@ -482,23 +654,48 @@ static void *worker_main(void *arg) {
 }
 
 static void queue_visible_thumbs(void) {
-    if (!g_cfg.show_thumbnails || g_st.in_apps) return;
+    if (!g_cfg.show_thumbnails || g_st.in_apps || g_st.nentries <= 0) return;
     if (g_st.view_mode != VIEW_THUMB && g_st.view_mode != VIEW_ICON) return;
-    int max_side = (g_st.view_mode == VIEW_THUMB) ? g_cfg.thumb_size : g_cfg.icon_size;
-    int queued = 0;
-    for (int i = 0; i < g_st.nentries && queued < 6; i++) {
+    int inflight = 0;
+    for (int i = 0; i < g_st.nentries; i++) {
         FmEntry *e = &g_st.entries[i];
-        if (e->is_dir || !fs_is_image(e->name) || e->thumb_px || e->thumb_queued || e->thumb_failed)
-            continue;
-        FmJob j = {0};
-        j.kind = JOB_THUMB;
-        j.gen = g_nav_gen;
-        j.entry_idx = i;
-        j.thumb_max = max_side;
-        snprintf(j.out_path, sizeof(j.out_path), "%s", e->full);
-        if (enqueue_job(&j)) {
-            e->thumb_queued = true;
-            queued++;
+        if (e->thumb_queued && !e->thumb_px && !e->thumb_failed) inflight++;
+    }
+    /* Keep at most 2 thumbnail jobs in flight so navigation stays instant and CPU stays calm */
+    if (inflight >= 2) return;
+
+    int cols = 1;
+    double row_h = 120.0, top_pad = 16.0;
+    fm_grid_metrics(&g_st, NULL, &cols, &row_h, &top_pad);
+    double vh = g_st.view_h > 10.0 ? g_st.view_h : (double)g_st.win_h;
+    int r0 = (int)fmax(0.0, floor((g_st.scroll_y - top_pad) / fmax(1.0, row_h)) - 1);
+    int r1 = (int)ceil((g_st.scroll_y + vh - top_pad) / fmax(1.0, row_h)) + 1;
+    int i_start = r0 * cols;
+    int i_end = (r1 + 1) * cols;
+    if (i_start < 0) i_start = 0;
+    if (i_end > g_st.nentries) i_end = g_st.nentries;
+
+    int max_side = (g_st.view_mode == VIEW_THUMB) ? g_cfg.thumb_size : g_cfg.icon_size;
+    uint64_t gen = atomic_load(&g_nav_gen);
+    int budget = 2 - inflight;
+    /* Pass 1: currently visible rows; Pass 2: anything remaining */
+    for (int pass = 0; pass < 2 && budget > 0; pass++) {
+        int lo = (pass == 0) ? i_start : 0;
+        int hi = (pass == 0) ? i_end : g_st.nentries;
+        for (int i = lo; i < hi && budget > 0; i++) {
+            FmEntry *e = &g_st.entries[i];
+            if (e->is_dir || e->thumb_px || e->thumb_queued || e->thumb_failed) continue;
+            if (!fs_is_image(e->name) && !fs_is_video(e->name)) continue;
+            FmJob j = {0};
+            j.kind = JOB_THUMB;
+            j.gen = gen;
+            j.entry_idx = i;
+            j.thumb_max = max_side;
+            snprintf(j.out_path, sizeof(j.out_path), "%s", e->full);
+            if (enqueue_job(&j)) {
+                e->thumb_queued = true;
+                budget--;
+            }
         }
     }
 }
@@ -517,7 +714,7 @@ static void reload_dir(bool keep_sel) {
     if (keep_sel && g_st.focus_idx >= 0 && g_st.focus_idx < g_st.nentries)
         snprintf(saved_sel, sizeof(saved_sel), "%s", g_st.entries[g_st.focus_idx].name);
 
-    g_nav_gen++;
+    atomic_fetch_add(&g_nav_gen, 1);
     fs_free_entries_thumbs(g_st.entries, g_st.nentries);
     g_st.nentries = 0;
     g_st.hidden_cnt = 0;
@@ -613,7 +810,7 @@ static void drain_worker_results(void) {
         pthread_mutex_unlock(&g_jq_mtx);
 
         if (r.kind == JOB_THUMB) {
-            if (r.gen == g_nav_gen && r.entry_idx >= 0 && r.entry_idx < g_st.nentries) {
+            if (r.gen == atomic_load(&g_nav_gen) && r.entry_idx >= 0 && r.entry_idx < g_st.nentries) {
                 FmEntry *e = &g_st.entries[r.entry_idx];
                 if (r.ok && r.thumb_px) {
                     free(e->thumb_px);
