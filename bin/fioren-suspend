@@ -30,24 +30,17 @@ apply_charge_limit
 sync
 echo mem > /sys/power/state
 
-# Wait for s2idle EC/WMI resume to finish (TN3402QA takes ~1.5-3s before DEVS
-# writes stick reliably). Bounce 0 -> saved level with workqueue spacing so
-# asus-nb-wmi actually emits a real DEVS call instead of coalescing the writes.
-sleep 2.0
+# Wait for s2idle EC/WMI resume to finish, restore charge threshold, and do a
+# single clean 0 -> saved-level bounce so asus-nb-wmi emits a real DEVS call
+# without flickering multiple times.
+sleep 1.5
 apply_charge_limit
 if [ -n "$KBD_LED" ] && [ -n "$KBD_VAL" ] && [ -w "$KBD_LED" ]; then
     if [ "$KBD_VAL" != "0" ]; then
         printf '0\n' > "$KBD_LED" 2>/dev/null || true
-        sleep 0.4
+        sleep 0.25
     fi
     printf '%s\n' "$KBD_VAL" > "$KBD_LED" 2>/dev/null || true
-    # Second spaced bounce catches slow EC resume without unloading asus_nb_wmi.
-    if [ "$KBD_VAL" != "0" ]; then
-        sleep 1.2
-        printf '0\n' > "$KBD_LED" 2>/dev/null || true
-        sleep 0.4
-        printf '%s\n' "$KBD_VAL" > "$KBD_LED" 2>/dev/null || true
-    fi
 elif [ -x /usr/local/bin/fioren-hwctl ]; then
     /usr/local/bin/fioren-hwctl -q kbd restore || true
 fi
