@@ -29,6 +29,11 @@ typedef struct {
 
 static bool g_ln_open = false;
 static double g_ln_prog = 0.0;
+static bool g_ln_open_from_dock = false;
+static double g_ln_open_start_w = 0.0;
+static double g_ln_open_start_h = 0.0;
+static bool nt_dock_take_open_state(double *out_w, double *out_ext_h);
+static void nt_dock_reset_all(void);
 static double g_ln_anim_t0 = 0.0;
 static double g_ln_anim_dur = 0.15;
 static double g_ln_anim_from = 0.0;
@@ -898,6 +903,9 @@ static void ln_open(void) {
                   : (g_frac_scale > 0.0 ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
         ln_ensure_wp(sc);
     }
+    if (g_ln_prog <= 0.001) {
+        g_ln_open_from_dock = nt_dock_take_open_state(&g_ln_open_start_w, &g_ln_open_start_h);
+    }
     g_ln_anim_from = g_ln_prog;
     g_ln_anim_to = 1.0;
     g_ln_anim_dur = g_cfg.ln_anim_open;
@@ -917,6 +925,7 @@ static void ln_open(void) {
 static void ln_close(void) {
     if (!g_ln_open && g_ln_prog <= 0.0) return;
     g_ln_open = false;
+    g_ln_open_from_dock = false;
     g_kbd_rep_key = 0;
     g_ln_sel_anim = false;
     g_ln_anim_from = g_ln_prog;
@@ -970,8 +979,13 @@ static void ln_tick_anim(void) {
         if (p >= 1.0) {
             g_ln_prog = g_ln_anim_to;
             g_ln_animating = false;
-            if (!g_ln_open && g_ln_prog <= 0.001) {
+            if (g_ln_open && g_ln_prog >= 0.999) {
+                g_ln_open_from_dock = false;
+                nt_dock_reset_all();
+            } else if (!g_ln_open && g_ln_prog <= 0.001) {
                 g_ln_prog = 0.0;
+                g_ln_open_from_dock = false;
+                nt_dock_reset_all();
                 ln_free_entries();
                 wp_free_all();
                 clip_free_surfaces();

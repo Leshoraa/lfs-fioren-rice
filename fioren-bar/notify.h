@@ -796,6 +796,21 @@ static bool nt_dock_has_ghost(void) { return g_dock_nghost > 0; }
 static bool nt_dock_has_active_content(void) {
     return (g_cfg.toast_enabled && g_ntoasts > 0) || (g_cfg.osd_enabled && g_osd.active);
 }
+static bool nt_dock_take_open_state(double *out_w, double *out_ext_h) {
+    if (!g_cfg.dock_mode || g_dock_h_spr.pos <= 0.5) return false;
+    if (out_w) *out_w = g_dock_w_spr.pos;
+    if (out_ext_h) *out_ext_h = g_dock_h_spr.pos;
+    return true;
+}
+static void nt_dock_reset_all(void) {
+    dock_spring_reset(&g_dock_h_spr, 0.0);
+    dock_spring_reset(&g_dock_w_spr, 0.0);
+    dock_spring_reset(&g_dock_a_spr, 0.0);
+    dock_spring_reset(&g_dock_ghost_a, 0.0);
+    g_dock_nghost = 0;
+    g_dock_last_want = false;
+    g_dock_last_open_h = 0.0;
+}
 static bool g_dock_blend_active = false;
 static void nt_dock_clear_blend(void) { g_dock_blend_active = false; }
 

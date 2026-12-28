@@ -2584,6 +2584,25 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
                 bar_h = (int)ceil(g_cfg.bar_height + panel_cur_ext);
                 rad = g_cfg.radius + (10.0 - g_cfg.radius) * lt;
             }
+        } else if (g_ln_open && g_ln_open_from_dock && g_cfg.dock_mode && lt < 0.999) {
+            nt_dock_clear_blend();
+            double start_w = fmax((double)compact_w, g_ln_open_start_w);
+            double start_h = fmax(0.0, g_ln_open_start_h);
+            bar_w = (int)ceil(start_w + (target_w - start_w) * lt);
+            bar_h = (int)ceil(g_cfg.bar_height + start_h + (panel_h + 2.0 - start_h) * lt);
+            rad = 8.0 + (10.0 - 8.0) * lt;
+            double toast_fade_a = 1.0 - lt / 0.35;
+            if (toast_fade_a < 0.0) toast_fade_a = 0.0;
+            if (toast_fade_a > 1.0) toast_fade_a = 1.0;
+            if (toast_fade_a > 0.01 && (nt_dock_has_active_content() || nt_dock_has_ghost())) {
+                int dw = compact_w, dh = 0;
+                nt_dock_measure_rows(cr, compact_w, &dw, &dh, &dock_osd_h, dock_card_h);
+                ln_close_dock = true;
+                ln_close_dock_a = toast_fade_a;
+            }
+            ln_close_panel_fade = (lt - 0.12) / 0.65;
+            if (ln_close_panel_fade < 0.0) ln_close_panel_fade = 0.0;
+            if (ln_close_panel_fade > 1.0) ln_close_panel_fade = 1.0;
         } else {
             nt_dock_clear_blend();
             bar_w = (int)p_bar_w;
@@ -2827,10 +2846,15 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
         }
 
         if (g_ln_prog > 0.001) {
-            double ba = (lt - 0.18) / 0.82;
-            if (ba < 0.0) ba = 0.0;
-            if (ba > 1.0) ba = 1.0;
-            ba *= g_ln_content_a.cur * ln_close_panel_fade;
+            double ba;
+            if (g_ln_open && g_ln_open_from_dock && lt < 0.999) {
+                ba = g_ln_content_a.cur * ln_close_panel_fade;
+            } else {
+                ba = (lt - 0.18) / 0.82;
+                if (ba < 0.0) ba = 0.0;
+                if (ba > 1.0) ba = 1.0;
+                ba *= g_ln_content_a.cur * ln_close_panel_fade;
+            }
             double panel_w = ln_mode_w(g_ln_mode);
             double panel_h = ln_mode_h(g_ln_mode);
             double lw_full = fmax((double)compact_w, panel_w);
