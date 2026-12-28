@@ -224,7 +224,7 @@ if [ "$WITH_DOAS" -eq 1 ] || [ "$WITH_NIX" -eq 1 ]; then
 fi
 
 echo "[2/8] Installing /etc configs & /usr/local helpers"
-install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d" \
+install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d" "$TARGET/etc/modprobe.d" \
     "$TARGET/etc/udev/rules.d" "$TARGET/etc/fioren-bar" "$TARGET/etc/progressive" \
     "$TARGET/etc/underterm" "$TARGET/etc/fioren-fm" "$TARGET/etc/gtk-3.0" "$TARGET/etc/gtk-4.0" \
     "$TARGET/etc/fonts" "$TARGET/etc/fioren-templates" \
@@ -255,6 +255,7 @@ install -m 644 "$REPO/etc/fioren-templates/btop.conf"             "$TARGET/etc/f
 install -m 644 "$REPO/etc/fioren-templates/vscodium-settings.json" "$TARGET/etc/fioren-templates/vscodium-settings.json"
 install -m 644 "$REPO/etc/nix/nix.conf"                 "$TARGET/etc/nix/nix.conf"
 install -m 755 "$REPO/etc/local.d/vivobook-sysfs.start" "$TARGET/etc/local.d/vivobook-sysfs.start"
+install -m 644 "$REPO/etc/modprobe.d/asus-wmi.conf"     "$TARGET/etc/modprobe.d/asus-wmi.conf"
 install -m 644 "$REPO/etc/udev/rules.d/50-amd-epp.rules"   "$TARGET/etc/udev/rules.d/50-amd-epp.rules"
 install -m 644 "$REPO/etc/udev/rules.d/80-uinput.rules"    "$TARGET/etc/udev/rules.d/80-uinput.rules"
 install -m 644 "$REPO/etc/udev/rules.d/90-backlight.rules" "$TARGET/etc/udev/rules.d/90-backlight.rules"

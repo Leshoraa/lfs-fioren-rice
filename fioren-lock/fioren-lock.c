@@ -80,6 +80,7 @@ static struct wl_compositor *g_comp = NULL;
 static struct wl_shm *g_shm = NULL;
 static struct wl_seat *g_seat = NULL;
 static struct wl_keyboard *g_kb = NULL;
+static struct wl_pointer *g_ptr = NULL;
 static struct ext_session_lock_manager_v1 *g_lock_mgr = NULL;
 static struct ext_session_lock_v1 *g_lock = NULL;
 static struct wl_list g_outputs;
@@ -93,7 +94,22 @@ static char g_user[64] = "user";
 static char g_host[32] = "LFS";
 static char g_wp_path[512] = "";
 static char g_media[128] = "";
+static char g_media_artist[96] = "";
+static char g_media_title[128] = "";
+static bool g_media_active = false;
 static bool g_media_playing = false;
+static bool g_media_pinned = false;
+static bool g_media_hover = false;
+static bool g_media_want = false;
+static double g_media_anim = 0.0;
+static double g_media_anim_from = 0.0;
+static double g_media_anim_ts = -100.0;
+static double g_media_poll_ts = -100.0;
+static double g_media_recheck_ts = -100.0;
+static int g_media_btn_hover = -1;
+static double g_ptr_x = -1.0, g_ptr_y = -1.0;
+static bool g_ptr_inside = false;
+static int g_last_w = 1920, g_last_h = 1200;
 
 static int g_bat_pct = -1;
 static bool g_ac_online = false;
@@ -106,6 +122,8 @@ static size_t g_pw_len = 0;
 static int g_wrong_dots = 0;
 static bool g_caps = false;
 static bool g_ctrl = false;
+static bool g_super = false;
+static bool g_alt = false;
 static bool g_wrong = false;
 static bool g_running = true;
 static bool g_locked = false;
@@ -191,6 +209,150 @@ static void load_wallpaper_path(void) {
         g_wp_path[0] = 0;
 }
 
+static void utf8_trunc(const char *src, char *dst, size_t cap, int max_cp) {
+    if (cap == 0) return;
+    if (!src || !src[0]) { dst[0] = 0; return; }
+    int total = 0;
+    for (const char *p = src; *p; p++)
+        if (((unsigned char)*p & 0xC0) != 0x80) total++;
+    if (total <= max_cp) {
+        snprintf(dst, cap, "%s", src);
+        return;
+    }
+    int keep = max_cp > 1 ? max_cp - 1 : 1;
+    int seen = 0;
+    size_t i = 0, o = 0;
+    while (src[i] && o + 4 < cap) {
+        unsigned char c = (unsigned char)src[i];
+        if ((c & 0xC0) != 0x80) {
+            if (seen >= keep) break;
+            seen++;
+        }
+        dst[o++] = (char)c;
+        i++;
+    }
+    if (o + 3 < cap) {
+        dst[o++] = (char)0xe2;
+        dst[o++] = (char)0x80;
+        dst[o++] = (char)0xa6;
+    }
+    dst[o] = 0;
+}
+
+static void refresh_media(void) {
+    g_media_poll_ts = now_sec();
+    g_media[0] = 0;
+    g_media_artist[0] = 0;
+    g_media_title[0] = 0;
+    g_media_active = false;
+    g_media_playing = false;
+    FILE *mp = popen("playerctl metadata --format '{{status}}\t{{artist}}\t{{title}}' 2>/dev/null", "r");
+    if (!mp) return;
+    char line[384];
+    if (fgets(line, sizeof(line), mp)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        char *t1 = strchr(line, '\t');
+        if (t1) {
+            *t1++ = 0;
+            char *t2 = strchr(t1, '\t');
+            if (t2) *t2++ = 0;
+            if (!strcmp(line, "Playing") || !strcmp(line, "Paused")) {
+                g_media_active = true;
+                g_media_playing = !strcmp(line, "Playing");
+                if (t1[0]) snprintf(g_media_artist, sizeof(g_media_artist), "%.95s", t1);
+                if (t2 && t2[0]) snprintf(g_media_title, sizeof(g_media_title), "%.127s", t2);
+                if (g_media_artist[0] && g_media_title[0])
+                    snprintf(g_media, sizeof(g_media), "%.40s \u2014 %.56s", g_media_artist, g_media_title);
+                else if (g_media_title[0])
+                    snprintf(g_media, sizeof(g_media), "%.90s", g_media_title);
+                else if (g_media_artist[0])
+                    snprintf(g_media, sizeof(g_media), "%.90s", g_media_artist);
+            }
+        }
+    }
+    pclose(mp);
+}
+
+static void spawn_playerctl(const char *cmd) {
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        pid_t gp = fork();
+        if (gp == 0) {
+            int fd = open("/dev/null", O_RDWR);
+            if (fd >= 0) {
+                dup2(fd, STDIN_FILENO);
+                dup2(fd, STDOUT_FILENO);
+                dup2(fd, STDERR_FILENO);
+                if (fd > 2) close(fd);
+            }
+            char *const args[] = { "playerctl", (char *)cmd, NULL };
+            execvp("playerctl", args);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) ;
+}
+
+static void update_media_anim(double now) {
+    double target = g_media_want ? 1.0 : 0.0;
+    if (g_media_anim_ts < 0.0) {
+        g_media_anim = target;
+        return;
+    }
+    double dt = now - g_media_anim_ts;
+    double dur = g_media_want ? 0.18 : 0.14;
+    if (dt >= dur) {
+        g_media_anim = target;
+        g_media_anim_ts = -100.0;
+        return;
+    }
+    if (dt < 0.0) dt = 0.0;
+    double t = dt / dur;
+    double inv = 1.0 - t;
+    double ease = 1.0 - inv * inv * inv;
+    g_media_anim = g_media_anim_from + (target - g_media_anim_from) * ease;
+}
+
+static void set_media_want(bool want) {
+    if (want == g_media_want) return;
+    double now = now_sec();
+    update_media_anim(now);
+    g_media_want = want;
+    g_media_anim_from = g_media_anim;
+    g_media_anim_ts = now;
+    if (want) refresh_media();
+    g_dirty = true;
+}
+
+static double lock_scale(int W, int H) {
+    double sc = fmin((double)W / 1920.0, (double)H / 1200.0);
+    if (sc < 0.65) sc = 0.65;
+    if (sc > 1.50) sc = 1.50;
+    return sc;
+}
+
+static void media_card_rect(double vh, double *ox, double *oy, double *ow, double *oh) {
+    *ow = 340.0;
+    *oh = 74.0;
+    *ox = 28.0;
+    *oy = vh - 54.0 - *oh;
+}
+
+static int media_hit_button(double vx, double vy, double vh) {
+    double cx, cy, cw, ch;
+    media_card_rect(vh, &cx, &cy, &cw, &ch);
+    double bcy = cy + ch * 0.5;
+    if (vy < bcy - 20.0 || vy > bcy + 20.0) return -1;
+    if (vx >= cx + cw - 100.0 && vx <= cx + cw - 72.0) return 0; /* Prev */
+    if (vx >= cx + cw - 70.0  && vx <= cx + cw - 38.0) return 1; /* Play/Pause */
+    if (vx >= cx + cw - 36.0  && vx <= cx + cw - 8.0)  return 2; /* Next */
+    return -1;
+}
+
 static void refresh_sys_info(bool force) {
     double now = now_sec();
     if (!force && now - g_sys_poll_ts < 5.0) return;
@@ -258,34 +420,9 @@ static void refresh_sys_info(bool force) {
         fclose(f);
     }
 
-    /* Media (only polled once on lock start to keep idle cost zero) */
+    /* Media (only polled once on lock start or while controller is visible) */
     if (force) {
-        g_media[0] = 0;
-        g_media_playing = false;
-        FILE *mp = popen("playerctl metadata --format '{{status}}\t{{artist}}\t{{title}}' 2>/dev/null", "r");
-        if (mp) {
-            char line[256];
-            if (fgets(line, sizeof(line), mp)) {
-                size_t n = strlen(line);
-                while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-                char *t1 = strchr(line, '\t');
-                if (t1) {
-                    *t1++ = 0;
-                    char *t2 = strchr(t1, '\t');
-                    if (t2) *t2++ = 0;
-                    if (!strcmp(line, "Playing") || !strcmp(line, "Paused")) {
-                        g_media_playing = !strcmp(line, "Playing");
-                        if (t1[0] && t2 && t2[0])
-                            snprintf(g_media, sizeof(g_media), "%.40s \u2014 %.56s", t1, t2);
-                        else if (t2 && t2[0])
-                            snprintf(g_media, sizeof(g_media), "%.90s", t2);
-                        else if (t1[0])
-                            snprintf(g_media, sizeof(g_media), "%.90s", t1);
-                    }
-                }
-            }
-            pclose(mp);
-        }
+        refresh_media();
     }
 }
 
@@ -510,6 +647,7 @@ static ShmBuf *acquire_buf(OutputLock *ol) {
 static bool anim_active(double now) {
     if (now - g_start_ts < 0.28) return true;
     if (g_shake_ts > 0.0 && now - g_shake_ts < 0.42) return true;
+    if (g_media_anim_ts >= 0.0) return true;
     return false;
 }
 
@@ -560,10 +698,9 @@ static void render_output(OutputLock *ol, bool need_anim) {
     cairo_t *cr = cairo_create(cs);
 
     int W = ol->w, H = ol->h;
-    double sc = fmin((double)W / 1920.0, (double)H / 1200.0);
-    if (sc < 0.65) sc = 0.65;
-    if (sc > 1.50) sc = 1.50;
+    double sc = lock_scale(W, H);
     double vw = W / sc, vh = H / sc;
+    update_media_anim(now);
 
     set_c(cr, g_theme.bg);
     cairo_paint(cr);
@@ -742,15 +879,87 @@ static void render_output(OutputLock *ol, bool need_anim) {
                     cx, box_y + box_h + 24.0, with_a(g_theme.fg, 0.44 * ui_a));
     }
 
+    /* Bottom-left music controller card (Super+N or hover) */
+    if (g_media_anim > 0.01) {
+        double ma = g_media_anim * ui_a;
+        double mx, my, mw, mh;
+        media_card_rect(vh, &mx, &my, &mw, &mh);
+        my += (1.0 - g_media_anim) * 10.0;
+
+        rounded_rect(cr, mx, my, mw, mh, 10.0);
+        set_c(cr, with_a(g_theme.bg, 0.90 * ma));
+        cairo_fill_preserve(cr);
+        set_c(cr, with_a(g_theme.fg, 0.16 * ma));
+        cairo_set_line_width(cr, 1.05);
+        cairo_stroke(cr);
+
+        double box_s = 46.0;
+        double ix = mx + 14.0, iy = my + (mh - box_s) * 0.5;
+        rounded_rect(cr, ix, iy, box_s, box_s, 7.0);
+        set_c(cr, with_a(g_theme.fg, 0.14 * ma));
+        cairo_set_line_width(cr, 0.9);
+        cairo_stroke(cr);
+        draw_text_c(cr, "\U000f0387", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                    16.0, 0, ix + box_s * 0.5, iy + box_s * 0.5,
+                    with_a(g_media_active ? g_theme.accent : g_theme.fg, (g_media_active ? 0.95 : 0.48) * ma));
+
+        char m_art[64], m_ttl[64], m_sub[96];
+        if (g_media_active && g_media_artist[0]) utf8_trunc(g_media_artist, m_art, sizeof(m_art), 19);
+        else snprintf(m_art, sizeof(m_art), "No Media");
+        if (g_media_active && g_media_title[0]) {
+            utf8_trunc(g_media_title, m_ttl, sizeof(m_ttl), 20);
+            snprintf(m_sub, sizeof(m_sub), "%s \u00b7 %s", m_ttl, g_media_playing ? "Playing" : "Paused");
+        } else {
+            snprintf(m_sub, sizeof(m_sub), "Idle");
+        }
+        double tx = ix + box_s + 12.0;
+        draw_text_l(cr, m_art, g_theme.font_serif, PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC,
+                    14.5, 200, tx, my + mh * 0.5 - 9.0, with_a(g_theme.fg, (g_media_active ? 0.96 : 0.68) * ma));
+        draw_text_l(cr, m_sub, g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                    10.2, 150, tx, my + mh * 0.5 + 10.5, with_a(g_theme.fg, 0.62 * ma));
+
+        double bcy = my + mh * 0.5;
+        double px_prev = mx + mw - 86.0;
+        double px_play = mx + mw - 54.0;
+        double px_next = mx + mw - 22.0;
+
+        if (g_media_btn_hover == 0) {
+            cairo_new_path(cr);
+            cairo_arc(cr, px_prev, bcy, 12.5, 0, 2.0 * M_PI);
+            set_c(cr, with_a(g_theme.fg, 0.12 * ma));
+            cairo_fill(cr);
+        }
+        draw_text_c(cr, "\uf048", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                    11.5, 0, px_prev, bcy, with_a(g_theme.fg, (g_media_btn_hover == 0 ? 0.98 : 0.78) * ma));
+
+        cairo_new_path(cr);
+        cairo_arc(cr, px_play, bcy, g_media_btn_hover == 1 ? 14.5 : 13.5, 0, 2.0 * M_PI);
+        set_c(cr, with_a(g_theme.accent, (g_media_btn_hover == 1 ? 1.0 : 0.92) * ma));
+        cairo_fill(cr);
+        draw_text_c(cr, g_media_playing ? "\uf04c" : "\uf04b", g_theme.font_main,
+                    PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL, 10.5, 0,
+                    g_media_playing ? px_play : px_play + 0.8, bcy, with_a(g_theme.bg, ma));
+
+        if (g_media_btn_hover == 2) {
+            cairo_new_path(cr);
+            cairo_arc(cr, px_next, bcy, 12.5, 0, 2.0 * M_PI);
+            set_c(cr, with_a(g_theme.fg, 0.12 * ma));
+            cairo_fill(cr);
+        }
+        draw_text_c(cr, "\uf051", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                    11.5, 0, px_next, bcy, with_a(g_theme.fg, (g_media_btn_hover == 2 ? 0.98 : 0.78) * ma));
+    }
+
     /* Bottom corners */
     char med_line[160];
     if (g_media[0])
         snprintf(med_line, sizeof(med_line), "%s   %s", g_media_playing ? "\U000f0387" : "\U000f03e4", g_media);
     else
         snprintf(med_line, sizeof(med_line), "\U000f0387   No media playing");
+    double med_a = (g_media_want ? 0.82 : (g_media[0] ? 0.56 : 0.46)) * ui_a;
     draw_text_l(cr, med_line, g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                11.0, 300, 34.0, vh - 30.0, with_a(g_theme.fg, (g_media[0] ? 0.56 : 0.46) * ui_a));
-    draw_text_r(cr, "enter unlock   \u00b7   esc clear", g_theme.font_main,
+                11.0, 300, 34.0, vh - 30.0, with_a(g_theme.fg, med_a));
+    draw_text_r(cr, "super+n media   \u00b7   enter unlock   \u00b7   esc clear", g_theme.font_main,
                 PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 10.8, 400,
                 vw - 34.0, vh - 30.0, with_a(g_theme.fg, 0.46 * ui_a));
 
@@ -850,6 +1059,8 @@ static void kb_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
     xkb_state_update_mask(g_xkb_st, dep, lat, lck, 0, 0, grp);
     bool new_caps = xkb_state_mod_name_is_active(g_xkb_st, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_EFFECTIVE) > 0;
     g_ctrl = xkb_state_mod_name_is_active(g_xkb_st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+    g_super = xkb_state_mod_name_is_active(g_xkb_st, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0;
+    g_alt = xkb_state_mod_name_is_active(g_xkb_st, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0;
     if (new_caps != g_caps) { g_caps = new_caps; g_dirty = true; }
 }
 static void kb_repeat_info(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay) {
@@ -865,6 +1076,14 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
     xkb_keysym_t sym = xkb_state_key_get_one_sym(g_xkb_st, kc);
     g_caret_ts = now_sec();
     g_caret_on = true;
+
+    /* Allow ONLY Super+N to toggle the lockscreen music controller; swallow all other Super/Alt chords. */
+    if (g_super && (sym == XKB_KEY_n || sym == XKB_KEY_N)) {
+        g_media_pinned = !g_media_pinned;
+        set_media_want(g_media_pinned || g_media_hover);
+        return;
+    }
+    if (g_super || g_alt) return;
 
     if (sym == XKB_KEY_Escape || (g_ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U || sym == XKB_KEY_c || sym == XKB_KEY_C))) {
         clear_pw();
@@ -926,6 +1145,95 @@ static const struct wl_keyboard_listener g_kb_l = {
     .repeat_info = kb_repeat_info,
 };
 
+static void update_pointer_hover(void) {
+    if (!g_ptr_inside || g_last_w <= 0 || g_last_h <= 0) {
+        if (g_media_hover || g_media_btn_hover != -1) {
+            g_media_hover = false;
+            g_media_btn_hover = -1;
+            set_media_want(g_media_pinned);
+            g_dirty = true;
+        }
+        return;
+    }
+    double sc = lock_scale(g_last_w, g_last_h);
+    double vh = g_last_h / sc;
+    double vx = g_ptr_x / sc;
+    double vy = g_ptr_y / sc;
+
+    double cx, cy, cw, ch;
+    media_card_rect(vh, &cx, &cy, &cw, &ch);
+    bool in_hint = (vx >= 0.0 && vx <= 368.0 && vy >= vh - 68.0 && vy <= vh);
+    bool in_card = (g_media_want || g_media_anim > 0.05) &&
+                   (vx >= cx - 12.0 && vx <= cx + cw + 12.0 && vy >= cy - 12.0 && vy <= vh);
+    bool hover = in_hint || in_card;
+    int btn = (g_media_want || g_media_anim > 0.25) ? media_hit_button(vx, vy, vh) : -1;
+
+    if (hover != g_media_hover) {
+        g_media_hover = hover;
+        set_media_want(g_media_pinned || g_media_hover);
+    }
+    if (btn != g_media_btn_hover) {
+        g_media_btn_hover = btn;
+        g_dirty = true;
+    }
+}
+
+static void ptr_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s,
+                      wl_fixed_t sx, wl_fixed_t sy) {
+    (void)data; (void)p; (void)serial; (void)s;
+    g_ptr_inside = true;
+    g_ptr_x = wl_fixed_to_double(sx);
+    g_ptr_y = wl_fixed_to_double(sy);
+    update_pointer_hover();
+}
+static void ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
+    (void)data; (void)p; (void)serial; (void)s;
+    g_ptr_inside = false;
+    update_pointer_hover();
+}
+static void ptr_motion(void *data, struct wl_pointer *p, uint32_t time_ms,
+                       wl_fixed_t sx, wl_fixed_t sy) {
+    (void)data; (void)p; (void)time_ms;
+    g_ptr_inside = true;
+    g_ptr_x = wl_fixed_to_double(sx);
+    g_ptr_y = wl_fixed_to_double(sy);
+    update_pointer_hover();
+}
+static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time_ms,
+                       uint32_t button, uint32_t state) {
+    (void)data; (void)p; (void)serial; (void)time_ms;
+    if (state != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) return;
+    if (!(g_media_want || g_media_anim > 0.25)) return;
+    double sc = lock_scale(g_last_w, g_last_h);
+    double vh = g_last_h / sc;
+    int btn = media_hit_button(g_ptr_x / sc, g_ptr_y / sc, vh);
+    if (btn == 0) spawn_playerctl("previous");
+    else if (btn == 1) spawn_playerctl("play-pause");
+    else if (btn == 2) spawn_playerctl("next");
+    else return;
+    g_media_recheck_ts = now_sec() + 0.14;
+    g_dirty = true;
+}
+static void ptr_axis(void *data, struct wl_pointer *p, uint32_t time_ms, uint32_t axis, wl_fixed_t val) {
+    (void)data; (void)p; (void)time_ms; (void)axis; (void)val;
+}
+static void ptr_frame(void *data, struct wl_pointer *p) { (void)data; (void)p; }
+static void ptr_axis_src(void *data, struct wl_pointer *p, uint32_t src) { (void)data; (void)p; (void)src; }
+static void ptr_axis_stop(void *data, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)data; (void)p; (void)t; (void)a; }
+static void ptr_axis_disc(void *data, struct wl_pointer *p, uint32_t a, int32_t d) { (void)data; (void)p; (void)a; (void)d; }
+
+static const struct wl_pointer_listener g_ptr_l = {
+    .enter = ptr_enter,
+    .leave = ptr_leave,
+    .motion = ptr_motion,
+    .button = ptr_button,
+    .axis = ptr_axis,
+    .frame = ptr_frame,
+    .axis_source = ptr_axis_src,
+    .axis_stop = ptr_axis_stop,
+    .axis_discrete = ptr_axis_disc,
+};
+
 static void seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
     (void)data;
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !g_kb) {
@@ -934,6 +1242,13 @@ static void seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
     } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && g_kb) {
         wl_keyboard_destroy(g_kb);
         g_kb = NULL;
+    }
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !g_ptr) {
+        g_ptr = wl_seat_get_pointer(seat);
+        wl_pointer_add_listener(g_ptr, &g_ptr_l, NULL);
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && g_ptr) {
+        wl_pointer_destroy(g_ptr);
+        g_ptr = NULL;
     }
 }
 static void seat_name(void *data, struct wl_seat *seat, const char *name) {
@@ -951,6 +1266,10 @@ static void ls_configure(void *data, struct ext_session_lock_surface_v1 *ls,
     ext_session_lock_surface_v1_ack_configure(ls, serial);
     ol->w = (int)width;
     ol->h = (int)height;
+    if (ol->w > 0 && ol->h > 0) {
+        g_last_w = ol->w;
+        g_last_h = ol->h;
+    }
     ol->configured = true;
     g_dirty = true;
 }
@@ -1082,6 +1401,14 @@ int main(void) {
             g_wrong_dots = 0;
             g_dirty = true;
         }
+        if (g_media_recheck_ts > 0.0 && now >= g_media_recheck_ts) {
+            g_media_recheck_ts = -100.0;
+            refresh_media();
+            g_dirty = true;
+        } else if (g_media_want && now - g_media_poll_ts >= 2.0) {
+            refresh_media();
+            g_dirty = true;
+        }
         time_t tt = time(NULL);
         struct tm *tm = localtime(&tt);
         if (tm && tm->tm_min != g_last_min) {
@@ -1106,6 +1433,15 @@ int main(void) {
         } else if (tm) {
             poll_ms = (60 - tm->tm_sec) * 1000;
             if (poll_ms < 500) poll_ms = 500;
+        }
+        if (g_media_recheck_ts > 0.0) {
+            int rem = (int)((g_media_recheck_ts - now) * 1000.0) + 10;
+            if (rem < 15) rem = 15;
+            if (rem < poll_ms) poll_ms = rem;
+        } else if (g_media_want) {
+            int rem = (int)((2.0 - (now - g_media_poll_ts)) * 1000.0) + 15;
+            if (rem < 100) rem = 100;
+            if (rem < poll_ms) poll_ms = rem;
         }
 
         while (wl_display_prepare_read(g_dpy) != 0)
@@ -1136,6 +1472,7 @@ int main(void) {
     wl_list_for_each_safe(ol, tmp, &g_outputs, link)
         output_lock_destroy(ol);
     if (g_kb) wl_keyboard_destroy(g_kb);
+    if (g_ptr) wl_pointer_destroy(g_ptr);
     if (g_seat) wl_seat_destroy(g_seat);
     if (g_lock_mgr) ext_session_lock_manager_v1_destroy(g_lock_mgr);
     if (g_shm) wl_shm_destroy(g_shm);

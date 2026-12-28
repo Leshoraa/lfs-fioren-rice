@@ -8,10 +8,10 @@ if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && command -v wpctl >/dev/null 2>&1; the
     case "${1:-get}" in
         up)
             wpctl set-mute @DEFAULT_AUDIO_SINK@ 0
-            wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+
+            wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 1%+
             ;;
         down)
-            wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-
+            wpctl set-volume @DEFAULT_AUDIO_SINK@ 1%-
             ;;
         mute)
             wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
@@ -39,8 +39,8 @@ for c in 0 1 2 3; do
 done
 [ -n "$card" ] || { echo "no Master mixer control" >&2; exit 1; }
 case "${1:-get}" in
-    up)      amixer -c "$card" -M -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -M -q sset Master 5%+ ;;
-    down)    amixer -c "$card" -M -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -M -q sset Master 5%- ;;
+    up)      amixer -c "$card" -M -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -M -q sset Master 1%+ ;;
+    down)    amixer -c "$card" -M -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -M -q sset Master 1%- ;;
     mute)    amixer -c "$card" -M -q sset Master toggle ;;
     micmute) amixer -c "$card" -M -q sset Capture toggle ;;
     get)     amixer -c "$card" -M sget Master | awk -F'[][]' '/%/ {print $2, $4; exit}' ;;
