@@ -728,44 +728,52 @@ static void nt_dock_sync_geom(int compact_w, int target_w, int target_h,
     double want_h = want ? (double)target_h : 0.0;
 
     if (want) {
-        if (g_dock_prog.to < 0.5)
-            anim_set_target_dur(&g_dock_prog, 1.0, 0.24);
-        if (g_dock_last_h <= 0.0) {
-            g_dock_h_anim.cur = g_dock_h_anim.from = g_dock_h_anim.to = want_h;
-            g_dock_h_anim.anim = false;
-            g_dock_w_anim.cur = g_dock_w_anim.from = g_dock_w_anim.to = want_w;
-            g_dock_w_anim.anim = false;
-        } else {
-            if (fabs(want_h - g_dock_last_h) > 0.5)
-                anim_set_target_dur(&g_dock_h_anim, want_h, 0.22);
-            if (fabs(want_w - g_dock_last_w) > 0.5)
-                anim_set_target_dur(&g_dock_w_anim, want_w, 0.22);
+        if (g_dock_last_h <= 0.0 && g_dock_h_anim.cur <= 0.5) {
+            /* Fresh open from fully closed compact bar: anchor width/height at compact size. */
+            g_dock_w_anim.cur = g_dock_w_anim.from = (double)compact_w;
+            g_dock_h_anim.cur = g_dock_h_anim.from = 0.0;
         }
+        anim_set_target_dur(&g_dock_prog, 1.0, 0.24);
+        anim_set_target_dur(&g_dock_w_anim, want_w, 0.22);
+        anim_set_target_dur(&g_dock_h_anim, want_h, 0.22);
         g_dock_last_h = want_h;
         g_dock_last_w = want_w;
     } else {
-        if (g_dock_prog.to > 0.5)
-            anim_set_target_dur(&g_dock_prog, 0.0, 0.20);
-        if (!g_dock_prog.anim && g_dock_prog.cur <= 0.001) {
+        if (g_ln_prog > 0.001) {
+            g_dock_prog.cur = g_dock_prog.from = g_dock_prog.to = 0.0;
+            g_dock_prog.anim = false;
+            g_dock_h_anim.cur = g_dock_h_anim.from = g_dock_h_anim.to = 0.0;
+            g_dock_h_anim.anim = false;
+            g_dock_w_anim.cur = g_dock_w_anim.from = g_dock_w_anim.to = (double)compact_w;
+            g_dock_w_anim.anim = false;
             g_dock_last_h = 0.0;
             g_dock_last_w = 0.0;
+        } else {
+            anim_set_target_dur(&g_dock_prog, 0.0, 0.20);
+            anim_set_target_dur(&g_dock_w_anim, (double)compact_w, 0.20);
+            anim_set_target_dur(&g_dock_h_anim, 0.0, 0.20);
+            if (!g_dock_prog.anim && !g_dock_h_anim.anim && g_dock_h_anim.cur <= 0.5) {
+                g_dock_last_h = 0.0;
+                g_dock_last_w = 0.0;
+            }
         }
     }
 
     double pe = g_dock_prog.cur;
-    if (pe <= 0.001) {
+    double active_h = g_dock_h_anim.cur;
+    double active_w = g_dock_w_anim.cur;
+    if (active_h < 0.0) active_h = 0.0;
+    if (active_w < (double)compact_w) active_w = (double)compact_w;
+
+    if (pe <= 0.001 && active_h <= 0.5) {
         *out_bar_w = compact_w;
         *out_bar_h = g_cfg.bar_height;
         *out_alpha = 0.0;
         return;
     }
 
-    double active_w = g_dock_w_anim.anim ? g_dock_w_anim.cur : (g_dock_last_w > 0.0 ? g_dock_last_w : (double)compact_w);
-    double active_h = g_dock_h_anim.anim ? g_dock_h_anim.cur : g_dock_last_h;
-    if (active_w < compact_w) active_w = compact_w;
-
-    *out_bar_w = (int)ceil(compact_w + (active_w - compact_w) * pe);
-    *out_bar_h = (int)ceil(g_cfg.bar_height + active_h * pe);
+    *out_bar_w = (int)lround(active_w);
+    *out_bar_h = (int)lround(g_cfg.bar_height + active_h);
     double ba = (pe - 0.18) / 0.82;
     if (ba < 0.0) ba = 0.0;
     if (ba > 1.0) ba = 1.0;

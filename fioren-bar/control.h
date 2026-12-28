@@ -1210,7 +1210,7 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
                        9.4, nx + nw * 0.5, (clip_top + clip_bot) * 0.5, with_alpha(g_pal.fg, 0.58 * a));
     } else {
         cairo_save(cr);
-        cairo_rectangle(cr, nx - 2.0, clip_top, nw + 8.0, clip_bot - clip_top);
+        cairo_rectangle(cr, nx - 2.0, clip_top, nw + 4.0, clip_bot - clip_top);
         cairo_clip(cr);
 
         double gp = g_cc_grp_prog;
@@ -1273,7 +1273,7 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
 
             double sub_top = y + 54.0 + ey_off;
             cairo_save(cr);
-            cairo_rectangle(cr, nx - 2.0, sub_top, nw + 8.0, clip_bot - sub_top);
+            cairo_rectangle(cr, nx - 2.0, sub_top, nw + 4.0, clip_bot - sub_top);
             cairo_clip(cr);
 
             double scr = target_exp ? g_cc_scroll_y : 0.0;
@@ -1304,7 +1304,7 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
             cairo_restore(cr);
         }
 
-        /* Subtle 2px scrollbar thumb when content exceeds viewport */
+        /* Keep scroll bounds clamped cleanly without showing a scrollbar thumb */
         g_cc_scroll_max = active_max_scroll;
         if (g_cc_scroll_target > g_cc_scroll_max) {
             g_cc_scroll_target = g_cc_scroll_max;
@@ -1313,20 +1313,6 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
         if (g_cc_scroll_y > g_cc_scroll_max + 0.25) {
             g_cc_scroll_target = g_cc_scroll_max;
             g_dirty = true;
-        }
-        if (g_cc_scroll_max > 1.0) {
-            double sb_top = (target_exp ? (y + 58.0) : (y + 38.0));
-            double sb_h = (clip_bot - 4.0) - sb_top;
-            double vis_h = sb_h;
-            double tot_h = vis_h + g_cc_scroll_max;
-            double thumb_h = fmax(20.0, sb_h * (vis_h / tot_h));
-            double frac = g_cc_scroll_y / g_cc_scroll_max;
-            if (frac < 0.0) frac = 0.0;
-            if (frac > 1.0) frac = 1.0;
-            double thumb_y = sb_top + (sb_h - thumb_h) * frac;
-            rounded_rect(cr, nx + nw + 4.0, thumb_y, 2.0, thumb_h, 1.0);
-            set_color(cr, with_alpha(g_pal.fg, 0.26 * a));
-            cairo_fill(cr);
         }
 
         cairo_restore(cr);
