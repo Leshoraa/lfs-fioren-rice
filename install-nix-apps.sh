@@ -25,7 +25,7 @@ done
 
 command -v nix >/dev/null 2>&1 || { echo "ERROR: nix not found in PATH" >&2; exit 1; }
 
-PKGS="nixpkgs#pipewire nixpkgs#wireplumber nixpkgs#grim nixpkgs#slurp nixpkgs#wl-clipboard nixpkgs#git nixpkgs#gh nixpkgs#btop"
+PKGS="nixpkgs#pipewire nixpkgs#wireplumber nixpkgs#grim nixpkgs#slurp nixpkgs#wl-clipboard nixpkgs#ffmpeg-headless nixpkgs#git nixpkgs#gh nixpkgs#btop"
 if [ "$CORE_ONLY" -eq 0 ]; then
     PKGS="$PKGS nixpkgs#mesa nixpkgs#firefox nixpkgs#vscodium nixpkgs#antigravity-ide"
 fi
