@@ -1,6 +1,18 @@
 #!/bin/sh
 # Root-only suspend helper invoked via doas with no arguments.
 set -eu
+
+apply_charge_limit() {
+    chg_val="$(head -n 1 /etc/fioren-charge-limit 2>/dev/null | tr -d ' \r\n' || true)"
+    case "$chg_val" in
+        [0-9]|[1-9][0-9]|100) ;;
+        *) chg_val="80" ;;
+    esac
+    for th in /sys/class/power_supply/*/charge_control_end_threshold; do
+        [ -w "$th" ] && printf '%s\n' "$chg_val" > "$th" 2>/dev/null || true
+    done
+}
+
 KBD_LED=""
 KBD_VAL=""
 for f in /sys/class/leds/*kbd_backlight/brightness; do
@@ -10,11 +22,13 @@ for f in /sys/class/leds/*kbd_backlight/brightness; do
         break
     fi
 done
+apply_charge_limit
 sync
 echo mem > /sys/power/state
-# Wait for s2idle EC/WMI resume to finish, then bounce 0 -> saved level so
-# asus-nb-wmi emits a real DEVS call even if the kernel cached the old value.
+# Wait for s2idle EC/WMI resume to finish, then restore charge threshold and
+# bounce kbd backlight 0 -> saved level so asus-nb-wmi emits a real DEVS call.
 sleep 1.0
+apply_charge_limit
 if [ -n "$KBD_LED" ] && [ -n "$KBD_VAL" ] && [ -w "$KBD_LED" ]; then
     if [ "$KBD_VAL" != "0" ]; then
         printf '0\n' > "$KBD_LED" 2>/dev/null || true
