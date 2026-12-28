@@ -1170,6 +1170,11 @@ static int run_record_gsr(const char *out_path, int fps, bool want_audio, bool s
             dup2(dn, STDERR_FILENO);
             if (dn > 2) close(dn);
         }
+        int logfd = open("/tmp/fioren-rec-gsr.log", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (logfd >= 0) {
+            dup2(logfd, STDERR_FILENO);
+            if (logfd > 2) close(logfd);
+        }
         /* Prepend kms_bin's directory (/usr/local/bin) so GSR picks up the setcap'd gsr-kms-server. */
         const char *old_path = getenv("PATH");
         char kms_dir[512];
@@ -1179,9 +1184,34 @@ static int run_record_gsr(const char *out_path, int fps, bool want_audio, bool s
         char new_path[4096];
         snprintf(new_path, sizeof(new_path), "%s:%s", kms_dir, old_path ? old_path : "/usr/bin:/bin");
         setenv("PATH", new_path, 1);
+
+        /* progressive's own env omits Nix GLVND/DRI/GBM vars; set them so Nix GSR finds eglExportDMABUFImageQueryMESA. */
+        const char *home = getenv("HOME");
         if (have_dri) {
             setenv("LIBVA_DRIVERS_PATH", dri_dir, 1);
+            setenv("LIBGL_DRIVERS_PATH", dri_dir, 1);
             setenv("LIBVA_DRIVER_NAME", "radeonsi", 1);
+        }
+        if (home && home[0]) {
+            char egl_dir[512], gbm_dir[512];
+            snprintf(egl_dir, sizeof(egl_dir), "%s/.nix-profile/share/glvnd/egl_vendor.d", home);
+            if (access(egl_dir, R_OK | X_OK) == 0) {
+                setenv("__EGL_VENDOR_LIBRARY_DIRS", egl_dir, 1);
+            } else {
+                glob_t ge = {0};
+                if (glob("/nix/store/*mesa*/share/glvnd/egl_vendor.d", 0, NULL, &ge) == 0 && ge.gl_pathc > 0)
+                    setenv("__EGL_VENDOR_LIBRARY_DIRS", ge.gl_pathv[0], 1);
+                globfree(&ge);
+            }
+            snprintf(gbm_dir, sizeof(gbm_dir), "%s/.nix-profile/lib/gbm", home);
+            if (access(gbm_dir, R_OK | X_OK) == 0) {
+                setenv("GBM_BACKENDS_PATH", gbm_dir, 1);
+            } else {
+                glob_t gg = {0};
+                if (glob("/nix/store/*mesa*/lib/gbm", 0, NULL, &gg) == 0 && gg.gl_pathc > 0)
+                    setenv("GBM_BACKENDS_PATH", gg.gl_pathv[0], 1);
+                globfree(&gg);
+            }
         }
 
         const char *argv[24];
