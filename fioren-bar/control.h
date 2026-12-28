@@ -143,6 +143,8 @@ static void cc_reset_notif_anims(void) {
 }
 
 static void cc_tick_notif_anims(double now) {
+    if (!isfinite(g_cc_scroll_y)) g_cc_scroll_y = 0.0;
+    if (!isfinite(g_cc_scroll_target)) g_cc_scroll_target = 0.0;
     if (g_cc_scroll_last_ts <= 0.0) g_cc_scroll_last_ts = now;
     double sdt = now - g_cc_scroll_last_ts;
     g_cc_scroll_last_ts = now;
@@ -766,43 +768,105 @@ static void cc_draw_rot_chev(cairo_t *cr, double cx, double cy, double sz, doubl
     cairo_restore(cr);
 }
 
-static void cc_measure_wrapped(cairo_t *cr, const char *txt, PangoWeight wt,
-                               double max_w, double sz, int max_col_lines,
-                               PangoLayout **out_full, PangoLayout **out_col,
-                               int *out_lines, double *out_hc, double *out_hf) {
-    *out_full = NULL;
-    *out_col = NULL;
+#define CC_MCACHE_SZ 64
+typedef struct {
+    uint32_t id;
+    uint32_t hash;
+    int len;
+    int width_i;
+    int max_col;
+    int lines;
+    double hc, hf;
+    bool is_body;
+    bool valid;
+} CcWrapCache;
+static CcWrapCache g_cc_mcache[CC_MCACHE_SZ];
+static int g_cc_mcache_next = 0;
+
+static uint32_t cc_fnv_str(const char *s, int *out_len) {
+    uint32_t h = 2166136261u;
+    int n = 0;
+    for (; s[n]; n++) {
+        h ^= (unsigned char)s[n];
+        h *= 16777619u;
+    }
+    if (out_len) *out_len = n;
+    return h;
+}
+
+static void cc_get_wrap_metrics(cairo_t *cr, uint32_t id, bool is_body, const char *txt,
+                                PangoWeight wt, double max_w, double sz, int max_col_lines,
+                                int *out_lines, double *out_hc, double *out_hf) {
     *out_lines = 0;
     *out_hc = 0.0;
     *out_hf = 0.0;
     if (!txt || !txt[0] || max_w < 10.0) return;
 
-    PangoLayout *lf = make_layout_styled(cr, txt, g_cfg.font_main, wt,
-                                         PANGO_STYLE_NORMAL, sz, NULL, NULL);
-    pango_layout_set_width(lf, (int)(max_w * PANGO_SCALE));
-    pango_layout_set_wrap(lf, PANGO_WRAP_WORD_CHAR);
-    int lines = pango_layout_get_line_count(lf);
-    PangoRectangle logf;
-    pango_layout_get_extents(lf, NULL, &logf);
-    double hf = (double)logf.height / PANGO_SCALE;
-
-    *out_full = lf;
-    *out_lines = lines;
-    *out_hf = hf;
-    if (lines > max_col_lines) {
-        PangoLayout *lc = make_layout_styled(cr, txt, g_cfg.font_main, wt,
-                                             PANGO_STYLE_NORMAL, sz, NULL, NULL);
-        pango_layout_set_width(lc, (int)(max_w * PANGO_SCALE));
-        pango_layout_set_wrap(lc, PANGO_WRAP_WORD_CHAR);
-        pango_layout_set_height(lc, -max_col_lines);
-        pango_layout_set_ellipsize(lc, PANGO_ELLIPSIZE_END);
-        PangoRectangle logc;
-        pango_layout_get_extents(lc, NULL, &logc);
-        *out_col = lc;
-        *out_hc = (double)logc.height / PANGO_SCALE;
-    } else {
-        *out_hc = hf;
+    int len = 0;
+    uint32_t hash = cc_fnv_str(txt, &len);
+    int wi = (int)lround(max_w);
+    for (int i = 0; i < CC_MCACHE_SZ; i++) {
+        CcWrapCache *c = &g_cc_mcache[i];
+        if (c->valid && c->id == id && c->is_body == is_body &&
+            c->width_i == wi && c->max_col == max_col_lines &&
+            c->len == len && c->hash == hash) {
+            *out_lines = c->lines;
+            *out_hc = c->hc;
+            *out_hf = c->hf;
+            return;
+        }
     }
+
+    PangoLayout *l = make_layout_styled(cr, txt, g_cfg.font_main, wt,
+                                        PANGO_STYLE_NORMAL, sz, NULL, NULL);
+    pango_layout_set_width(l, (int)(max_w * PANGO_SCALE));
+    pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
+    int lines = pango_layout_get_line_count(l);
+    PangoRectangle logf;
+    pango_layout_get_extents(l, NULL, &logf);
+    double hf = (double)logf.height / PANGO_SCALE;
+    double hc = hf;
+    if (lines > max_col_lines) {
+        pango_layout_set_height(l, -max_col_lines);
+        pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
+        PangoRectangle logc;
+        pango_layout_get_extents(l, NULL, &logc);
+        hc = (double)logc.height / PANGO_SCALE;
+    }
+    g_object_unref(l);
+
+    CcWrapCache *dst = &g_cc_mcache[g_cc_mcache_next];
+    g_cc_mcache_next = (g_cc_mcache_next + 1) % CC_MCACHE_SZ;
+    *dst = (CcWrapCache){
+        .id = id, .hash = hash, .len = len, .width_i = wi,
+        .max_col = max_col_lines, .lines = lines, .hc = hc, .hf = hf,
+        .is_body = is_body, .valid = true
+    };
+    *out_lines = lines;
+    *out_hc = hc;
+    *out_hf = hf;
+}
+
+static void cc_draw_wrapped_text(cairo_t *cr, const char *txt, PangoWeight wt,
+                                 double x, double y, double max_w, double sz,
+                                 int max_col_lines, bool collapsed, double clip_h, Color col) {
+    if (!txt || !txt[0] || max_w < 10.0) return;
+    PangoLayout *l = make_layout_styled(cr, txt, g_cfg.font_main, wt,
+                                        PANGO_STYLE_NORMAL, sz, NULL, NULL);
+    pango_layout_set_width(l, (int)(max_w * PANGO_SCALE));
+    pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
+    if (collapsed) {
+        pango_layout_set_height(l, -max_col_lines);
+        pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
+    }
+    cairo_save(cr);
+    cairo_rectangle(cr, x - 1.0, y, max_w + 2.0, clip_h + 1.5);
+    cairo_clip(cr);
+    cairo_move_to(cr, x, y);
+    set_color(cr, col);
+    pango_cairo_show_layout(cr, l);
+    cairo_restore(cr);
+    g_object_unref(l);
 }
 
 static double cc_draw_notif_card(cairo_t *cr, double x, double y, double w,
@@ -814,14 +878,13 @@ static double cc_draw_notif_card(cairo_t *cr, double x, double y, double w,
     bool has_body = (it->body[0] != 0);
     int sum_max = has_body ? 1 : 2;
 
-    PangoLayout *s_full = NULL, *s_col = NULL, *b_full = NULL, *b_col = NULL;
     int s_lines = 0, b_lines = 0;
     double s_hc = 0.0, s_hf = 0.0, b_hc = 0.0, b_hf = 0.0;
-    cc_measure_wrapped(cr, it->summary, PANGO_WEIGHT_BOLD, tw, 9.0, sum_max,
-                       &s_full, &s_col, &s_lines, &s_hc, &s_hf);
+    cc_get_wrap_metrics(cr, it->id, false, it->summary, PANGO_WEIGHT_BOLD, tw, 9.0, sum_max,
+                        &s_lines, &s_hc, &s_hf);
     if (has_body)
-        cc_measure_wrapped(cr, it->body, PANGO_WEIGHT_NORMAL, tw, 8.0, 2,
-                           &b_full, &b_col, &b_lines, &b_hc, &b_hf);
+        cc_get_wrap_metrics(cr, it->id, true, it->body, PANGO_WEIGHT_NORMAL, tw, 8.0, 2,
+                            &b_lines, &b_hc, &b_hf);
 
     double bp = cc_body_prog(it->id);
     bool sum_over = (s_lines > sum_max);
@@ -832,6 +895,9 @@ static double cc_draw_notif_card(cairo_t *cr, double x, double y, double w,
     double sum_y = y + 22.5;
     double body_y = sum_y + cur_sh + 3.0;
     double h = has_body ? (body_y - y + cur_bh + 9.0) : (sum_y - y + cur_sh + 10.0);
+
+    if (y > clip_bot + 4.0 || y + h + 8.0 < clip_top - 4.0)
+        return h;
 
     if (stack_extra >= 2) {
         rounded_rect(cr, x + 10.0, y + 7.0, w - 20.0, h, 6.0);
@@ -908,28 +974,12 @@ static double cc_draw_notif_card(cairo_t *cr, double x, double y, double w,
     draw_ln_text_c(cr, "\uf00d", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
                    7.8, x + w - 12.0, y + 13.5, with_alpha(g_pal.fg, 0.68 * a));
 
-    if (s_lines > 0) {
-        cairo_save(cr);
-        cairo_rectangle(cr, tx - 1.0, sum_y, tw + 2.0, cur_sh + 1.5);
-        cairo_clip(cr);
-        cairo_move_to(cr, tx, sum_y);
-        set_color(cr, with_alpha(g_pal.fg, a));
-        pango_cairo_show_layout(cr, (sum_over && bp > 0.02) ? s_full : (s_col ? s_col : s_full));
-        cairo_restore(cr);
-    }
-    if (b_lines > 0) {
-        cairo_save(cr);
-        cairo_rectangle(cr, tx - 1.0, body_y, tw + 2.0, cur_bh + 1.5);
-        cairo_clip(cr);
-        cairo_move_to(cr, tx, body_y);
-        set_color(cr, with_alpha(g_pal.fg, 0.78 * a));
-        pango_cairo_show_layout(cr, (body_over && bp > 0.02) ? b_full : (b_col ? b_col : b_full));
-        cairo_restore(cr);
-    }
-    if (s_full) g_object_unref(s_full);
-    if (s_col) g_object_unref(s_col);
-    if (b_full) g_object_unref(b_full);
-    if (b_col) g_object_unref(b_col);
+    if (s_lines > 0)
+        cc_draw_wrapped_text(cr, it->summary, PANGO_WEIGHT_BOLD, tx, sum_y, tw, 9.0,
+                             sum_max, sum_over && bp <= 0.02, cur_sh, with_alpha(g_pal.fg, a));
+    if (b_lines > 0)
+        cc_draw_wrapped_text(cr, it->body, PANGO_WEIGHT_NORMAL, tx, body_y, tw, 8.0,
+                             2, body_over && bp <= 0.02, cur_bh, with_alpha(g_pal.fg, 0.78 * a));
     return h;
 }
 
@@ -941,14 +991,13 @@ static double cc_draw_subrow(cairo_t *cr, double x, double y, double w,
     bool has_body = (it->body[0] != 0);
     int sum_max = has_body ? 1 : 2;
 
-    PangoLayout *s_full = NULL, *s_col = NULL, *b_full = NULL, *b_col = NULL;
     int s_lines = 0, b_lines = 0;
     double s_hc = 0.0, s_hf = 0.0, b_hc = 0.0, b_hf = 0.0;
-    cc_measure_wrapped(cr, it->summary, PANGO_WEIGHT_BOLD, sum_w, 8.5, sum_max,
-                       &s_full, &s_col, &s_lines, &s_hc, &s_hf);
+    cc_get_wrap_metrics(cr, it->id, false, it->summary, PANGO_WEIGHT_BOLD, sum_w, 8.5, sum_max,
+                        &s_lines, &s_hc, &s_hf);
     if (has_body)
-        cc_measure_wrapped(cr, it->body, PANGO_WEIGHT_NORMAL, tw, 7.8, 2,
-                           &b_full, &b_col, &b_lines, &b_hc, &b_hf);
+        cc_get_wrap_metrics(cr, it->id, true, it->body, PANGO_WEIGHT_NORMAL, tw, 7.8, 2,
+                            &b_lines, &b_hc, &b_hf);
 
     double bp = cc_body_prog(it->id);
     bool sum_over = (s_lines > sum_max);
@@ -959,6 +1008,9 @@ static double cc_draw_subrow(cairo_t *cr, double x, double y, double w,
     double sum_y = y + 7.5;
     double body_y = sum_y + cur_sh + 3.0;
     double h = has_body ? (body_y - y + cur_bh + 8.0) : (sum_y - y + cur_sh + 8.5);
+
+    if (y > clip_bot + 4.0 || y + h < clip_top - 4.0)
+        return h;
 
     bool vis_hit = interactive && (y < clip_bot - 6.0) && (y + h > clip_top + 6.0);
     if (vis_hit && g_nhits < MAX_HITS)
@@ -976,34 +1028,18 @@ static double cc_draw_subrow(cairo_t *cr, double x, double y, double w,
     char age[24];
     cc_fmt_age(it->ts, age, sizeof(age));
 
-    if (s_lines > 0) {
-        cairo_save(cr);
-        cairo_rectangle(cr, tx - 1.0, sum_y, sum_w + 2.0, cur_sh + 1.5);
-        cairo_clip(cr);
-        cairo_move_to(cr, tx, sum_y);
-        set_color(cr, with_alpha(g_pal.fg, 0.96 * a));
-        pango_cairo_show_layout(cr, (sum_over && bp > 0.02) ? s_full : (s_col ? s_col : s_full));
-        cairo_restore(cr);
-    }
+    if (s_lines > 0)
+        cc_draw_wrapped_text(cr, it->summary, PANGO_WEIGHT_BOLD, tx, sum_y, sum_w, 8.5,
+                             sum_max, sum_over && bp <= 0.02, cur_sh, with_alpha(g_pal.fg, 0.96 * a));
     draw_ln_text_r(cr, age, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
                    7.5, can_exp ? (x + w - 40.0) : (x + w - 23.0), y + 12.5, with_alpha(g_pal.fg, 0.62 * a));
     if (can_exp)
         cc_draw_rot_chev(cr, x + w - 26.0, y + 12.5, 7.2, bp, with_alpha(g_pal.color12, 0.92 * a));
     draw_ln_text_c(cr, "\uf00d", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
                    7.5, x + w - 11.0, y + 12.5, with_alpha(g_pal.fg, 0.64 * a));
-    if (b_lines > 0) {
-        cairo_save(cr);
-        cairo_rectangle(cr, tx - 1.0, body_y, tw + 2.0, cur_bh + 1.5);
-        cairo_clip(cr);
-        cairo_move_to(cr, tx, body_y);
-        set_color(cr, with_alpha(g_pal.fg, 0.74 * a));
-        pango_cairo_show_layout(cr, (body_over && bp > 0.02) ? b_full : (b_col ? b_col : b_full));
-        cairo_restore(cr);
-    }
-    if (s_full) g_object_unref(s_full);
-    if (s_col) g_object_unref(s_col);
-    if (b_full) g_object_unref(b_full);
-    if (b_col) g_object_unref(b_col);
+    if (b_lines > 0)
+        cc_draw_wrapped_text(cr, it->body, PANGO_WEIGHT_NORMAL, tx, body_y, tw, 7.8,
+                             2, body_over && bp <= 0.02, cur_bh, with_alpha(g_pal.fg, 0.74 * a));
     return h;
 }
 
@@ -1275,8 +1311,8 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
             g_dirty = true;
         }
         if (g_cc_scroll_y > g_cc_scroll_max + 0.25) {
-            g_cc_scroll_y += (g_cc_scroll_max - g_cc_scroll_y) * 0.35;
-            if (fabs(g_cc_scroll_max - g_cc_scroll_y) < 0.25) g_cc_scroll_y = g_cc_scroll_max;
+            g_cc_scroll_target = g_cc_scroll_max;
+            g_dirty = true;
         }
         if (g_cc_scroll_max > 1.0) {
             double sb_top = (target_exp ? (y + 58.0) : (y + 38.0));

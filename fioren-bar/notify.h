@@ -40,8 +40,8 @@ typedef struct {
     uint32_t id;
     char app[48];
     char icon[64];
-    char summary[128];
-    char body[384];
+    char summary[1024];
+    char body[2048];
     int urgency;        /* 0=low, 1=normal, 2=critical */
     bool has_default_action;
     double expire_at;
@@ -55,8 +55,8 @@ typedef struct {
     uint32_t replaces_id;
     char app[48];
     char icon[64];
-    char summary[128];
-    char body[384];
+    char summary[1024];
+    char body[2048];
     int urgency;
     bool has_default_action;
     int timeout_ms;
@@ -68,8 +68,8 @@ typedef struct {
     uint32_t id;
     char app[48];
     char icon[64];
-    char summary[128];
-    char body[384];
+    char summary[1024];
+    char body[2048];
     int urgency;
     int64_t ts;
 } NotifHistItem;
@@ -442,8 +442,8 @@ static void nt_render_osd(void) {
     wl_surface_commit(g_osd.surface);
 }
 
-static PangoLayout *nt_make_wrapped(cairo_t *cr, const char *txt, const char *fam,
-                                    PangoWeight wt, double px, double max_w, int *out_h) {
+static PangoLayout *nt_make_wrapped_cap(cairo_t *cr, const char *txt, const char *fam,
+                                        PangoWeight wt, double px, double max_w, int max_lines, int *out_h) {
     PangoLayout *l = pango_cairo_create_layout(cr);
     PangoFontDescription *fd = pango_font_description_new();
     pango_font_description_set_family(fd, fam);
@@ -453,6 +453,10 @@ static PangoLayout *nt_make_wrapped(cairo_t *cr, const char *txt, const char *fa
     pango_font_description_free(fd);
     pango_layout_set_width(l, (int)(max_w * PANGO_SCALE));
     pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
+    if (max_lines > 0) {
+        pango_layout_set_height(l, -max_lines);
+        pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
+    }
     pango_layout_set_text(l, txt, -1);
     if (out_h) {
         int w = 0, h = 0;
@@ -460,6 +464,11 @@ static PangoLayout *nt_make_wrapped(cairo_t *cr, const char *txt, const char *fa
         *out_h = h;
     }
     return l;
+}
+
+static PangoLayout *nt_make_wrapped(cairo_t *cr, const char *txt, const char *fam,
+                                    PangoWeight wt, double px, double max_w, int *out_h) {
+    return nt_make_wrapped_cap(cr, txt, fam, wt, px, max_w, 2, out_h);
 }
 
 static void nt_render_toasts(void) {
