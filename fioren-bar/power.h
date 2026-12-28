@@ -6,7 +6,7 @@
 
 #define PWR_COUNT 5
 
-static int g_pwr_sel = 3;         /* 0=Poweroff, 1=Reboot, 2=Suspend, 3=Lock, 4=Logout */
+static int g_pwr_sel = 2;         /* 0=Poweroff, 1=Reboot, 2=Suspend, 3=Lock, 4=Logout */
 static int g_pwr_confirm = -1;    /* -1=menu, 0/1/4=awaiting confirmation */
 static int g_pwr_confirm_sel = 1; /* 0=Cancel, 1=Confirm action */
 
@@ -24,7 +24,7 @@ static const char *const PWR_PROMPTS[PWR_COUNT] = {
 static void pwr_on_open(void) {
     g_pwr_confirm = -1;
     g_pwr_confirm_sel = 1;
-    if (g_pwr_sel < 0 || g_pwr_sel >= PWR_COUNT) g_pwr_sel = 3;
+    if (g_pwr_sel < 0 || g_pwr_sel >= PWR_COUNT) g_pwr_sel = 2;
 }
 
 static void pwr_exec(int idx) {
