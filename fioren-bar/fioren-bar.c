@@ -928,7 +928,8 @@ static void alsa_set_playback_pct(int pct) {
             double m_db = want_db;
             if (m_db < (double)db_min) m_db = (double)db_min;
             if (m_db > (double)db_max) m_db = (double)db_max;
-            snd_mixer_selem_set_playback_dB_all(g_alsa_elem, (long)llround(m_db), 0);
+            /* Round Master UP when PCM trim is available so rem <= 0 and every 1% step is exact. */
+            snd_mixer_selem_set_playback_dB_all(g_alsa_elem, (long)llround(m_db), g_alsa_pcm_elem ? 1 : 0);
             if (g_alsa_pcm_elem) {
                 long pmin = 0, pmax = 0, actual_db = (long)llround(m_db);
                 if (snd_mixer_selem_get_playback_dB_range(g_alsa_pcm_elem, &pmin, &pmax) == 0 &&
@@ -938,6 +939,13 @@ static void alsa_set_playback_pct(int pct) {
                     if (target_pcm < pmin) target_pcm = pmin;
                     if (target_pcm > pmax) target_pcm = pmax;
                     snd_mixer_selem_set_playback_dB_all(g_alsa_pcm_elem, target_pcm, 0);
+                    /* Keep 1% distinguishable from 0% floor (at_floor checks both at min). */
+                    if (pct > 0 && actual_db <= db_min && target_pcm <= pmin) {
+                        long pcmin = 0, pcmax = 0;
+                        snd_mixer_selem_get_playback_volume_range(g_alsa_pcm_elem, &pcmin, &pcmax);
+                        if (pcmax > pcmin)
+                            snd_mixer_selem_set_playback_volume_all(g_alsa_pcm_elem, pcmin + 1);
+                    }
                 }
             }
         }

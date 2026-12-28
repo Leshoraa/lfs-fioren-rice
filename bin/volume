@@ -1,48 +1,173 @@
 #!/bin/sh
-# Volume control: prefers PipeWire (wpctl), falls back to ALSA (amixer)
+# Volume control: exact 1% cubic ALSA Master+PCM stepping when both exist
+# (matches fioren-bar so hardware 0.75 dB Master steps never jump +2%),
+# with PipeWire (wpctl) mute/micmute and generic fallback.
 set -u
 export PATH="$HOME/.nix-profile/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-$(id -u)}"
 
+pw_ok=0
 if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && command -v wpctl >/dev/null 2>&1; then
-    case "${1:-get}" in
-        up)
-            wpctl set-mute @DEFAULT_AUDIO_SINK@ 0
-            wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 1%+
-            ;;
-        down)
-            wpctl set-volume @DEFAULT_AUDIO_SINK@ 1%-
-            ;;
-        mute)
-            wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
-            ;;
-        micmute)
-            wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle
-            ;;
-        get)
-            wpctl get-volume @DEFAULT_AUDIO_SINK@
-            ;;
-        *)
-            echo "usage: volume up|down|mute|micmute|get" >&2
-            exit 1
-            ;;
-    esac
-    exit 0
+    pw_ok=1
 fi
 
-card=""
-for c in 0 1 2 3; do
-    if amixer -c "$c" sget Master >/dev/null 2>&1; then
-        card="$c"
-        break
+find_card() {
+    for c in 0 1 2 3 4 5; do
+        [ -r "/proc/asound/card$c/id" ] || continue
+        cid=$(cat "/proc/asound/card$c/id" 2>/dev/null || true)
+        [ "$cid" = "acp" ] || [ "$cid" = "HDMI" ] && continue
+        if amixer -c "$c" sget Master >/dev/null 2>&1; then
+            echo "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+step_master_pcm() {
+    card="$1"
+    delta="$2"
+    m_info=$(amixer -c "$card" cget name='Master Playback Volume' 2>/dev/null) || return 1
+    p_info=$(amixer -c "$card" cget name='PCM Playback Volume' 2>/dev/null) || return 1
+
+    res=$(printf '%s\n---\n%s\n' "$m_info" "$p_info" | awk -v delta="$delta" '
+        function round_i(v) { return (v < 0) ? int(v - 0.5) : int(v + 0.5) }
+        function ceil_i(v, i) { i = int(v); return (v > i) ? i + 1 : i }
+        BEGIN { sec = 0 }
+        /^---$/ { sec = 1; next }
+        /min=/ && /max=/ {
+            if (match($0, /min=[0-9-]+/)) mn[sec] = substr($0, RSTART + 4, RLENGTH - 4) + 0
+            if (match($0, /max=[0-9-]+/)) mx[sec] = substr($0, RSTART + 4, RLENGTH - 4) + 0
+        }
+        /: values=/ {
+            v = $0
+            sub(/.*: values=/, "", v)
+            sub(/,.*/, "", v)
+            cur[sec] = v + 0
+        }
+        /dBscale-min=/ {
+            if (match($0, /step=[0-9.]+/)) st[sec] = (substr($0, RSTART + 5, RLENGTH - 5) + 0) * 100.0
+        }
+        END {
+            if (mx[0] <= mn[0] || mx[1] <= mn[1] || st[0] <= 0 || st[1] <= 0) exit 1
+            if (cur[0] <= mn[0] && cur[1] <= mn[1]) {
+                cur_pct = 0
+            } else {
+                rel = (cur[0] - mx[0]) * st[0] + (cur[1] - mx[1]) * st[1]
+                if (rel > 0) rel = 0
+                cur_pct = round_i(exp(rel / 6000.0 * log(10)) * 100.0)
+            }
+            if (cur_pct < 0) cur_pct = 0
+            if (cur_pct > 100) cur_pct = 100
+
+            if (delta == 0) {
+                printf "get %d\n", cur_pct
+                exit 0
+            }
+
+            tgt = cur_pct + delta
+            if (tgt < 0) tgt = 0
+            if (tgt > 100) tgt = 100
+
+            if (tgt == 0) {
+                new_m = mn[0]
+                new_p = mn[1]
+            } else {
+                want_db = 6000.0 * (log(tgt / 100.0) / log(10))
+                new_m = ceil_i((want_db / st[0]) + mx[0])
+                if (new_m < mn[0]) new_m = mn[0]
+                if (new_m > mx[0]) new_m = mx[0]
+                actual_m_db = (new_m - mx[0]) * st[0]
+                rem = round_i(want_db) - actual_m_db
+                new_p = round_i((rem / st[1]) + mx[1])
+                if (new_p < mn[1]) new_p = mn[1]
+                if (new_p > mx[1]) new_p = mx[1]
+                if (new_m <= mn[0] && new_p <= mn[1]) new_p = mn[1] + 1
+            }
+            printf "set %d %d %d %d %d\n", cur[0], new_m, cur[1], new_p, tgt
+        }
+    ') || return 1
+
+    set -- $res
+    if [ "${1:-}" = "get" ]; then
+        echo "${2:-0}%"
+        return 0
     fi
-done
-[ -n "$card" ] || { echo "no Master mixer control" >&2; exit 1; }
+    [ "${1:-}" = "set" ] || return 1
+    old_m="$2"; new_m="$3"; old_p="$4"; new_p="$5"
+    # Anti-spike ordering: trim PCM down before raising Master; drop Master before raising PCM.
+    if [ "$new_m" -gt "$old_m" ]; then
+        [ "$new_p" -ne "$old_p" ] && amixer -c "$card" -q sset PCM "$new_p"
+        amixer -c "$card" -q sset Master "$new_m"
+    elif [ "$new_m" -lt "$old_m" ]; then
+        amixer -c "$card" -q sset Master "$new_m"
+        [ "$new_p" -ne "$old_p" ] && amixer -c "$card" -q sset PCM "$new_p"
+    elif [ "$new_p" -ne "$old_p" ]; then
+        amixer -c "$card" -q sset PCM "$new_p"
+    fi
+    return 0
+}
+
+card="$(find_card || true)"
+
 case "${1:-get}" in
-    up)      amixer -c "$card" -M -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -M -q sset Master 1%+ ;;
-    down)    amixer -c "$card" -M -q sset Master unmute >/dev/null 2>&1 || true; amixer -c "$card" -M -q sset Master 1%- ;;
-    mute)    amixer -c "$card" -M -q sset Master toggle ;;
-    micmute) amixer -c "$card" -M -q sset Capture toggle ;;
-    get)     amixer -c "$card" -M sget Master | awk -F'[][]' '/%/ {print $2, $4; exit}' ;;
-    *)       echo "usage: volume up|down|mute|micmute|get" >&2; exit 1 ;;
+    up)
+        [ "$pw_ok" -eq 1 ] && wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 >/dev/null 2>&1 || true
+        if [ -n "$card" ]; then
+            amixer -c "$card" -q sset Master unmute >/dev/null 2>&1 || true
+            step_master_pcm "$card" 1 && exit 0
+        fi
+        if [ "$pw_ok" -eq 1 ]; then
+            wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 1%+
+        elif [ -n "$card" ]; then
+            amixer -c "$card" -M -q sset Master 1%+
+        else
+            echo "no Master mixer control" >&2; exit 1
+        fi
+        ;;
+    down)
+        if [ -n "$card" ]; then
+            step_master_pcm "$card" -1 && exit 0
+        fi
+        if [ "$pw_ok" -eq 1 ]; then
+            wpctl set-volume @DEFAULT_AUDIO_SINK@ 1%-
+        elif [ -n "$card" ]; then
+            amixer -c "$card" -M -q sset Master 1%-
+        else
+            echo "no Master mixer control" >&2; exit 1
+        fi
+        ;;
+    mute)
+        if [ "$pw_ok" -eq 1 ]; then
+            wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+        elif [ -n "$card" ]; then
+            amixer -c "$card" -M -q sset Master toggle
+        else
+            echo "no Master mixer control" >&2; exit 1
+        fi
+        ;;
+    micmute)
+        if [ "$pw_ok" -eq 1 ]; then
+            wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle
+        elif [ -n "$card" ]; then
+            amixer -c "$card" -M -q sset Capture toggle
+        else
+            echo "no Master mixer control" >&2; exit 1
+        fi
+        ;;
+    get)
+        if [ -n "$card" ] && step_master_pcm "$card" 0; then
+            exit 0
+        elif [ "$pw_ok" -eq 1 ]; then
+            wpctl get-volume @DEFAULT_AUDIO_SINK@
+        elif [ -n "$card" ]; then
+            amixer -c "$card" -M sget Master | awk -F'[][]' '/%/ {print $2, $4; exit}'
+        else
+            echo "no Master mixer control" >&2; exit 1
+        fi
+        ;;
+    *)
+        echo "usage: volume up|down|mute|micmute|get" >&2
+        exit 1
+        ;;
 esac
