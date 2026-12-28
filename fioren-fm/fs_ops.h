@@ -100,7 +100,17 @@ static inline bool fs_is_image(const char *n) {
     if (!d) return false;
     return !strcasecmp(d, ".jpg") || !strcasecmp(d, ".jpeg") ||
            !strcasecmp(d, ".png") || !strcasecmp(d, ".bmp") ||
-           !strcasecmp(d, ".gif");
+           !strcasecmp(d, ".gif") || !strcasecmp(d, ".webp");
+}
+
+static inline bool fs_is_video(const char *n) {
+    if (!n) return false;
+    const char *d = strrchr(n, '.');
+    if (!d) return false;
+    return !strcasecmp(d, ".mp4") || !strcasecmp(d, ".mkv") ||
+           !strcasecmp(d, ".webm") || !strcasecmp(d, ".mov") ||
+           !strcasecmp(d, ".avi") || !strcasecmp(d, ".m4v") ||
+           !strcasecmp(d, ".ts") || !strcasecmp(d, ".flv");
 }
 
 static inline bool fs_is_script(const char *n, bool exec) {
@@ -121,6 +131,7 @@ static const char *fs_file_type(const FmEntry *e) {
     if (e->is_desktop) return "App";
     if (e->is_dir) return e->is_symlink ? "Link/Dir" : "Folder";
     if (fs_is_image(e->name)) return "Image";
+    if (fs_is_video(e->name)) return "Video";
     if (fs_is_zip(e->name)) return "ZIP";
     if (fs_is_tar_archive(e->name)) return "Archive";
     if (fs_is_archive(e->name)) return "Archive";

@@ -382,11 +382,12 @@ static void fm_draw_file_icon(cairo_t *cr, double cx, double cy, double sz,
 
     bool arch = fs_is_archive(e->name);
     bool img = fs_is_image(e->name);
+    bool vid = fs_is_video(e->name);
     bool scr = fs_is_script(e->name, e->is_exec);
     Color base = e->is_desktop ? fm_mix(pal->accent, pal->bg, 0.45, 1.0)
                : arch ? pal->green
                : scr ? fm_hex("#35373B", 1.0)
-               : img ? fm_mix(pal->accent, fm_hex("#26282C", 1.0), 0.35, 1.0)
+               : (img || vid) ? fm_mix(pal->accent, fm_hex("#26282C", 1.0), 0.35, 1.0)
                : fm_hex("#26282C", 1.0);
     Color flap = fm_mix(base, (Color){ 1, 1, 1, 1 }, 0.20, 1.0);
 
@@ -429,6 +430,8 @@ static void fm_draw_file_icon(cairo_t *cr, double cx, double cy, double sz,
         fm_txt_c(cr, "\uf013", g_cfg.font_mono, PANGO_WEIGHT_BOLD, sz * 0.32, cx, cy + h * 0.06, pal->fg);
     } else if (img && sz >= 28.0) {
         fm_txt_c(cr, "\uf03e", g_cfg.font_mono, PANGO_WEIGHT_NORMAL, sz * 0.30, cx, cy + h * 0.06, fm_with_a(pal->fg, 0.85));
+    } else if (vid && sz >= 28.0) {
+        fm_txt_c(cr, "\uf03d", g_cfg.font_mono, PANGO_WEIGHT_NORMAL, sz * 0.28, cx, cy + h * 0.06, fm_with_a(pal->fg, 0.88));
     } else if (scr && sz >= 28.0) {
         fm_txt_c(cr, "#!", g_cfg.font_mono, PANGO_WEIGHT_BOLD, sz * 0.30, cx, cy + h * 0.06, pal->fg);
     } else if (sz >= 28.0) {
@@ -673,6 +676,59 @@ static void fm_draw_context_menu(cairo_t *cr, FmState *st, const FmPal *pal) {
 
 static inline double fm_sidebar_w(int win_w) {
     return win_w >= 820 ? (double)g_cfg.sidebar_w : fmax(150.0, (double)win_w * 0.22);
+}
+
+static inline void fm_grid_metrics(const FmState *st, double *out_vw, int *out_cols,
+                                   double *out_row_h, double *out_top_pad) {
+    double sb_w = fm_sidebar_w(st->win_w);
+    double vw = fmax(1.0, (double)st->win_w - sb_w);
+    if (out_vw) *out_vw = vw;
+    if (st->view_mode == VIEW_ICON) {
+        double cw = fmax(96.0, (double)g_cfg.icon_size + 42.0);
+        double ch = fmax(106.0, (double)g_cfg.icon_size + 50.0);
+        double gx = 12.0, gy = 10.0;
+        int cols = (int)((vw - 36.0) / (cw + gx));
+        if (cols < 1) cols = 1;
+        if (out_cols) *out_cols = cols;
+        if (out_row_h) *out_row_h = ch + gy;
+        if (out_top_pad) *out_top_pad = 20.0;
+    } else if (st->view_mode == VIEW_THUMB) {
+        double ts = (double)g_cfg.thumb_size;
+        double cw = ts + 14.0, ch = ts * 0.72 + 44.0;
+        double gx = 12.0, gy = 10.0;
+        int cols = (int)((vw - 32.0) / (cw + gx));
+        if (cols < 1) cols = 1;
+        if (out_cols) *out_cols = cols;
+        if (out_row_h) *out_row_h = ch + gy;
+        if (out_top_pad) *out_top_pad = 16.0;
+    } else if (st->view_mode == VIEW_COMPACT) {
+        double col_w = 216.0, rh = 28.0;
+        int cols = (int)fmax(1.0, (vw - 24.0) / (col_w + 8.0));
+        if (out_cols) *out_cols = cols;
+        if (out_row_h) *out_row_h = rh;
+        if (out_top_pad) *out_top_pad = 10.0;
+    } else {
+        if (out_cols) *out_cols = 1;
+        if (out_row_h) *out_row_h = 29.0;
+        if (out_top_pad) *out_top_pad = 30.0;
+    }
+}
+
+static inline void fm_ensure_visible(FmState *st, int idx) {
+    if (idx < 0 || idx >= st->nentries) return;
+    int cols = 1;
+    double row_h = 29.0, top_pad = 0.0;
+    fm_grid_metrics(st, NULL, &cols, &row_h, &top_pad);
+    int row = idx / cols;
+    double item_top = top_pad + row * row_h;
+    double item_bot = item_top + row_h;
+    double hdr = (st->view_mode == VIEW_DETAIL) ? 28.0 : 0.0;
+    double vis_top = st->scroll_y + hdr;
+    double vis_bot = st->scroll_y + st->view_h;
+    if (item_top < vis_top) st->scroll_y = fmax(0.0, item_top - hdr);
+    else if (item_bot > vis_bot) st->scroll_y = fmax(0.0, item_bot - st->view_h);
+    double max_sc = fmax(0.0, st->content_h - st->view_h);
+    if (st->scroll_y > max_sc) st->scroll_y = max_sc;
 }
 
 static void fm_draw_modal(cairo_t *cr, FmState *st, const FmPal *pal) {

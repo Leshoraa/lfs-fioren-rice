@@ -53,6 +53,7 @@ typedef struct {
     int win_w;
     int win_h;
     int sidebar_w;
+    double ui_scale;
     FmViewMode view_mode;
     int icon_size;
     int thumb_size;
@@ -86,6 +87,7 @@ typedef struct {
 static FmConfig g_cfg;
 static FmStamp g_pal_stamp;
 static FmStamp g_cfg_stamp;
+static FmStamp g_user_cfg_stamp;
 
 static Color fm_hex(const char *s, double a) {
     Color c = { 0, 0, 0, a };
@@ -212,6 +214,7 @@ static void fm_cfg_defaults(void) {
     g_cfg.win_w = 1050;
     g_cfg.win_h = 680;
     g_cfg.sidebar_w = 215;
+    g_cfg.ui_scale = 1.25;
     g_cfg.view_mode = VIEW_ICON;
     g_cfg.icon_size = 72;
     g_cfg.thumb_size = 128;
@@ -252,6 +255,7 @@ static void fm_cfg_load_file(const char *path) {
         if (!strcmp(k, "width")) { int x = atoi(v); g_cfg.win_w = x < 640 ? 640 : (x > 2560 ? 2560 : x); }
         else if (!strcmp(k, "height")) { int x = atoi(v); g_cfg.win_h = x < 420 ? 420 : (x > 1600 ? 1600 : x); }
         else if (!strcmp(k, "sidebar_width")) { int x = atoi(v); g_cfg.sidebar_w = x < 140 ? 140 : (x > 360 ? 360 : x); }
+        else if (!strcmp(k, "ui_scale")) { double s = atof(v); g_cfg.ui_scale = s < 0.75 ? 0.75 : (s > 2.5 ? 2.5 : s); }
         else if (!strcmp(k, "view_mode")) {
             if (!strcasecmp(v, "thumb") || !strcasecmp(v, "thumbnail")) g_cfg.view_mode = VIEW_THUMB;
             else if (!strcasecmp(v, "compact")) g_cfg.view_mode = VIEW_COMPACT;
@@ -335,6 +339,7 @@ static void fm_cfg_load_all(void) {
     fm_expand_home("~/.config/fioren-fm/config.conf", user_cfg, sizeof(user_cfg));
     fm_cfg_load_file(user_cfg);
     g_cfg_stamp = fm_stat_stamp(FM_SYS_CONF);
+    g_user_cfg_stamp = fm_stat_stamp(user_cfg);
 
     if (g_cfg.nbookmarks == 0) {
         const char *defs[2][2] = {

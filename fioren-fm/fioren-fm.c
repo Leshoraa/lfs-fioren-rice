@@ -117,6 +117,23 @@ static bool g_configured = false;
 static bool g_dirty = true;
 static int g_output_scale = 1;
 static double g_frac_scale = 0.0;
+static int g_surf_w = 0, g_surf_h = 0;
+
+static inline double fm_ui_scale(void) {
+    double s = g_cfg.ui_scale;
+    if (s < 0.75) return 0.75;
+    if (s > 2.5) return 2.5;
+    return s;
+}
+
+static void sync_ui_size(void) {
+    if (g_surf_w <= 0 || g_surf_h <= 0) return;
+    double s = fm_ui_scale();
+    g_st.win_w = (int)lround((double)g_surf_w / s);
+    g_st.win_h = (int)lround((double)g_surf_h / s);
+    if (g_st.win_w < 320) g_st.win_w = 320;
+    if (g_st.win_h < 240) g_st.win_h = 240;
+}
 
 /* Keyboard / XKB */
 static struct xkb_context *g_xkb_ctx = NULL;
@@ -934,8 +951,8 @@ static void dd_enter(void *d, struct wl_data_device *dd, uint32_t serial,
     if (g_dnd_offer && g_dnd_offer != offer) wl_data_offer_destroy(g_dnd_offer);
     g_dnd_offer = offer;
     g_dnd_has_gnome = g_dnd_has_uri = false;
-    g_dnd_x = wl_fixed_to_double(x);
-    g_dnd_y = wl_fixed_to_double(y);
+    g_dnd_x = wl_fixed_to_double(x) / fm_ui_scale();
+    g_dnd_y = wl_fixed_to_double(y) / fm_ui_scale();
     g_st.dnd_active = true;
     g_st.dnd_external = (g_drag_src == NULL);
     update_dnd_target(g_dnd_x, g_dnd_y);
@@ -964,8 +981,8 @@ static void dd_leave(void *d, struct wl_data_device *dd) {
 
 static void dd_motion(void *d, struct wl_data_device *dd, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
     (void)d; (void)dd; (void)time;
-    g_dnd_x = wl_fixed_to_double(x);
-    g_dnd_y = wl_fixed_to_double(y);
+    g_dnd_x = wl_fixed_to_double(x) / fm_ui_scale();
+    g_dnd_y = wl_fixed_to_double(y) / fm_ui_scale();
     update_dnd_target(g_dnd_x, g_dnd_y);
     if (g_dnd_offer && (g_dnd_has_uri || g_dnd_has_gnome)) {
         wl_data_offer_accept(g_dnd_offer, g_enter_serial,
@@ -1080,10 +1097,11 @@ static double current_scale(void) {
 }
 
 static void render_frame(void) {
-    if (!g_configured || !g_surf || !g_shm || g_st.win_w <= 0 || g_st.win_h <= 0) return;
+    if (!g_configured || !g_surf || !g_shm || g_surf_w <= 0 || g_surf_h <= 0) return;
+    sync_ui_size();
     double sc = current_scale();
-    int bw = (int)lround(g_st.win_w * sc);
-    int bh = (int)lround(g_st.win_h * sc);
+    int bw = (int)lround(g_surf_w * sc);
+    int bh = (int)lround(g_surf_h * sc);
     if (bw < 1) bw = 1;
     if (bh < 1) bh = 1;
 
@@ -1094,14 +1112,14 @@ static void render_frame(void) {
     cairo_surface_t *cs = cairo_image_surface_create_for_data(
         b->data, CAIRO_FORMAT_ARGB32, bw, bh, bw * 4);
     cairo_t *cr = cairo_create(cs);
-    cairo_scale(cr, (double)bw / g_st.win_w, (double)bh / g_st.win_h);
+    cairo_scale(cr, (double)bw / (double)g_st.win_w, (double)bh / (double)g_st.win_h);
     fm_render(cr, &g_st, now_sec());
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
 
     if (g_viewport) {
         wl_surface_set_buffer_scale(g_surf, 1);
-        wp_viewport_set_destination(g_viewport, g_st.win_w, g_st.win_h);
+        wp_viewport_set_destination(g_viewport, g_surf_w, g_surf_h);
     } else {
         wl_surface_set_buffer_scale(g_surf, (int32_t)lround(sc));
     }
@@ -1551,8 +1569,8 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial,
     (void)d; (void)p; (void)s;
     g_enter_serial = serial;
     g_last_serial = serial;
-    g_px = wl_fixed_to_double(x);
-    g_py = wl_fixed_to_double(y);
+    g_px = wl_fixed_to_double(x) / fm_ui_scale();
+    g_py = wl_fixed_to_double(y) / fm_ui_scale();
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
     (void)d; (void)p; (void)serial; (void)s;
@@ -1563,8 +1581,8 @@ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
     (void)d; (void)p; (void)time;
-    g_px = wl_fixed_to_double(x);
-    g_py = wl_fixed_to_double(y);
+    g_px = wl_fixed_to_double(x) / fm_ui_scale();
+    g_py = wl_fixed_to_double(y) / fm_ui_scale();
 
     if (g_st.scroll_dragging) {
         double max_sc = fmax(0.0, g_st.content_h - g_st.view_h);
@@ -1836,7 +1854,7 @@ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis
     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
     double max_sc = fmax(0.0, g_st.content_h - g_st.view_h);
     if (max_sc <= 0.0) return;
-    double delta = wl_fixed_to_double(val) * 3.8;
+    double delta = (wl_fixed_to_double(val) / fm_ui_scale()) * 3.8;
     g_st.scroll_y = fmax(0.0, fmin(max_sc, g_st.scroll_y + delta));
     queue_visible_thumbs();
     g_dirty = true;
@@ -2018,17 +2036,55 @@ static void handle_key_sym(xkb_keysym_t sym, const char *utf8) {
     case XKB_KEY_Right:
     case XKB_KEY_Down:
     case XKB_KEY_Left:
-    case XKB_KEY_Up: {
+    case XKB_KEY_Up:
+    case XKB_KEY_Home:
+    case XKB_KEY_End:
+    case XKB_KEY_Page_Up:
+    case XKB_KEY_Page_Down: {
         if (g_st.nentries == 0) break;
-        int cur = g_st.focus_idx < 0 ? 0 : g_st.focus_idx;
-        int step = (sym == XKB_KEY_Right || sym == XKB_KEY_Down) ? 1 : -1;
-        int nxt = cur + step;
-        if (nxt < 0) nxt = 0;
-        if (nxt >= g_st.nentries) nxt = g_st.nentries - 1;
-        clear_selection();
-        g_st.entries[nxt].selected = true;
+        int cols = 1;
+        double row_h = 29.0;
+        fm_grid_metrics(&g_st, NULL, &cols, &row_h, NULL);
+        int n = g_st.nentries;
+        int nxt = g_st.focus_idx;
+        if (nxt < 0) {
+            nxt = (sym == XKB_KEY_End) ? n - 1 : 0;
+        } else if (sym == XKB_KEY_Right) {
+            nxt = nxt + 1 < n ? nxt + 1 : n - 1;
+        } else if (sym == XKB_KEY_Left) {
+            nxt = nxt - 1 >= 0 ? nxt - 1 : 0;
+        } else if (sym == XKB_KEY_Down) {
+            int row = nxt / cols;
+            int last_row = (n - 1) / cols;
+            if (row < last_row) nxt = (nxt + cols < n) ? (nxt + cols) : (n - 1);
+        } else if (sym == XKB_KEY_Up) {
+            if (nxt >= cols) nxt -= cols;
+        } else if (sym == XKB_KEY_Home) {
+            nxt = 0;
+        } else if (sym == XKB_KEY_End) {
+            nxt = n - 1;
+        } else if (sym == XKB_KEY_Page_Down) {
+            int page_rows = (int)fmax(1.0, floor(g_st.view_h / fmax(1.0, row_h)));
+            int row = nxt / cols;
+            int last_row = (n - 1) / cols;
+            if (row < last_row) nxt = (nxt + page_rows * cols < n) ? (nxt + page_rows * cols) : (n - 1);
+        } else if (sym == XKB_KEY_Page_Up) {
+            int page_rows = (int)fmax(1.0, floor(g_st.view_h / fmax(1.0, row_h)));
+            nxt = (nxt >= page_rows * cols) ? (nxt - page_rows * cols) : (nxt % cols);
+        }
+        if (g_mod_shift && g_st.anchor_idx >= 0) {
+            int lo = nxt < g_st.anchor_idx ? nxt : g_st.anchor_idx;
+            int hi = nxt > g_st.anchor_idx ? nxt : g_st.anchor_idx;
+            clear_selection();
+            for (int i = lo; i <= hi; i++) g_st.entries[i].selected = true;
+        } else {
+            clear_selection();
+            g_st.entries[nxt].selected = true;
+            g_st.anchor_idx = nxt;
+        }
         g_st.focus_idx = nxt;
-        g_st.anchor_idx = nxt;
+        fm_ensure_visible(&g_st, nxt);
+        queue_visible_thumbs();
         g_dirty = true;
         break;
     }
@@ -2127,9 +2183,10 @@ static const struct xdg_surface_listener g_xdg_surf_listener = { .configure = xd
 
 static void toplevel_cfg(void *d, struct xdg_toplevel *tl, int32_t w, int32_t h, struct wl_array *st) {
     (void)d; (void)tl; (void)st;
-    if (w > 0 && h > 0 && (w != g_st.win_w || h != g_st.win_h)) {
-        g_st.win_w = w;
-        g_st.win_h = h;
+    if (w > 0 && h > 0 && (w != g_surf_w || h != g_surf_h)) {
+        g_surf_w = w;
+        g_surf_h = h;
+        sync_ui_size();
         g_dirty = true;
     }
 }
@@ -2193,8 +2250,9 @@ int main(int argc, char **argv) {
 
     fm_cfg_load_all();
     memset(&g_st, 0, sizeof(g_st));
-    g_st.win_w = g_cfg.win_w;
-    g_st.win_h = g_cfg.win_h;
+    g_surf_w = g_cfg.win_w;
+    g_surf_h = g_cfg.win_h;
+    sync_ui_size();
     g_st.view_mode = g_cfg.view_mode;
     g_st.sort_col = g_cfg.sort_col;
     g_st.sort_asc = g_cfg.sort_asc;
@@ -2276,10 +2334,17 @@ int main(int argc, char **argv) {
         }
         if (t - last_poll >= 0.5) {
             last_poll = t;
+            char user_cfg[512];
+            fm_expand_home("~/.config/fioren-fm/config.conf", user_cfg, sizeof(user_cfg));
             FmStamp ps = fm_stat_stamp(g_cfg.theme_colors);
             FmStamp cs = fm_stat_stamp(FM_SYS_CONF);
+            FmStamp us = fm_stat_stamp(user_cfg);
             if (!fm_stamp_eq(ps, g_pal_stamp)) { fm_load_palette(); g_dirty = true; }
-            if (!fm_stamp_eq(cs, g_cfg_stamp)) { fm_cfg_load_all(); g_dirty = true; }
+            if (!fm_stamp_eq(cs, g_cfg_stamp) || !fm_stamp_eq(us, g_user_cfg_stamp)) {
+                fm_cfg_load_all();
+                sync_ui_size();
+                g_dirty = true;
+            }
         }
 
         if (g_dirty) render_frame();
