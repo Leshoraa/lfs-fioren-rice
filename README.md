@@ -114,7 +114,7 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 | `Super+N` | Toggle Control Center & notifications |
 | `Alt+P` | Toggle Power Menu |
 | `Super+R` | Toggle native screen recording (`fioren-rec`, saves to `~/Videos/Recordings/`) |
-| `Super+Shift+T` | Toggle touchscreen (`fioren-hwctl touch toggle`) |
+| `Super+Shift+T` | Toggle touchscreen soft-enable in Progressive (`toggletouch`, disabled by default on every boot) |
 | `Super+Alt+N` | Toggle ASUS NumberPad (`fioren-hwctl numpad toggle`, or tap top-right corner of touchpad) |
 | `XF86KbdBrightnessUp/Down` / `LightOnOff` | Adjust or cycle keyboard backlight (`fioren-hwctl kbd up/down/cycle`) |
 | `Print` | Fullscreen screenshot (`fioren-shot full`) |

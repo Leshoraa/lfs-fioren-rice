@@ -460,6 +460,7 @@ static void cc_toggle_boost(void);
 static void cc_refresh_boost(void);
 static void cc_split_trigger(int which);
 static bool cc_split_needs_frame(void);
+static void cc_transform_coords(double px, double sc);
 static void cc_toggle_charge(void);
 static void cc_toggle_mode_3d(void);
 static void nt_toggle_dnd(void);
@@ -1335,23 +1336,17 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
         if (g_nhits < MAX_HITS)
             g_hits[g_nhits++] = (HitBox){ lx_c[ci], ly + 9.0, lw_c[ci], 18.5, lk_c[ci], 0 };
         bool act = (ci == 0 && m0) || (ci == 1 && !m0);
-        rounded_rect(cr, lx_c[ci], ly + 9.0, lw_c[ci], 18.5, 5.0);
         if (act) {
+            rounded_rect(cr, lx_c[ci], ly + 9.0, lw_c[ci], 18.5, 3.0);
             set_color(cr, with_alpha(g_pal.color0, 0.90 * a));
             cairo_fill_preserve(cr);
             set_color(cr, with_alpha(g_pal.fg, 0.28 * a));
             cairo_set_line_width(cr, 0.8);
             cairo_stroke(cr);
-        } else {
-            set_color(cr, with_alpha(g_pal.color0, 0.62 * a));
-            cairo_fill_preserve(cr);
-            set_color(cr, with_alpha(g_pal.fg, 0.16 * a));
-            cairo_set_line_width(cr, 0.7);
-            cairo_stroke(cr);
         }
         draw_ln_text_c(cr, ln_lbls[ci], g_cfg.font_main, act ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_MEDIUM,
                        PANGO_STYLE_NORMAL, 8.4, lx_c[ci] + lw_c[ci] * 0.5, ly + 18.25,
-                       with_alpha(g_pal.fg, (act ? 1.0 : 0.88) * a));
+                       with_alpha(g_pal.fg, (act ? 1.0 : 0.78) * a));
     }
 
     /* Editorial serif italic label */

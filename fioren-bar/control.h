@@ -386,7 +386,14 @@ static void cc_expand_group(int gidx) {
 }
 
 static bool cc_is_notif_col(double x) {
-    return x >= g_cc_panel_x + 310.0;
+    return x >= g_cc_panel_x + g_cc_panel_w * (310.0 / CC_PANEL_W);
+}
+
+static void cc_transform_coords(double px, double sc) {
+    g_cc_panel_x  = px + g_cc_panel_x * sc;
+    g_cc_panel_w  *= sc;
+    g_cc_slider_x = px + g_cc_slider_x * sc;
+    g_cc_slider_w *= sc;
 }
 
 static void cc_build_groups(void) {

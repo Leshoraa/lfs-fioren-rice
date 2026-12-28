@@ -464,16 +464,10 @@ static void draw_walls_body(cairo_t *cr, double x, double y, double w, double h,
     double w_x[4] = { cx0, cx0 + 48.0, cx0 + 90.0, cx0 + 142.0 };
     double w_w[4] = { 44.0, 38.0, 48.0, 42.0 };
     for (int ci = 0; ci < 4; ci++) {
-        rounded_rect(cr, w_x[ci], cy_top - 9.5, w_w[ci], 19.0, 5.0);
         if (ci == 2) {
+            rounded_rect(cr, w_x[ci], cy_top - 9.5, w_w[ci], 19.0, 3.0);
             set_color(cr, with_alpha(g_pal.color12, a));
             cairo_fill(cr);
-        } else {
-            set_color(cr, with_alpha(g_pal.fg, 0.08 * a));
-            cairo_fill_preserve(cr);
-            set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
-            cairo_set_line_width(cr, 0.75);
-            cairo_stroke(cr);
         }
     }
     draw_ln_text_c(cr, "Apps", g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,

@@ -383,10 +383,8 @@ static void clip_panel_size(double *out_w, double *out_h) {
 
 static void clip_sync_panel_anim(void) {
     if (g_ln_mode != 3 || !g_ln_open) return;
-    double tw = CLIP_PANEL_W, th = CLIP_PANEL_H;
-    clip_panel_size(&tw, &th);
-    anim_set_target_dur(&g_ln_w_anim, tw, 0.18);
-    anim_set_target_dur(&g_ln_h_anim, th, 0.18);
+    anim_set_target_dur(&g_ln_w_anim, ln_mode_w(3), 0.18);
+    anim_set_target_dur(&g_ln_h_anim, ln_mode_h(3), 0.18);
 }
 
 static void clip_free_preview(void) {
@@ -1150,20 +1148,15 @@ static void clip_draw_chip(cairo_t *cr, double x, double y, double w, double h,
                            const char *label, bool active, bool accent, double a, HitKind hk, int arg) {
     if (hk != HIT_NONE && g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ x, y, w, h, hk, arg };
-    rounded_rect(cr, x, y, w, h, 4.5);
     if (active) {
+        rounded_rect(cr, x, y, w, h, 3.0);
         set_color(cr, with_alpha(accent ? g_pal.color12 : g_pal.fg, (accent ? 1.0 : 0.18) * a));
         cairo_fill(cr);
         draw_ln_text_c(cr, label, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL, 8.6,
                        x + w * 0.5, y + h * 0.5, with_alpha(accent ? g_pal.color0 : g_pal.fg, a));
     } else {
-        set_color(cr, with_alpha(g_pal.fg, 0.08 * a));
-        cairo_fill_preserve(cr);
-        set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
-        cairo_set_line_width(cr, 0.75);
-        cairo_stroke(cr);
         draw_ln_text_c(cr, label, g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 8.6,
-                       x + w * 0.5, y + h * 0.5, with_alpha(g_pal.fg, 0.84 * a));
+                       x + w * 0.5, y + h * 0.5, with_alpha(g_pal.fg, 0.76 * a));
     }
 }
 

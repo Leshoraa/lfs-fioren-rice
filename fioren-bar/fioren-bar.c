@@ -2054,21 +2054,22 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
 static void pwr_activate(int idx);
 static void pwr_exec(int idx);
 static void clip_panel_size(double *out_w, double *out_h);
+#define PANEL_SCALE 1.18
 static double ln_mode_w(int mode) {
     if (mode == 3) {
         double w = CLIP_PANEL_W, h = CLIP_PANEL_H;
         clip_panel_size(&w, &h);
-        return w;
+        return w * PANEL_SCALE;
     }
-    return (mode == 5) ? PWR_PANEL_W : ((mode == 4) ? CC_PANEL_W : ((mode == 2) ? WP_PANEL_W : g_cfg.ln_width));
+    return ((mode == 5) ? PWR_PANEL_W : ((mode == 4) ? CC_PANEL_W : ((mode == 2) ? WP_PANEL_W : g_cfg.ln_width))) * PANEL_SCALE;
 }
 static double ln_mode_h(int mode) {
     if (mode == 3) {
         double w = CLIP_PANEL_W, h = CLIP_PANEL_H;
         clip_panel_size(&w, &h);
-        return h;
+        return h * PANEL_SCALE;
     }
-    return (mode == 5) ? PWR_PANEL_H : ((mode == 4) ? CC_PANEL_H : ((mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h));
+    return ((mode == 5) ? PWR_PANEL_H : ((mode == 4) ? CC_PANEL_H : ((mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h))) * PANEL_SCALE;
 }
 #include "launcher.h"
 #include "palette.h"
@@ -2767,9 +2768,9 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
                     if (cw > 0 && ch > 0) {
                         g_panel_cache = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cw, ch);
                         cairo_t *pcr = cairo_create(g_panel_cache);
-                        cairo_scale(pcr, csc, csc);
+                        cairo_scale(pcr, csc * PANEL_SCALE, csc * PANEL_SCALE);
                         int saved_hits = g_nhits;
-                        draw_panel_body_dispatch(pcr, 0.0, 0.0, lw_full, panel_h, 1.0);
+                        draw_panel_body_dispatch(pcr, 0.0, 0.0, lw_full / PANEL_SCALE, panel_h / PANEL_SCALE, 1.0);
                         g_nhits = saved_hits;
                         cairo_destroy(pcr);
                         cairo_surface_flush(g_panel_cache);
@@ -2792,7 +2793,20 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
                 }
             } else {
                 if (!g_ln_animating && g_panel_cache) panel_cache_free();
-                draw_panel_body_dispatch(cr, px, py, lw_full, panel_h, ba);
+                cairo_save(cr);
+                cairo_translate(cr, px, py);
+                cairo_scale(cr, PANEL_SCALE, PANEL_SCALE);
+                int h0 = g_nhits;
+                draw_panel_body_dispatch(cr, 0.0, 0.0, lw_full / PANEL_SCALE, panel_h / PANEL_SCALE, ba);
+                for (int hi = h0; hi < g_nhits; hi++) {
+                    g_hits[hi].x = px + g_hits[hi].x * PANEL_SCALE;
+                    g_hits[hi].y = py + g_hits[hi].y * PANEL_SCALE;
+                    g_hits[hi].w *= PANEL_SCALE;
+                    g_hits[hi].h *= PANEL_SCALE;
+                }
+                if (g_ln_mode == 4)
+                    cc_transform_coords(px, PANEL_SCALE);
+                cairo_restore(cr);
             }
             cairo_restore(cr);
         } else {
