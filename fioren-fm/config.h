@@ -213,8 +213,8 @@ static void fm_cfg_defaults(void) {
     memset(&g_cfg, 0, sizeof(g_cfg));
     g_cfg.win_w = 1050;
     g_cfg.win_h = 680;
-    g_cfg.sidebar_w = 215;
-    g_cfg.ui_scale = 1.25;
+    g_cfg.sidebar_w = 205;
+    g_cfg.ui_scale = 1.40;
     g_cfg.view_mode = VIEW_ICON;
     g_cfg.icon_size = 72;
     g_cfg.thumb_size = 128;
