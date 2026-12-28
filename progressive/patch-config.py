@@ -57,7 +57,6 @@ repls = [
     ('    scenefx_shadow_blur_sigma_focus = 30', '    scenefx_shadow_blur_sigma_focus = 18'),
     ('    blur = True', '    blur = False'),
     ('    blur_num_passes = 3', '    blur_num_passes = 2'),
-    ('    orbit_glow = True', '    orbit_glow = False'),
     ('    starfield = True                #', '    starfield = False               #'),
     ('["NONE", "Print", "spawn", "fioren-shot area"]', '["NONE", "Print", "spawn", "fioren-shot full"]'),
 ]

@@ -163,7 +163,7 @@ class Orbital:
     orbit_color = "0x9db4ffff"
     orbit_opacity = 0.5
     orbit_thickness = 1.0           # pixels
-    orbit_glow = False
+    orbit_glow = True
     orbit_glow_width = 5.0
     orbit_glow_opacity = 0.12
 
