@@ -41,7 +41,7 @@ class Appearance:
                                           # animation of it during a 2D <-> 3D switch)
     rootimage_stars_visible = False       # True: the background stars are drawn over the wallpaper;
                                           # False: the wallpaper hides them (needs starfield = True)
-    scenefx_opacity_inactive = 0.96
+    scenefx_opacity_inactive = 1.0
     scenefx_opacity_active = 1.0
     scenefx_shadow = True
     scenefx_shadow_color = "0x00000080"

@@ -802,6 +802,17 @@ def main():
             "\tfree(wp_path);\n"
             "\twp_path = NULL;\n}"
         ),
+        (
+            "\tbool fading = wp_t0 > 0.0, switching = false;\n\n"
+            "\tif (!m->wp_tree || (!m->wp_new && !m->wp_old))\n"
+            "\t\treturn false;\n",
+            "\tbool fading = wp_t0 > 0.0, switching = false;\n\n"
+            "\tif (!m->wp_tree || (!m->wp_new && !m->wp_old))\n"
+            "\t\treturn false;\n"
+            "\tif (world_occluded_mon == m && !fading && !m->tag_anim &&\n"
+            "\t\t\t!(cfg.rootimage_animations && m->mode_dur > 0.0 && now >= m->mode_t0 && now - m->mode_t0 < m->mode_dur))\n"
+            "\t\treturn false;\n"
+        ),
     ])
 
     # 1. orbit.h: only add last_parent_id (for re-attaching after detach)
@@ -986,6 +997,159 @@ def main():
             "\t\tworld_fly_to(m, b, now, true);\n"
             "\telse\n"
             "\t\tworld_fly_to_window(m, b, now);\n"
+        ),
+        (
+            "static bool world_clients_moved;",
+            "static bool world_clients_moved;\n"
+            "static Monitor *world_occluded_mon;\n\n"
+            "static int\n"
+            "client_frustum_pad(void)\n"
+            "{\n"
+            "\tif (!cfg.scenefx_shadow)\n"
+            "\t\treturn 8;\n"
+            "\treturn MAX(24, (int)lround(MAX(cfg.scenefx_shadow_blur_sigma, cfg.scenefx_shadow_blur_sigma_focus) * 2.0));\n"
+            "}\n\n"
+            "static bool\n"
+            "client_is_full_opaque(Client *c)\n"
+            "{\n"
+            "\tstruct wlr_surface *s = client_surface(c);\n"
+            "\tpixman_box32_t inner;\n\n"
+            "\tif (!s || !s->mapped || c->opacity_applied < 0.999f || c->born_ms > 0.0 || c->focus_t0 > 0.0)\n"
+            "\t\treturn false;\n"
+            "\tif (s->current.width < 8 || s->current.height < 8)\n"
+            "\t\treturn false;\n"
+            "\tinner.x1 = 2;\n"
+            "\tinner.y1 = 2;\n"
+            "\tinner.x2 = s->current.width - 2;\n"
+            "\tinner.y2 = s->current.height - 2;\n"
+            "\treturn pixman_region32_contains_rectangle(&s->opaque_region, &inner) == PIXMAN_REGION_IN;\n"
+            "}\n\n"
+            "static bool\n"
+            "world_cull_occluded(Monitor *m)\n"
+            "{\n"
+            "\tbool was_occ = (world_occluded_mon == m);\n"
+            "\tstruct wlr_box occ[32];\n"
+            "\tint nocc = 0, pad = client_frustum_pad();\n"
+            "\tbool fs_cover = false;\n"
+            "\tstruct wlr_scene_node *node;\n"
+            "\tClient *c;\n\n"
+            "\tif (m->tag_anim) {\n"
+            "\t\tif (was_occ)\n"
+            "\t\t\tworld_occluded_mon = NULL;\n"
+            "\t\treturn was_occ;\n"
+            "\t}\n"
+            "\tif (was_occ)\n"
+            "\t\tworld_occluded_mon = NULL;\n\n"
+            "\t/* Fullscreen opaque window in LyrFS hides all LyrWin and LyrFloat windows behind it */\n"
+            "\twl_list_for_each(c, &clients, link) {\n"
+            "\t\tif (c->mon == m && c->tag == m->tag && c->isfullscreen && c->enabled &&\n"
+            "\t\t\t\tc->scene && c->scene->node.enabled && client_is_full_opaque(c) &&\n"
+            "\t\t\t\twlr_box_contains_box(&c->geom, &m->m)) {\n"
+            "\t\t\tfs_cover = true;\n"
+            "\t\t\tbreak;\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tif (fs_cover) {\n"
+            "\t\twl_list_for_each(c, &clients, link) {\n"
+            "\t\t\tif (c->mon == m && c->tag == m->tag && !c->isfullscreen && c->enabled)\n"
+            "\t\t\t\tclient_hide_node(c);\n"
+            "\t\t}\n"
+            "\t\tworld_occluded_mon = m;\n"
+            "\t\treturn false;\n"
+            "\t}\n\n"
+            "\t/* Walk LyrWin front-to-back: cull windows fully hidden by opaque ones in front */\n"
+            "\twl_list_for_each_reverse(node, &layers[LyrWin]->children, link) {\n"
+            "\t\tClient *hit = NULL;\n"
+            "\t\tstruct wlr_box cb, sb, vis;\n"
+            "\t\tint j;\n"
+            "\t\tbool hidden = false;\n\n"
+            "\t\twl_list_for_each(c, &clients, link) {\n"
+            "\t\t\tif (c->scene && &c->scene->node == node) {\n"
+            "\t\t\t\thit = c;\n"
+            "\t\t\t\tbreak;\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\tif (!hit || hit->mon != m || hit->tag != m->tag || hit->isfullscreen || hit->isfloat ||\n"
+            "\t\t\t\t!hit->enabled || !node->enabled)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tcb = (struct wlr_box){\n"
+            "\t\t\thit->geom.x, hit->geom.y,\n"
+            "\t\t\tMAX(1, (int)lround(hit->geom.width * hit->k)),\n"
+            "\t\t\tMAX(1, (int)lround(hit->geom.height * hit->k))\n"
+            "\t\t};\n"
+            "\t\tsb = (struct wlr_box){ cb.x - pad, cb.y - pad, cb.width + 2 * pad, cb.height + 2 * pad };\n"
+            "\t\tif (wlr_box_intersection(&vis, &sb, &m->m)) {\n"
+            "\t\t\tfor (j = 0; j < nocc; j++) {\n"
+            "\t\t\t\tif (wlr_box_contains_box(&occ[j], &vis)) {\n"
+            "\t\t\t\t\thidden = true;\n"
+            "\t\t\t\t\tbreak;\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\tif (hidden) {\n"
+            "\t\t\tclient_hide_node(hit);\n"
+            "\t\t\tcontinue;\n"
+            "\t\t}\n"
+            "\t\tif (client_is_full_opaque(hit) && hit->cut_l == 0 && hit->cut_r == 0 && nocc < 32) {\n"
+            "\t\t\tint inset = MAX(0, cfg.scenefx_corner_radius) + 2;\n"
+            "\t\t\tstruct wlr_box inner = {\n"
+            "\t\t\t\tcb.x + inset, cb.y + inset,\n"
+            "\t\t\t\tcb.width - 2 * inset, cb.height - 2 * inset\n"
+            "\t\t\t};\n"
+            "\t\t\tif (inner.width > 0 && inner.height > 0) {\n"
+            "\t\t\t\tocc[nocc++] = inner;\n"
+            "\t\t\t\tif (wlr_box_contains_box(&inner, &m->m))\n"
+            "\t\t\t\t\tworld_occluded_mon = m;\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\treturn was_occ && world_occluded_mon != m;\n"
+            "}"
+        ),
+        (
+            "\t\tvb = (struct wlr_box){ x - 120, y - 120, vw + 240, vh + 240 };\n"
+            "\t\tvis = wlr_box_intersection(&isect, &vb, &mon_box);",
+            "\t\t{\n"
+            "\t\t\tint pad = client_frustum_pad();\n"
+            "\t\t\tvb = (struct wlr_box){ x - pad, y - pad, vw + 2 * pad, vh + 2 * pad };\n"
+            "\t\t}\n"
+            "\t\tvis = wlr_box_intersection(&isect, &vb, &mon_box);"
+        ),
+        (
+            "\t\tvb = (struct wlr_box){ x - 120, y - 120, vw + 240, vh + 240 };\n"
+            "\t\tvis = vis && wlr_box_intersection(&isect, &vb, &mon_box);",
+            "\t\t{\n"
+            "\t\t\tint pad = client_frustum_pad();\n"
+            "\t\t\tvb = (struct wlr_box){ x - pad, y - pad, vw + 2 * pad, vh + 2 * pad };\n"
+            "\t\t}\n"
+            "\t\tvis = vis && wlr_box_intersection(&isect, &vb, &mon_box);"
+        ),
+        (
+            "\tif (world_place_floats(m, now))\n"
+            "\t\tmore = true;\n"
+            "\tworld_place_unmanaged(m);\n"
+            "\treturn more;",
+            "\tif (world_place_floats(m, now))\n"
+            "\t\tmore = true;\n"
+            "\tif (world_cull_occluded(m))\n"
+            "\t\tmore = true;\n"
+            "\tworld_place_unmanaged(m);\n"
+            "\treturn more;"
+        ),
+        (
+            "\trings_frame(m, dt, now);\n"
+            "\tif (m->rings_pending)\n"
+            "\t\tmore = true;\n",
+            "\tif (world_occluded_mon != m || m->tag_anim) {\n"
+            "\t\trings_frame(m, dt, now);\n"
+            "\t\tif (m->rings_pending)\n"
+            "\t\t\tmore = true;\n"
+            "\t}\n"
+        ),
+        (
+            "\tstars_update(m, now);\n",
+            "\tif (world_occluded_mon != m || m->tag_anim)\n"
+            "\t\tstars_update(m, now);\n"
         ),
     ])
 
@@ -1832,6 +1996,10 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
         (
             '    scenefx_corner_radius = 12',
             '    scenefx_corner_radius = 0'
+        ),
+        (
+            '    scenefx_opacity_inactive = 0.96',
+            '    scenefx_opacity_inactive = 1.0'
         ),
         (
             '    animation_duration_color = 700        # rootcolor / star_color / starfield / rootimage changing after a reload',

@@ -53,6 +53,7 @@ repls = [
     ('["MODKEY", "d", "spawn", "mew-run"]', '["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"]'),
     ('    zoom_step = 1.15', '    zoom_step = 1.09'),
     ('    scenefx_corner_radius = 12', '    scenefx_corner_radius = 0'),
+    ('    scenefx_opacity_inactive = 0.96', '    scenefx_opacity_inactive = 1.0'),
     ('    blur = True', '    blur = False'),
     ('    blur_num_passes = 3', '    blur_num_passes = 2'),
     ('    starfield = True                #', '    starfield = False               #'),
