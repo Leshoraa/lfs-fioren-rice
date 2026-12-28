@@ -7,6 +7,7 @@
  */
 #define _GNU_SOURCE
 #include <cairo.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
@@ -129,6 +130,11 @@ static int g_bat_pct = -1;
 static bool g_ac_online = false;
 static int g_temp_c = -1;
 static bool g_wifi_on = false;
+static bool g_eth_on = false;
+static int g_wifi_pct = 0;
+static char g_wifi_iface[32] = "";
+static char g_wifi_ssid[64] = "";
+static double g_status_w = STATUS_W;
 static double g_sys_poll_ts = -100.0;
 
 /* Media controller (top-capsule morph) state */
@@ -389,8 +395,10 @@ static void refresh_sys_info(bool force) {
     if (!force && now - g_sys_poll_ts < 5.0) return;
     g_sys_poll_ts = now;
 
-    int old_bat = g_bat_pct, old_tmp = g_temp_c;
-    bool old_ac = g_ac_online, old_wifi = g_wifi_on;
+    int old_bat = g_bat_pct, old_tmp = g_temp_c, old_wpct = g_wifi_pct;
+    bool old_ac = g_ac_online, old_wifi = g_wifi_on, old_eth = g_eth_on;
+    char old_ssid[64];
+    snprintf(old_ssid, sizeof(old_ssid), "%s", g_wifi_ssid);
 
     g_bat_pct = -1;
     g_ac_online = false;
@@ -429,19 +437,75 @@ static void refresh_sys_info(bool force) {
     }
 
     g_wifi_on = false;
+    g_eth_on = false;
+    g_wifi_pct = 0;
+    g_wifi_iface[0] = 0;
+    g_wifi_ssid[0] = 0;
     FILE *f = fopen("/proc/net/wireless", "r");
     if (f) {
         char line[256];
         int ln = 0;
         while (fgets(line, sizeof(line), f)) {
             ln++;
-            if (ln >= 3 && strchr(line, ':')) { g_wifi_on = true; break; }
+            if (ln >= 3 && strchr(line, ':')) {
+                char ifn[32] = "";
+                double qual = 0.0;
+                if (sscanf(line, " %31[^:]: %*d %lf", ifn, &qual) >= 1 && ifn[0]) {
+                    g_wifi_on = true;
+                    snprintf(g_wifi_iface, sizeof(g_wifi_iface), "%s", ifn);
+                    int pct = (int)(qual * 100.0 / 70.0 + 0.5);
+                    if (pct < 0) pct = 0;
+                    if (pct > 100) pct = 100;
+                    g_wifi_pct = pct;
+                    break;
+                }
+            }
         }
         fclose(f);
     }
+    if (g_wifi_on && g_wifi_iface[0]) {
+        const char *iw_bin = (access("/usr/sbin/iw", X_OK) == 0) ? "/usr/sbin/iw" : "iw";
+        char cmd[128];
+        snprintf(cmd, sizeof(cmd), "%s dev %.31s link 2>/dev/null", iw_bin, g_wifi_iface);
+        FILE *pf = popen(cmd, "r");
+        if (pf) {
+            char line[256];
+            while (fgets(line, sizeof(line), pf)) {
+                char *p = strstr(line, "SSID: ");
+                if (p) {
+                    p += 6;
+                    size_t len = strlen(p);
+                    while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r')) p[--len] = 0;
+                    snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "%.63s", p);
+                    break;
+                }
+            }
+            pclose(pf);
+        }
+        if (!g_wifi_ssid[0])
+            snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "Connected");
+    } else {
+        DIR *nd = opendir("/sys/class/net");
+        if (nd) {
+            struct dirent *de;
+            while ((de = readdir(nd)) != NULL) {
+                if (!strncmp(de->d_name, "eth", 3) || !strncmp(de->d_name, "en", 2)) {
+                    char op[160], st[32];
+                    snprintf(op, sizeof(op), "/sys/class/net/%.64s/operstate", de->d_name);
+                    if (read_line_file(op, st, sizeof(st)) && !strcmp(st, "up")) {
+                        g_eth_on = true;
+                        break;
+                    }
+                }
+            }
+            closedir(nd);
+        }
+        snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "%s", g_eth_on ? "Ethernet" : "Offline");
+    }
 
-    if (force || old_bat != g_bat_pct || old_tmp != g_temp_c ||
-        old_ac != g_ac_online || old_wifi != g_wifi_on)
+    if (force || old_bat != g_bat_pct || old_tmp != g_temp_c || old_wpct != g_wifi_pct ||
+        old_ac != g_ac_online || old_wifi != g_wifi_on || old_eth != g_eth_on ||
+        strcmp(old_ssid, g_wifi_ssid) != 0)
         mark_all_cap_dirty();
 }
 
@@ -581,6 +645,16 @@ static void rounded_rect(cairo_t *cr, double x, double y, double w, double h, do
     cairo_close_path(cr);
 }
 
+static void draw_diamond(cairo_t *cr, double cx, double cy, double r, Color fill) {
+    cairo_save(cr);
+    cairo_translate(cr, cx, cy);
+    cairo_rotate(cr, M_PI * 0.25);
+    rounded_rect(cr, -r, -r, r * 2.0, r * 2.0, r * 0.16);
+    set_c(cr, fill);
+    cairo_fill(cr);
+    cairo_restore(cr);
+}
+
 static PangoLayout *mk_layout(cairo_t *cr, const char *txt, const char *fam,
                               PangoWeight wt, PangoStyle st, double sz,
                               int ls, int *ow, int *oh) {
@@ -608,9 +682,14 @@ static PangoLayout *mk_layout(cairo_t *cr, const char *txt, const char *fam,
 static void draw_text_c(cairo_t *cr, const char *txt, const char *fam,
                         PangoWeight wt, PangoStyle st, double sz,
                         int ls, double cx, double cy, Color c) {
-    int pw = 0, ph = 0;
-    PangoLayout *l = mk_layout(cr, txt, fam, wt, st, sz, ls, &pw, &ph);
-    cairo_move_to(cr, cx - pw * 0.5, cy - ph * 0.5);
+    PangoLayout *l = mk_layout(cr, txt, fam, wt, st, sz, ls, NULL, NULL);
+    PangoRectangle ink;
+    pango_layout_get_extents(l, &ink, NULL);
+    double ix = (double)ink.x / PANGO_SCALE;
+    double iy = (double)ink.y / PANGO_SCALE;
+    double iw = (double)ink.width / PANGO_SCALE;
+    double ih = (double)ink.height / PANGO_SCALE;
+    cairo_move_to(cr, cx - (ix + iw * 0.5), cy - (iy + ih * 0.5));
     set_c(cr, c);
     pango_cairo_show_layout(cr, l);
     g_object_unref(l);
@@ -916,68 +995,147 @@ static void rebuild_static_surface(OutputLock *ol) {
     ol->static_dirty = false;
 }
 
-/* Pre-bake top-right status pill content (exact fioren-bar icons, font & gaps) */
+static const char *lock_net_icon(void) {
+    static const char *wifi_icons[5] = {
+        "\U000f092f", "\U000f091f", "\U000f0922", "\U000f0925", "\U000f0928"
+    };
+    if (g_eth_on) return "\U000f0318";
+    if (g_wifi_on) {
+        int i = g_wifi_pct / 20;
+        if (i < 0) i = 0;
+        if (i > 4) i = 4;
+        return wifi_icons[i];
+    }
+    return "\U000f0319";
+}
+
+static const char *lock_bat_icon(void) {
+    static const char *icons[11] = {
+        "\uf244", "\uf244", "\uf243", "\uf243", "\uf242",
+        "\uf242", "\uf242", "\uf241", "\uf241", "\uf240", "\uf240"
+    };
+    if (g_ac_online) return "\uf0e7";
+    if (g_bat_pct < 0) return "\uf240";
+    int i = g_bat_pct / 10;
+    if (i < 0) i = 0;
+    if (i > 10) i = 10;
+    return icons[i];
+}
+
+static void ink_metrics(PangoLayout *l, double *ox, double *oy, double *ow, double *oh) {
+    PangoRectangle ink;
+    pango_layout_get_extents(l, &ink, NULL);
+    if (ox) *ox = (double)ink.x / PANGO_SCALE;
+    if (oy) *oy = (double)ink.y / PANGO_SCALE;
+    if (ow) *ow = (double)ink.width / PANGO_SCALE;
+    if (oh) *oh = (double)ink.height / PANGO_SCALE;
+}
+
+static void draw_ink_item(cairo_t *cr, PangoLayout *l, double x, double cy,
+                          double ix, double iy, double ih, Color c) {
+    cairo_move_to(cr, x - ix, cy - (iy + ih * 0.5));
+    set_c(cr, c);
+    pango_cairo_show_layout(cr, l);
+}
+
+/* Pre-bake top-right status pill content (ink-centered icons, SSID, symmetric fioren-bar padding) */
 static void rebuild_cap_surface(OutputLock *ol) {
     double sc = lock_scale(ol->w, ol->h);
-    int cw = (int)ceil(STATUS_W * sc) + 2;
+    const double S = FB_SCALE;
+    double cy = BAR_H * 0.5;
+    double pad_x = 12.0 * S;
+    double sep_h = 10.0 * S, sep_w = 1.0 * S, sep_gap = 10.5 * S;
+    double iv_gap = 6.0 * S;
+    double max_ssid_w = 132.0;
+
+    cairo_surface_t *ms = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cairo_t *mcr = cairo_create(ms);
+
+    PangoLayout *lwi = mk_layout(mcr, lock_net_icon(), g_theme.font_main,
+                                 PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 11.4 * S, 0, NULL, NULL);
+    const char *ssid_txt = g_wifi_ssid[0] ? g_wifi_ssid : (g_wifi_on ? "Connected" : "Offline");
+    PangoLayout *lws = mk_layout(mcr, ssid_txt, g_theme.font_main,
+                                 PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 9.8 * S, 0, NULL, NULL);
+    pango_layout_set_single_paragraph_mode(lws, TRUE);
+    pango_layout_set_width(lws, (int)(max_ssid_w * PANGO_SCALE));
+    pango_layout_set_ellipsize(lws, PANGO_ELLIPSIZE_END);
+
+    PangoLayout *lti = mk_layout(mcr, "\uf2c9", g_theme.font_main,
+                                 PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 10.6 * S, 0, NULL, NULL);
+    char tmp_s[16];
+    if (g_temp_c >= 0) snprintf(tmp_s, sizeof(tmp_s), "%d\u00b0", g_temp_c);
+    else snprintf(tmp_s, sizeof(tmp_s), "--\u00b0");
+    PangoLayout *ltv = mk_layout(mcr, tmp_s, g_theme.font_main,
+                                 PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 9.8 * S, 0, NULL, NULL);
+
+    PangoLayout *lbi = mk_layout(mcr, lock_bat_icon(), g_theme.font_main,
+                                 PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 11.0 * S, 0, NULL, NULL);
+    char bat_s[16];
+    if (g_bat_pct >= 0) snprintf(bat_s, sizeof(bat_s), "%d", g_bat_pct);
+    else snprintf(bat_s, sizeof(bat_s), "AC");
+    PangoLayout *lbv = mk_layout(mcr, bat_s, g_theme.font_main,
+                                 PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 9.8 * S, 0, NULL, NULL);
+
+    /* Cap-height vertical reference so descenders (e.g. 'g') don't push text upward */
+    PangoLayout *lref = mk_layout(mcr, "H0", g_theme.font_main,
+                                  PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 9.8 * S, 0, NULL, NULL);
+    double ref_iy = 0, ref_ih = 0;
+    ink_metrics(lref, NULL, &ref_iy, NULL, &ref_ih);
+    g_object_unref(lref);
+
+    double wi_x, wi_y, wi_w, wi_h; ink_metrics(lwi, &wi_x, &wi_y, &wi_w, &wi_h);
+    double ws_x, ws_y, ws_w, ws_h; ink_metrics(lws, &ws_x, &ws_y, &ws_w, &ws_h);
+    double ti_x, ti_y, ti_w, ti_h; ink_metrics(lti, &ti_x, &ti_y, &ti_w, &ti_h);
+    double tv_x, tv_y, tv_w, tv_h; ink_metrics(ltv, &tv_x, &tv_y, &tv_w, &tv_h);
+    double bi_x, bi_y, bi_w, bi_h; ink_metrics(lbi, &bi_x, &bi_y, &bi_w, &bi_h);
+    double bv_x, bv_y, bv_w, bv_h; ink_metrics(lbv, &bv_x, &bv_y, &bv_w, &bv_h);
+    (void)ws_y; (void)ws_h; (void)tv_y; (void)tv_h; (void)bv_y; (void)bv_h;
+
+    double content_w = wi_w + iv_gap + ws_w
+                     + sep_gap + sep_w + sep_gap
+                     + ti_w + iv_gap + tv_w
+                     + sep_gap + sep_w + sep_gap
+                     + bi_w + iv_gap + bv_w;
+    g_status_w = (BAR_BORDER_W + pad_x) * 2.0 + content_w;
+
+    int cw = (int)ceil(g_status_w * sc) + 2;
     int ch = (int)ceil(BAR_H * sc) + 2;
     if (ol->cap_surf) cairo_surface_destroy(ol->cap_surf);
     ol->cap_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cw, ch);
     cairo_t *cr = cairo_create(ol->cap_surf);
     cairo_scale(cr, sc, sc);
 
-    const double S = FB_SCALE;
-    double cy = BAR_H * 0.5;
-    double sep_h = 10.0 * S, sep_w = 1.0 * S, sep_gap = 12.0 * S;
+    double x = BAR_BORDER_W + pad_x;
+    bool net_up = g_wifi_on || g_eth_on;
+    draw_ink_item(cr, lwi, x, cy, wi_x, wi_y, wi_h, with_a(g_theme.fg, net_up ? 0.86 : 0.40));
+    x += wi_w + iv_gap;
+    draw_ink_item(cr, lws, x, cy, ws_x, ref_iy, ref_ih, with_a(g_theme.fg, net_up ? 0.78 : 0.44));
+    x += ws_w + sep_gap;
 
-    int ww = 0, wh = 0, tw = 0, th = 0, bw = 0, bh = 0, bvw = 0, bvh = 0;
-    PangoLayout *lw = mk_layout(cr, g_wifi_on ? "\uf1eb" : "\U000f092f", g_theme.font_main,
-                                PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 11.8 * S, 0, &ww, &wh);
-    char tmp_s[24];
-    if (g_temp_c >= 0) snprintf(tmp_s, sizeof(tmp_s), "\uf2c9 %d\u00b0", g_temp_c);
-    else snprintf(tmp_s, sizeof(tmp_s), "\uf2c9 --\u00b0");
-    PangoLayout *lt = mk_layout(cr, tmp_s, g_theme.font_main,
-                                PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 10.2 * S, 0, &tw, &th);
-    const char *bic = g_ac_online ? "\uf0e7" : "\uf240";
-    PangoLayout *lb = mk_layout(cr, bic, g_theme.font_main,
-                                PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 11.8 * S, 0, &bw, &bh);
-    char bat_s[16];
-    if (g_bat_pct >= 0) snprintf(bat_s, sizeof(bat_s), "%d", g_bat_pct);
-    else snprintf(bat_s, sizeof(bat_s), "AC");
-    PangoLayout *lv = mk_layout(cr, bat_s, g_theme.font_main,
-                                PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 9.8 * S, 0, &bvw, &bvh);
-
-    double total_w = ww + sep_gap + sep_w + sep_gap
-                   + tw + sep_gap + sep_w + sep_gap
-                   + bw + 9.0 * S + bvw;
-    double x = (STATUS_W - total_w) * 0.5;
-
-    set_c(cr, with_a(g_theme.fg, g_wifi_on ? 0.84 : 0.40));
-    cairo_move_to(cr, x, cy - wh * 0.5); pango_cairo_show_layout(cr, lw);
-    x += ww + sep_gap;
-
-    set_c(cr, with_a(g_theme.fg, 0.22));
+    set_c(cr, with_a(g_theme.fg, 0.24));
     cairo_rectangle(cr, x, cy - sep_h * 0.5, sep_w, sep_h);
     cairo_fill(cr);
     x += sep_w + sep_gap;
 
-    set_c(cr, with_a(g_theme.fg, 0.74));
-    cairo_move_to(cr, x, cy - th * 0.5); pango_cairo_show_layout(cr, lt);
-    x += tw + sep_gap;
+    draw_ink_item(cr, lti, x, cy, ti_x, ti_y, ti_h, with_a(g_theme.fg, 0.82));
+    x += ti_w + iv_gap;
+    draw_ink_item(cr, ltv, x, cy, tv_x, ref_iy, ref_ih, with_a(g_theme.fg, 0.76));
+    x += tv_w + sep_gap;
 
-    set_c(cr, with_a(g_theme.fg, 0.22));
+    set_c(cr, with_a(g_theme.fg, 0.24));
     cairo_rectangle(cr, x, cy - sep_h * 0.5, sep_w, sep_h);
     cairo_fill(cr);
     x += sep_w + sep_gap;
 
-    set_c(cr, with_a(g_theme.fg, 0.86));
-    cairo_move_to(cr, x, cy - bh * 0.5); pango_cairo_show_layout(cr, lb);
-    x += bw + 9.0 * S;
+    draw_ink_item(cr, lbi, x, cy, bi_x, bi_y, bi_h, with_a(g_theme.fg, 0.86));
+    x += bi_w + iv_gap;
+    draw_ink_item(cr, lbv, x, cy, bv_x, ref_iy, ref_ih, with_a(g_theme.fg, 0.76));
 
-    set_c(cr, with_a(g_theme.fg, 0.74));
-    cairo_move_to(cr, x, cy - bvh * 0.5); pango_cairo_show_layout(cr, lv);
-
-    g_object_unref(lw); g_object_unref(lt); g_object_unref(lb); g_object_unref(lv);
+    g_object_unref(lwi); g_object_unref(lws);
+    g_object_unref(lti); g_object_unref(ltv);
+    g_object_unref(lbi); g_object_unref(lbv);
+    cairo_destroy(mcr);
+    cairo_surface_destroy(ms);
     cairo_destroy(cr);
     cairo_surface_flush(ol->cap_surf);
     ol->cap_dirty = false;
@@ -1142,29 +1300,23 @@ static void render_output(OutputLock *ol, bool need_cb) {
                               12.0, 300, box_x + 44.0, bcy, box_w - 86.0, with_a(g_theme.fg, 0.36 * ui_a));
         } else if (show_err_dots) {
             int show = g_wrong_dots > MAX_SHOW_DOTS ? MAX_SHOW_DOTS : g_wrong_dots;
-            double gap = 17.0;
-            double sx = box_x + 50.0;
+            double gap = 18.5;
+            double sx = box_x + 49.0;
             for (int i = 0; i < show; i++) {
-                cairo_new_path(cr);
-                cairo_arc(cr, sx + i * gap, bcy, 3.4, 0, 2.0 * M_PI);
-                set_c(cr, with_a(g_theme.err, 0.92 * g_err_anim * ui_a));
-                cairo_fill(cr);
+                draw_diamond(cr, sx + i * gap, bcy, 3.5, with_a(g_theme.err, 0.92 * g_err_anim * ui_a));
             }
         } else {
             int n = count_utf8_cp(g_pw, g_pw_len);
             int show = n > MAX_SHOW_DOTS ? MAX_SHOW_DOTS : n;
-            double gap = 17.0;
-            double sx = box_x + 50.0;
+            double gap = 18.5;
+            double sx = box_x + 49.0;
             for (int i = 0; i < show; i++) {
                 double p = spring_pop(now - g_bullet_ts[i]);
-                cairo_new_path(cr);
-                cairo_arc(cr, sx + i * gap, bcy, 3.4 * p, 0, 2.0 * M_PI);
-                set_c(cr, with_a(g_theme.fg, 0.94 * ui_a));
-                cairo_fill(cr);
+                draw_diamond(cr, sx + i * gap, bcy, 3.5 * p, with_a(g_theme.fg, 0.94 * ui_a));
             }
             double ca = 0.25 + 0.65 * (0.5 + 0.5 * cos((now - g_caret_t0) * 5.6));
             set_c(cr, with_a(g_theme.accent, ca * ui_a));
-            cairo_rectangle(cr, sx + show * gap - 6.0, bcy - 8.5, 1.4, 17.0);
+            cairo_rectangle(cr, sx + show * gap - 5.0, bcy - 8.0, 1.4, 16.0);
             cairo_fill(cr);
         }
 
@@ -1300,11 +1452,11 @@ static void render_output(OutputLock *ol, bool need_cb) {
 
     /* Top-right status pill (exact fioren-bar bg, border, radius & gap!) */
     {
-        double sx = vw - BAR_MARGIN_LR - STATUS_W;
+        double sx = vw - BAR_MARGIN_LR - g_status_w;
         double sy = BAR_MARGIN_TOP;
         double ins = BAR_BORDER_W * 0.5;
 
-        rounded_rect(cr, sx + ins, sy + ins, STATUS_W - BAR_BORDER_W, BAR_H - BAR_BORDER_W, BAR_RADIUS);
+        rounded_rect(cr, sx + ins, sy + ins, g_status_w - BAR_BORDER_W, BAR_H - BAR_BORDER_W, BAR_RADIUS);
         set_c(cr, with_a(g_theme.bg, ui_a));
         cairo_fill(cr);
 
@@ -1315,7 +1467,7 @@ static void render_output(OutputLock *ol, bool need_cb) {
         cairo_paint_with_alpha(cr, ui_a);
         cairo_restore(cr);
 
-        rounded_rect(cr, sx + ins, sy + ins, STATUS_W - BAR_BORDER_W, BAR_H - BAR_BORDER_W, BAR_RADIUS);
+        rounded_rect(cr, sx + ins, sy + ins, g_status_w - BAR_BORDER_W, BAR_H - BAR_BORDER_W, BAR_RADIUS);
         set_c(cr, with_a(g_theme.border, ui_a));
         cairo_set_line_width(cr, BAR_BORDER_W);
         cairo_stroke(cr);
