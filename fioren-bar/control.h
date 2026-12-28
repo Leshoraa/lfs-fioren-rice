@@ -13,6 +13,10 @@ typedef struct {
 } CcNotifGroup;
 
 #define CC_BT_STATE_FILE      "/etc/fioren-bluetooth"
+#define CC_CPU_BOOST_FILE     "/sys/devices/system/cpu/cpufreq/boost"
+#define CC_SPLIT_ANIM_OPEN    0.22
+#define CC_SPLIT_ANIM_HOLD    1.45
+#define CC_SPLIT_ANIM_CLOSE   0.26
 #define CC_CHG_STATE_FILE     "/etc/fioren-charge-limit"
 #define CC_CHG_LEGACY_FILE    "/etc/asus-battery-charge-threshold"
 #define CC_CHG_SOAK_FILE      "/tmp/fioren-charge-soak"
@@ -23,6 +27,10 @@ typedef struct {
 static bool g_cc_bt_present = false;
 static bool g_cc_bt_on = false;
 static char g_cc_bt_rfkill[160] = "";
+static bool g_cc_boost_present = false;
+static bool g_cc_boost_on = false;
+static int g_cc_split_active = 0;   /* 0 = 50/50 split, 1 = DND expanded, 2 = Boost expanded */
+static double g_cc_split_t0 = 0.0;
 static bool g_cc_chg_present = false;
 static int g_cc_chg_limit = 80;
 static char g_cc_chg_path[256] = "";
@@ -255,13 +263,84 @@ static void cc_refresh_state(bool force) {
     if (!force && now - g_cc_state_ts < 2.0) return;
     g_cc_state_ts = now;
     cc_refresh_bt();
+    cc_refresh_boost();
     cc_refresh_charge();
     cc_refresh_ssid();
+}
+
+static void cc_refresh_boost(void) {
+    char v[16];
+    if (read_small_file(CC_CPU_BOOST_FILE, v, sizeof(v))) {
+        g_cc_boost_present = true;
+        g_cc_boost_on = (atoi(v) != 0);
+    } else {
+        g_cc_boost_present = false;
+        g_cc_boost_on = false;
+    }
+}
+
+static void cc_split_trigger(int which) {
+    g_cc_split_active = which;
+    g_cc_split_t0 = anim_now_sec();
+    g_dirty = true;
+}
+
+static double cc_split_progress(double now) {
+    if (g_cc_split_active == 0) return 0.0;
+    double dt = now - g_cc_split_t0;
+    if (dt < 0.0) return 0.0;
+    double total = CC_SPLIT_ANIM_OPEN + CC_SPLIT_ANIM_HOLD + CC_SPLIT_ANIM_CLOSE;
+    if (dt >= total) {
+        g_cc_split_active = 0;
+        return 0.0;
+    }
+    if (dt < CC_SPLIT_ANIM_OPEN) {
+        double t = dt / CC_SPLIT_ANIM_OPEN;
+        double inv = 1.0 - t;
+        return 1.0 - inv * inv * inv;
+    }
+    if (dt < CC_SPLIT_ANIM_OPEN + CC_SPLIT_ANIM_HOLD)
+        return 1.0;
+    double t = (dt - CC_SPLIT_ANIM_OPEN - CC_SPLIT_ANIM_HOLD) / CC_SPLIT_ANIM_CLOSE;
+    return 1.0 - (t * t * (3.0 - 2.0 * t));
+}
+
+static bool cc_split_needs_frame(void) {
+    if (g_cc_split_active == 0) return false;
+    if (!g_ln_open || g_ln_mode != 4) {
+        g_cc_split_active = 0;
+        return false;
+    }
+    double dt = anim_now_sec() - g_cc_split_t0;
+    double total = CC_SPLIT_ANIM_OPEN + CC_SPLIT_ANIM_HOLD + CC_SPLIT_ANIM_CLOSE;
+    if (dt >= total) {
+        g_cc_split_active = 0;
+        g_dirty = true;
+        return false;
+    }
+    return true;
+}
+
+static void cc_toggle_boost(void) {
+    cc_refresh_boost();
+    if (!g_cc_boost_present) return;
+    bool next = !g_cc_boost_on;
+    FILE *f = fopen(CC_CPU_BOOST_FILE, "w");
+    if (f) {
+        fprintf(f, "%d\n", next ? 1 : 0);
+        fclose(f);
+        g_cc_boost_on = next;
+    } else {
+        fprintf(stderr, "fioren-bar: cannot write %s: %s\n", CC_CPU_BOOST_FILE, strerror(errno));
+    }
+    cc_split_trigger(2);
+    g_dirty = true;
 }
 
 static void cc_on_open(void) {
     g_cc_drag_slider = -1;
     g_cc_scroll = 0;
+    g_cc_split_active = 0;
     cc_refresh_state(true);
 }
 
@@ -395,6 +474,78 @@ static void cc_draw_tile(cairo_t *cr, double x, double y, double w, double h,
     truncate_utf8_cp(sub, sbuf, sizeof(sbuf), 15, 13);
     draw_ln_text_l(cr, sbuf, g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
                    8.0, x + 36.0, y + h * 0.5 + 6.4, sc);
+}
+
+static void cc_draw_split_pill(cairo_t *cr, double x, double y, double w, double h,
+                               const char *ico, double ico_sz, const char *label,
+                               bool active, double expand_p, double a, HitKind hk) {
+    if (w < 2.0) return;
+    if (w >= 12.0 && g_nhits < MAX_HITS)
+        g_hits[g_nhits++] = (HitBox){ x, y, w, h, hk, 0 };
+
+    double pill_a = a * (w < 28.0 ? (w / 28.0) : 1.0);
+    if (pill_a <= 0.01) return;
+
+    cairo_save(cr);
+    rounded_rect(cr, x, y, w, h, 6.5);
+    if (active) {
+        set_color(cr, with_alpha(g_pal.color12, pill_a));
+        cairo_fill_preserve(cr);
+    } else {
+        set_color(cr, with_alpha(g_pal.fg, 0.12 * pill_a));
+        cairo_set_line_width(cr, 0.85);
+        cairo_stroke_preserve(cr);
+    }
+    cairo_clip(cr);
+
+    Color tc = active ? with_alpha(g_pal.color0, pill_a) : with_alpha(g_pal.fg, pill_a);
+    double ico_rest_cx = x + w * 0.5;
+    double ico_exp_cx = x + 22.0;
+    double ico_cx = ico_rest_cx + (ico_exp_cx - ico_rest_cx) * expand_p;
+    double ico_a = (w < 34.0) ? (w / 34.0) : 1.0;
+    draw_ln_text_c(cr, ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
+                   ico_sz, ico_cx, y + h * 0.5, with_alpha(tc, tc.a * ico_a));
+
+    if (expand_p > 0.22 && label && label[0]) {
+        double ta = (expand_p - 0.22) / 0.55;
+        if (ta > 1.0) ta = 1.0;
+        draw_ln_text_l(cr, label, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
+                       9.4, x + 38.0, y + h * 0.5, with_alpha(tc, tc.a * ta));
+    }
+    cairo_restore(cr);
+}
+
+static void cc_draw_dnd_boost_slot(cairo_t *cr, double x, double y, double tw, double th, double a) {
+    double p = cc_split_progress(anim_now_sec());
+    double base_gap = 7.0;
+    double half_w = (tw - base_gap) * 0.5;
+    double gap = base_gap * (1.0 - p);
+
+    double dnd_x = x, dnd_w = half_w;
+    double boost_x = x + half_w + base_gap, boost_w = half_w;
+    double dnd_ep = 0.0, boost_ep = 0.0;
+
+    if (g_cc_split_active == 1) {
+        dnd_w = half_w + (tw - half_w) * p;
+        dnd_x = x;
+        boost_w = tw - dnd_w - gap;
+        if (boost_w < 0.0) boost_w = 0.0;
+        boost_x = x + dnd_w + gap;
+        dnd_ep = p;
+    } else if (g_cc_split_active == 2) {
+        boost_w = half_w + (tw - half_w) * p;
+        boost_x = x + tw - boost_w;
+        dnd_w = tw - boost_w - gap;
+        if (dnd_w < 0.0) dnd_w = 0.0;
+        dnd_x = x;
+        boost_ep = p;
+    }
+
+    cc_draw_split_pill(cr, dnd_x, y, dnd_w, th, "\U000f0f65", 12.6,
+                       g_nt_dnd ? "DND On" : "DND Off", g_nt_dnd, dnd_ep, a, HIT_CC_DND);
+    cc_draw_split_pill(cr, boost_x, y, boost_w, th, "\uf2db", 12.0,
+                       !g_cc_boost_present ? "Boost N/A" : (g_cc_boost_on ? "Boost On" : "Boost Off"),
+                       g_cc_boost_present && g_cc_boost_on, boost_ep, a, HIT_CC_BOOST);
 }
 
 static void cc_draw_slider(cairo_t *cr, double x, double y, double w,
@@ -604,8 +755,7 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
     cc_draw_tile(cr, lx + tw + 8.0, y + 38.0, tw, th, "\uf293", "Bluetooth",
                  !g_cc_bt_present ? "N/A" : (g_cc_bt_on ? "On" : "Off"),
                  g_cc_bt_present && g_cc_bt_on, a, HIT_CC_BT, 0);
-    cc_draw_tile(cr, lx, y + 38.0 + th + 7.0, tw, th, "\U000f0f65", "DND",
-                 g_nt_dnd ? "Active" : "Off", g_nt_dnd, a, HIT_CC_DND, 0);
+    cc_draw_dnd_boost_slot(cr, lx, y + 38.0 + th + 7.0, tw, th, a);
     char chg_sub[32];
     if (!g_cc_chg_present) {
         snprintf(chg_sub, sizeof(chg_sub), "N/A");
@@ -798,19 +948,6 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
             cc_draw_notif_card(cr, nx, gy, nw, 60.0, &g_nt_hist[ng->first_idx], ng->app, extra, a);
             gy += 60.0 + (extra >= 2 ? 16.0 : (extra == 1 ? 12.0 : 8.0));
             shown++;
-        }
-        if (gy <= y + 258.0) {
-            rounded_rect(cr, nx, y + 262.0, nw, 28.0, 6.0);
-            set_color(cr, with_alpha(g_pal.fg, 0.12 * a));
-            cairo_set_line_width(cr, 0.8);
-            cairo_stroke(cr);
-            draw_ln_text_l(cr, g_nt_dnd ? "\uf1f6" : "\uf0f3", g_cfg.font_main,
-                           PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 8.3, nx + 11.0, y + 276.0,
-                           with_alpha(g_nt_dnd ? g_pal.color12 : g_pal.fg, (g_nt_dnd ? 0.92 : 0.72) * a));
-            draw_ln_text_l(cr, g_nt_dnd ? "Do Not Disturb active  \u00b7  popups muted"
-                                        : "Click a stack to expand  \u00b7  DND off",
-                           g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                           8.0, nx + 26.0, y + 276.0, with_alpha(g_pal.fg, 0.72 * a));
         }
     }
 

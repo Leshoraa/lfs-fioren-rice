@@ -78,6 +78,7 @@ typedef enum {
     HIT_CC_WIFI,
     HIT_CC_BT,
     HIT_CC_DND,
+    HIT_CC_BOOST,
     HIT_CC_CHARGE,
     HIT_CC_MODE3D,
     HIT_CC_PROFILE,
@@ -655,6 +656,17 @@ static void apply_profile_values(const char *acpi, const char *epp, bool save) {
             }
         }
         closedir(d);
+    }
+    /* Default CPU boost policy (both battery and AC): off in quiet, on in balanced/performance. */
+    {
+        bool boost_on = (strcmp(acpi, "quiet") != 0 &&
+                         strcmp(acpi, "low-power") != 0 &&
+                         strcmp(acpi, "power") != 0);
+        FILE *bf = fopen("/sys/devices/system/cpu/cpufreq/boost", "w");
+        if (bf) {
+            if (fprintf(bf, "%d\n", boost_on ? 1 : 0) > 0) wrote = true;
+            fclose(bf);
+        }
     }
     if (save && wrote) {
         FILE *sf = fopen(PROFILE_STATE_FILE, "w");
@@ -2827,7 +2839,7 @@ static bool bar_panel_open(void) {
 static bool bar_needs_continuous_redraw(void) {
     return g_ln_animating || g_ln_w_anim.anim || g_ln_h_anim.anim ||
            g_ln_content_a.anim || g_ln_sel_anim || g_wp_scroll.anim ||
-           ui_anims_active() || nt_dock_needs_frame();
+           ui_anims_active() || nt_dock_needs_frame() || cc_split_needs_frame();
 }
 
 static void on_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
@@ -3118,12 +3130,16 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             cc_toggle_bt();
         } else if (h->kind == HIT_CC_DND) {
             nt_toggle_dnd();
+            cc_split_trigger(1);
+        } else if (h->kind == HIT_CC_BOOST) {
+            cc_toggle_boost();
         } else if (h->kind == HIT_CC_CHARGE) {
             cc_toggle_charge();
         } else if (h->kind == HIT_CC_MODE3D) {
             cc_toggle_mode_3d();
         } else if (h->kind == HIT_CC_PROFILE) {
             set_profile_mode(h->arg);
+            cc_refresh_boost();
         } else if (h->kind == HIT_CC_SLIDER) {
             g_cc_drag_slider = h->arg;
             cc_apply_slider_x(h->arg, g_ptr_x);

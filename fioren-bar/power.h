@@ -8,7 +8,7 @@ static int g_pwr_sel = 0;         /* 0=Suspend, 1=Logout, 2=Reboot, 3=Poweroff *
 static int g_pwr_confirm = -1;    /* -1=menu, 1..3=awaiting confirmation */
 static int g_pwr_confirm_sel = 1; /* 0=Cancel, 1=Confirm action */
 
-static const char *const PWR_ICOS[4]  = { "\uf186", "\uf08b", "\uf021", "\uf011" };
+static const char *const PWR_ICOS[4]  = { "\U000f0f65", "\uf08b", "\uf021", "\uf011" };
 static const char *const PWR_NAMES[4] = { "Suspend", "Logout", "Reboot", "Poweroff" };
 static const char *const PWR_KEYS[4]  = { "s", "e", "r", "p" };
 static const char *const PWR_PROMPTS[4] = {

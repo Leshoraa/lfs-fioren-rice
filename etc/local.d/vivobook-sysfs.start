@@ -58,14 +58,15 @@ done
 if [ -s "$STATE" ]; then
     PROF="$(head -n 1 "$STATE" | tr -d ' \r\n')"
     case "$PROF" in
-        quiet|low-power|power) ACPI="quiet"; EPP="power" ;;
-        performance)           ACPI="performance"; EPP="performance" ;;
-        *)                     ACPI="balanced"; EPP="balance_performance" ;;
+        quiet|low-power|power) ACPI="quiet"; EPP="power"; BOOST="0" ;;
+        performance)           ACPI="performance"; EPP="performance"; BOOST="1" ;;
+        *)                     ACPI="balanced"; EPP="balance_performance"; BOOST="1" ;;
     esac
     [ -w /sys/firmware/acpi/platform_profile ] && echo "$ACPI" > /sys/firmware/acpi/platform_profile 2>/dev/null || true
     for ep in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
         [ -w "$ep" ] && echo "$EPP" > "$ep" 2>/dev/null || true
     done
+    [ -w /sys/devices/system/cpu/cpufreq/boost ] && echo "$BOOST" > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
 fi
 
 # Restore saved battery charge threshold (portable across laptops exposing charge_control_end_threshold).
@@ -117,7 +118,8 @@ if [ -s "$BLSTATE" ]; then
 fi
 
 [ -x /usr/local/bin/fioren-hwctl ] && /usr/local/bin/fioren-hwctl -q kbd restore || true
-[ -x /usr/local/bin/fioren-hwctl ] && /usr/local/bin/fioren-hwctl -q touch restore || true
+# Do not unbind i2c-WDHT1F01:00 on boot (re-binding hangs AMDI0010:01 i2c_designware);
+# Progressive keeps touchscreen soft-disabled by default on every boot.
 [ -x /usr/local/bin/battery-limit ] && /usr/local/bin/battery-limit restore || true
 [ -x /usr/local/bin/power-state-sync ] && /usr/local/bin/power-state-sync || true
 
