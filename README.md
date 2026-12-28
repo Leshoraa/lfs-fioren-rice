@@ -1,6 +1,6 @@
 # lfs-fioren-rice
 
-System-wide Wayland desktop stack for **Linux From Scratch 13.0 (OpenRC)** running **Progressive** (no XWayland), **underterm**, **fioren-bar**, **fioren-fm**, and **fioren-rec**. Works both natively on LFS+BLFS and out of the box on a fresh **pure LFS** (or any other x86_64 Linux device) via automatic `flake.nix` fallback.
+System-wide Wayland desktop stack for **Linux From Scratch 13.0 (OpenRC)** running **Progressive** (no XWayland), **underterm**, **fioren-bar**, **fioren-fm**, **fioren-lock**, and **fioren-rec**. Works both natively on LFS+BLFS and out of the box on a fresh **pure LFS** (or any other x86_64 Linux device) via automatic `flake.nix` fallback.
 
 ![fioren-bar showcase collage](assets/00-collage.png)
 
@@ -12,6 +12,7 @@ System-wide Wayland desktop stack for **Linux From Scratch 13.0 (OpenRC)** runni
 | `underterm` | built via `install.sh` / `flake.nix` | Wayland-only `tarilka0gg/underterm` (`5e32030`) with live `$UNDERTERM_COLORS` `inotify` reload and 1.2× crisp sizing |
 | `fioren-bar` | `fioren-bar/` | Pure C top bar + C2 morph launcher (`Super+D`), wallpaper carousel (`Super+Alt+W`), clipboard gallery (`Super+V`), Control Center (`Super+N`), power menu (`Alt+P`), OSD/notifications (`notify.h`), 60 FPS double-buffered SHM + SIMD panel cache, PipeWire-matched cubic dB volume curve, live recording timer, dynamic palette extraction (`palette.h`) with live VSCodium sync, and automatic Wayland + sandbox handling for Electron/Chromium apps |
 | `fioren-fm` | `fioren-fm/` | Native C Wayland file manager with icon/thumb/detail/compact views, ZIP/TAR ops, image compression, and drag-and-drop |
+| `fioren-lock` | `fioren-lock/` | Pure C Wayland session lockscreen (`ext-session-lock-v1` + `cairo`/`pangocairo` + `libcrypt` setuid-root `fioren-lock-auth`), live blurred wallpaper & dynamic `/tmp/fioren-theme/colors` palette sync (incl. `palette 1` wrong-password feedback), diamond bullets, shake animation, ~0% idle CPU |
 | `fioren-rec` | `fioren-rec/` | Native C Wayland screen recorder (`wlr-screencopy-v1` + `libx264` 60 FPS CRF 18 BT.709 MP4 `+faststart` + PipeWire AAC desktop audio), toggled via `Super+R` |
 | `fioren-hwctl` / `fioren-numpad` | `fioren-hwctl/` | Zero-dep pure-C ASUS Vivobook hardware CLI (`kbd`, `touch`, `numpad`) and `poll()`-driven NumberPad 2.0 daemon (`hidraw` `HIDIOCSFEATURE` primary, `i2c-dev` fallback, `/dev/uinput` virtual keyboard) |
 | System configs | `etc/`, `bin/` | PipeWire/WirePlumber low-RAM profiles, `/etc/asound.conf`, `lowmem.sh`, `wayland-apps.sh`, `doas.conf`, `nix.conf`, portable laptop sysfs/udev rules, OpenRC `fioren-numpad`, `start-progressive`, `fioren-shot`, `volume`, `brightness`, `wifi-tui` |
@@ -112,7 +113,8 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 | `Super+Alt+W` | Toggle `Walls` wallpaper selector (live palette sync to bar, compositor, terminal, VSCodium) |
 | `Super+V` | Toggle `Clip` clipboard history |
 | `Super+N` | Toggle Control Center & notifications |
-| `Alt+P` | Toggle Power Menu |
+| `Alt+P` | Toggle Power Menu (auto-locks with `fioren-lock` before `Suspend` if installed) |
+| `Super+Alt+L` | Lock screen with `fioren-lock` (`ext-session-lock-v1`) |
 | `Super+R` | Toggle native screen recording (`fioren-rec`, saves to `~/Videos/Recordings/`) |
 | `Super+Shift+T` | Toggle touchscreen soft-enable in Progressive (`toggletouch`, disabled by default on every boot) |
 | `Super+Alt+N` | Toggle ASUS NumberPad (`fioren-hwctl numpad toggle`, or tap top-right corner of touchpad) |
@@ -151,7 +153,7 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 
 ## Credits
 
-- **Fioren (`Leshoraa`)** — `lfs-fioren-rice`, `fioren-bar`, `fioren-fm`, `fioren-rec`, `progressive` patcher, and LFS installer.
+- **Fioren (`Leshoraa`)** — `lfs-fioren-rice`, `fioren-bar`, `fioren-fm`, `fioren-lock`, `fioren-rec`, `progressive` patcher, and LFS installer.
 - **nszmak35** — [`progressive`](https://github.com/nszmak35/progressive) (`85ff702`).
 - **tarilka0gg** — [`underterm`](https://github.com/tarilka0gg/underterm) (`5e32030`).
 - **Drew DeVault / wayland-protocols** — Wayland protocol XML specs.

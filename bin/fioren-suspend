@@ -1,9 +1,21 @@
 #!/bin/sh
 # Root-only suspend helper invoked via doas with no arguments.
 set -eu
+KBD_LED=""
+KBD_VAL=""
+for f in /sys/class/leds/*kbd_backlight/brightness; do
+    if [ -r "$f" ]; then
+        KBD_LED="$f"
+        KBD_VAL="$(cat "$f" 2>/dev/null || true)"
+        break
+    fi
+done
 sync
 echo mem > /sys/power/state
-if [ -x /usr/local/bin/fioren-hwctl ]; then
+sleep 0.4
+if [ -n "$KBD_LED" ] && [ -n "$KBD_VAL" ] && [ -w "$KBD_LED" ]; then
+    printf '%s\n' "$KBD_VAL" > "$KBD_LED" 2>/dev/null || true
+elif [ -x /usr/local/bin/fioren-hwctl ]; then
     /usr/local/bin/fioren-hwctl -q kbd restore || true
 fi
 pkill -HUP -x fioren-numpad 2>/dev/null || true

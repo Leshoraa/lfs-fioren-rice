@@ -107,6 +107,7 @@ DOAS_WORK="$TARGET/tmp/opendoas-build"
 NIX_WORK="$TARGET/tmp/nix-install"
 FLAKE_WORK="$TARGET/tmp/fioren-flake"
 HWCTL_WORK="$TARGET/tmp/fioren-hwctl-build"
+LOCK_WORK="$TARGET/tmp/fioren-lock-build"
 RES_BAK=""
 DID_MOUNT=0
 
@@ -138,7 +139,7 @@ cleanup() {
         fi
         rm -f "$RES_BAK"
     fi
-    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK" "$FLAKE_WORK" "$HWCTL_WORK"
+    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK" "$FLAKE_WORK" "$HWCTL_WORK" "$LOCK_WORK"
     if [ "$HOST_MODE" -eq 1 ]; then
         for d in dev/pts dev sys proc; do
             mountpoint -q "$TARGET/$d" && umount "$TARGET/$d"
@@ -230,9 +231,9 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/etc/wireplumber/wireplumber.conf.d" \
     "$TARGET/etc/pipewire/pipewire.conf.d" \
     "$TARGET/etc/pipewire/client.conf.d" \
-    "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" \
+    "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" "$TARGET/usr/local/libexec" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/etc/init.d"
+    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-lock" "$TARGET/etc/init.d"
 
 install -m 644 "$REPO/etc/asound.conf"                  "$TARGET/etc/asound.conf"
 install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local.conf"
@@ -321,6 +322,28 @@ if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/
     '
 else
     echo "WARN: cc/make missing in target; skipping fioren-hwctl/fioren-numpad build"
+fi
+
+echo "[2c/8] Building & installing fioren-lock & fioren-lock-auth (pure C)"
+cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile} "$TARGET/usr/src/fioren-lock/"
+chown -R root:root "$TARGET/usr/src/fioren-lock"
+if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && command -v wayland-scanner >/dev/null 2>&1 && for p in wayland-client wayland-protocols cairo pangocairo pango gobject-2.0 glib-2.0 xkbcommon; do pkg-config --exists "$p" 2>/dev/null || exit 1; done'; then
+    rm -rf "$LOCK_WORK"
+    mkdir -p "$LOCK_WORK/fioren-lock" "$LOCK_WORK/fioren-bar"
+    cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile} "$LOCK_WORK/fioren-lock/"
+    cp -a "$REPO/fioren-bar/stb_image.h" "$LOCK_WORK/fioren-bar/"
+    run_in_target /bin/bash -c '
+    set -euo pipefail
+    cd /tmp/fioren-lock-build/fioren-lock
+    make clean && make
+    make PREFIX=/usr/local install
+    chown root:root /usr/local/libexec/fioren-lock-auth
+    chmod 4755 /usr/local/libexec/fioren-lock-auth
+    strip --strip-unneeded /usr/local/bin/fioren-lock /usr/local/libexec/fioren-lock-auth 2>/dev/null || true
+    ldd /usr/local/bin/fioren-lock /usr/local/libexec/fioren-lock-auth | grep "not found" && exit 1 || echo "LOCK_LDD_OK"
+    '
+else
+    echo "WARN: Wayland/Cairo/XKB dev packages missing in target; skipping fioren-lock build"
 fi
 
 echo "[3/8] Installing font & wallpapers"

@@ -29,7 +29,15 @@ static void pwr_exec(int idx) {
     switch (idx) {
     case 0:
         spawn_cmd(
-            "if [ -w /sys/power/state ]; then sync && echo mem > /sys/power/state; "
+            "if command -v fioren-lock >/dev/null 2>&1 && ! pgrep -x fioren-lock >/dev/null 2>&1; then "
+            "setsid fioren-lock </dev/null >/dev/null 2>&1 & sleep 0.5; fi; "
+            "if [ -w /sys/power/state ]; then "
+            "kl=''; kv=''; "
+            "for f in /sys/class/leds/*kbd_backlight/brightness; do [ -r \"$f\" ] && kl=\"$f\" && kv=\"$(cat \"$f\" 2>/dev/null)\" && break; done; "
+            "sync && echo mem > /sys/power/state; "
+            "sleep 0.4; "
+            "if [ -n \"$kl\" ] && [ -n \"$kv\" ] && [ -w \"$kl\" ]; then printf '%s\\n' \"$kv\" > \"$kl\" 2>/dev/null || true; "
+            "elif [ -x /usr/local/bin/fioren-hwctl ]; then /usr/local/bin/fioren-hwctl -q kbd restore || true; fi; "
             "elif command -v doas >/dev/null 2>&1 && doas -n /usr/local/sbin/fioren-suspend 2>/dev/null; then :; "
             "else exec underterm -e su -c 'sync && echo mem > /sys/power/state'; fi"
         );
