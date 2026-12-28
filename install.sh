@@ -231,7 +231,7 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/etc/pipewire/client.conf.d" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-rec"
+    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/etc/init.d"
 
 install -m 644 "$REPO/etc/asound.conf"                  "$TARGET/etc/asound.conf"
 install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local.conf"
@@ -254,9 +254,13 @@ install -m 644 "$REPO/etc/fioren-templates/vscodium-settings.json" "$TARGET/etc/
 install -m 644 "$REPO/etc/nix/nix.conf"                 "$TARGET/etc/nix/nix.conf"
 install -m 755 "$REPO/etc/local.d/vivobook-sysfs.start" "$TARGET/etc/local.d/vivobook-sysfs.start"
 install -m 644 "$REPO/etc/udev/rules.d/50-amd-epp.rules"   "$TARGET/etc/udev/rules.d/50-amd-epp.rules"
+install -m 644 "$REPO/etc/udev/rules.d/80-uinput.rules"    "$TARGET/etc/udev/rules.d/80-uinput.rules"
 install -m 644 "$REPO/etc/udev/rules.d/90-backlight.rules" "$TARGET/etc/udev/rules.d/90-backlight.rules"
+install -m 644 "$REPO/etc/udev/rules.d/91-kbd-backlight.rules" "$TARGET/etc/udev/rules.d/91-kbd-backlight.rules"
 install -m 644 "$REPO/etc/udev/rules.d/92-bluetooth-rfkill.rules" "$TARGET/etc/udev/rules.d/92-bluetooth-rfkill.rules"
 install -m 644 "$REPO/etc/udev/rules.d/99-battery-charge-threshold.rules" "$TARGET/etc/udev/rules.d/99-battery-charge-threshold.rules"
+install -m 644 "$REPO/etc/udev/rules.d/99-fix-touchscreen-pm.rules" "$TARGET/etc/udev/rules.d/99-fix-touchscreen-pm.rules"
+install -m 755 "$REPO/etc/init.d/fioren-numpad"           "$TARGET/etc/init.d/fioren-numpad"
 install -m 644 "$REPO/progressive/config.py"            "$TARGET/etc/progressive/config.py"
 
 if [ ! -e "$TARGET/etc/fioren-power-profile" ]; then
@@ -268,7 +272,7 @@ fi
 if [ ! -e "$TARGET/etc/fioren-charge-limit" ]; then
     echo "80" > "$TARGET/etc/fioren-charge-limit"
 fi
-for sf in /etc/fioren-power-profile /etc/fioren-wallpaper /etc/fioren-charge-limit /etc/fioren-audio /etc/fioren-brightness /etc/fioren-bluetooth; do
+for sf in /etc/fioren-power-profile /etc/fioren-wallpaper /etc/fioren-charge-limit /etc/fioren-audio /etc/fioren-brightness /etc/fioren-bluetooth /etc/fioren-kbd-backlight /etc/fioren-touchscreen; do
     [ -e "$TARGET$sf" ] || : > "$TARGET$sf"
     run_in_target chgrp video "$sf" 2>/dev/null || true
     chmod 664 "$TARGET$sf"
@@ -284,6 +288,9 @@ fi
 if [ -e "$TARGET/etc/init.d/local" ] && [ -d "$TARGET/etc/runlevels/default" ] && [ ! -e "$TARGET/etc/runlevels/default/local" ]; then
     ln -s /etc/init.d/local "$TARGET/etc/runlevels/default/local"
 fi
+if [ -e "$TARGET/etc/init.d/fioren-numpad" ] && [ -d "$TARGET/etc/runlevels/default" ] && [ ! -e "$TARGET/etc/runlevels/default/fioren-numpad" ]; then
+    ln -s /etc/init.d/fioren-numpad "$TARGET/etc/runlevels/default/fioren-numpad"
+fi
 
 install -m 755 "$REPO/bin/start-progressive" "$TARGET/usr/local/bin/start-progressive"
 install -m 755 "$REPO/bin/fioren-shot"       "$TARGET/usr/local/bin/fioren-shot"
@@ -295,6 +302,19 @@ install -m 755 "$REPO/bin/wifi-tui"          "$TARGET/usr/local/sbin/wifi-tui"
 install -m 755 "$REPO/bin/fioren-suspend"    "$TARGET/usr/local/sbin/fioren-suspend"
 install -m 644 "$REPO/share/applications/wifi-tui.desktop" "$TARGET/usr/share/applications/wifi-tui.desktop"
 install -m 644 "$REPO/share/applications/fioren-fm.desktop" "$TARGET/usr/share/applications/fioren-fm.desktop"
+
+echo "[2b/8] Building & installing fioren-hwctl & fioren-numpad (pure C)"
+cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,Makefile} "$TARGET/usr/src/fioren-hwctl/"
+rm -rf "$TARGET/tmp/fioren-hwctl-build"
+mkdir -p "$TARGET/tmp/fioren-hwctl-build"
+cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,Makefile} "$TARGET/tmp/fioren-hwctl-build/"
+run_in_target /bin/bash -c '
+set -euo pipefail
+cd /tmp/fioren-hwctl-build
+make clean && make
+make PREFIX=/usr/local install
+strip --strip-unneeded /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad 2>/dev/null || true
+'
 
 echo "[3/8] Installing font & wallpapers"
 install -m 644 "$REPO/fonts/NotoSerif-SemiBoldItalic.ttf" "$TARGET/usr/share/fonts/noto/NotoSerif-SemiBoldItalic.ttf"

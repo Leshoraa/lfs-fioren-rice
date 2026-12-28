@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 fioren-bar/gen/
 fioren-bar/fioren-bar
+fioren-hwctl/fioren-hwctl
+fioren-hwctl/fioren-numpad

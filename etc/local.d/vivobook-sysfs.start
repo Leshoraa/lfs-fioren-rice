@@ -5,6 +5,8 @@ AUDIOSTATE=/etc/fioren-audio
 BLSTATE=/etc/fioren-brightness
 BTSTATE=/etc/fioren-bluetooth
 CHGSTATE=/etc/fioren-charge-limit
+KBDSTATE=/etc/fioren-kbd-backlight
+TOUCHSTATE=/etc/fioren-touchscreen
 
 init_state() {
     p="$1"; def="$2"
@@ -19,6 +21,8 @@ init_state "$AUDIOSTATE" ""
 init_state "$BLSTATE"    ""
 init_state "$BTSTATE"    ""
 init_state "$CHGSTATE"   "80"
+init_state "$KBDSTATE"   ""
+init_state "$TOUCHSTATE" ""
 
 for f in \
     /sys/devices/system/cpu/cpufreq/boost \
@@ -112,5 +116,7 @@ if [ -s "$BLSTATE" ]; then
     esac
 fi
 
+[ -x /usr/local/bin/fioren-hwctl ] && /usr/local/bin/fioren-hwctl -q kbd restore || true
+[ -x /usr/local/bin/fioren-hwctl ] && /usr/local/bin/fioren-hwctl -q touch restore || true
 [ -x /usr/local/bin/battery-limit ] && /usr/local/bin/battery-limit restore || true
 [ -x /usr/local/bin/power-state-sync ] && /usr/local/bin/power-state-sync || true

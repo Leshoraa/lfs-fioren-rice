@@ -1,0 +1,2 @@
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="AMDI0010:01", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="i2c", KERNEL=="i2c-WDHT1F01:00", ATTR{power/control}="on"

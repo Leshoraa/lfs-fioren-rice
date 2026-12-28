@@ -45,8 +45,12 @@ def main():
         ("\nXLIBS    = xcb xcb-icccm\n", "\n# XLIBS    = xcb xcb-icccm\n"),
     ])
 
-    # 0b. src/types.h: per-monitor smooth log-space zoom state
+    # 0b. src/types.h: ignore NumLock (MOD2) in keybind mask & add smooth log-space zoom state
     patch_file(root, "src/types.h", [
+        (
+            "#define CLEANMASK(mask)         (mask & ~WLR_MODIFIER_CAPS)",
+            "#define CLEANMASK(mask)         (mask & ~(WLR_MODIFIER_CAPS | WLR_MODIFIER_MOD2))"
+        ),
         (
             "\tdouble pan_vx, pan_vz, pan_vyaw, pan_vpitch, pan_last_ms;\n\tbool pan_coast;\n};",
             "\tdouble pan_vx, pan_vz, pan_vyaw, pan_vpitch, pan_last_ms;\n\tbool pan_coast;\n"
