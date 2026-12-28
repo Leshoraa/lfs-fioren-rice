@@ -17,6 +17,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__SSE2__)
+#include <immintrin.h>
+#endif
 
 #include <wayland-client.h>
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
@@ -263,10 +266,54 @@ static inline uint8_t clamp_u8(int v) {
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
+static inline void rgbx_to_yuv420p_bt709_scalar_row(const uint8_t *p0, const uint8_t *p1,
+                                                    int x_start, int enc_w, int ro, int go, int bo,
+                                                    uint8_t *y0, uint8_t *y1, uint8_t *u0, uint8_t *v0) {
+    for (int x = x_start; x < enc_w; x += 2) {
+        int o0 = x * 4;
+        int o1 = o0 + 4;
+        int r00 = p0[o0 + ro], g00 = p0[o0 + go], b00 = p0[o0 + bo];
+        int r01 = p0[o1 + ro], g01 = p0[o1 + go], b01 = p0[o1 + bo];
+        int r10 = p1[o0 + ro], g10 = p1[o0 + go], b10 = p1[o0 + bo];
+        int r11 = p1[o1 + ro], g11 = p1[o1 + go], b11 = p1[o1 + bo];
+
+        y0[x]     = (uint8_t)(((2991 * r00 + 10064 * g00 + 1016 * b00 + 8192) >> 14) + 16);
+        y0[x + 1] = (uint8_t)(((2991 * r01 + 10064 * g01 + 1016 * b01 + 8192) >> 14) + 16);
+        y1[x]     = (uint8_t)(((2991 * r10 + 10064 * g10 + 1016 * b10 + 8192) >> 14) + 16);
+        y1[x + 1] = (uint8_t)(((2991 * r11 + 10064 * g11 + 1016 * b11 + 8192) >> 14) + 16);
+
+        int ra = (r00 + r01 + r10 + r11 + 2) >> 2;
+        int ga = (g00 + g01 + g10 + g11 + 2) >> 2;
+        int ba = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+        u0[x >> 1] = clamp_u8(((-1649 * ra - 5547 * ga + 7196 * ba + 8192) >> 14) + 128);
+        v0[x >> 1] = clamp_u8((( 7196 * ra - 6536 * ga -  660 * ba + 8192) >> 14) + 128);
+    }
+}
+
 /* Direct BT.709 limited-range RGBX->YUV420P; avoids slow/broken non-asm libswscale. */
 static void rgbx_to_yuv420p_bt709(const uint8_t *src, uint32_t src_h, int stride, bool y_invert,
                                   int enc_w, int enc_h, int ro, int go, int bo,
                                   uint8_t *dst_y, int ys, uint8_t *dst_u, int us, uint8_t *dst_v, int vs) {
+#if defined(__SSE2__)
+    const bool simd_xrgb = (bo == 0 && go == 1 && ro == 2);
+    const bool simd_xbgr = (ro == 0 && go == 1 && bo == 2);
+    const __m128i mask_u8 = _mm_set1_epi32(0xFF);
+    const __m128i c_yrg   = _mm_set1_epi32((10064 << 16) | 2991);
+    const __m128i c_yb    = _mm_set1_epi32(1016);
+    const __m128i c_urg   = _mm_set1_epi32(((-5547 & 0xFFFF) << 16) | (-1649 & 0xFFFF));
+    const __m128i c_vrg   = _mm_set1_epi32(((-6536 & 0xFFFF) << 16) | (7196 & 0xFFFF));
+    const __m128i c_ub    = _mm_set1_epi32(7196);
+    const __m128i c_vb    = _mm_set1_epi32(-660);
+    const __m128i c_round = _mm_set1_epi32(8192);
+    const __m128i c_2     = _mm_set1_epi32(2);
+    const __m128i c_one16 = _mm_set1_epi16(1);
+    const __m128i c_yoff  = _mm_set1_epi16(16);
+    const __m128i c_coff  = _mm_set1_epi16(128);
+    const __m128i zero    = _mm_setzero_si128();
+    const int r_shift = simd_xbgr ? 0 : 16;
+    const int b_shift = simd_xbgr ? 16 : 0;
+#endif
     for (int y = 0; y < enc_h; y += 2) {
         int sy0 = y_invert ? ((int)src_h - 1 - y) : y;
         int sy1 = y_invert ? ((int)src_h - 2 - y) : (y + 1);
@@ -277,29 +324,79 @@ static void rgbx_to_yuv420p_bt709(const uint8_t *src, uint32_t src_h, int stride
         uint8_t *u0 = dst_u + (size_t)(y >> 1) * (size_t)us;
         uint8_t *v0 = dst_v + (size_t)(y >> 1) * (size_t)vs;
 
-        for (int x = 0; x < enc_w; x += 2) {
-            int o0 = x * 4;
-            int o1 = o0 + 4;
-            int r00 = p0[o0 + ro], g00 = p0[o0 + go], b00 = p0[o0 + bo];
-            int r01 = p0[o1 + ro], g01 = p0[o1 + go], b01 = p0[o1 + bo];
-            int r10 = p1[o0 + ro], g10 = p1[o0 + go], b10 = p1[o0 + bo];
-            int r11 = p1[o1 + ro], g11 = p1[o1 + go], b11 = p1[o1 + bo];
+        int x = 0;
+#if defined(__SSE2__)
+        if (simd_xrgb || simd_xbgr) {
+            for (; x + 8 <= enc_w; x += 8) {
+                __m128i a0 = _mm_loadu_si128((const __m128i *)(p0 + x * 4));
+                __m128i a1 = _mm_loadu_si128((const __m128i *)(p0 + x * 4 + 16));
+                __m128i b0 = _mm_loadu_si128((const __m128i *)(p1 + x * 4));
+                __m128i b1 = _mm_loadu_si128((const __m128i *)(p1 + x * 4 + 16));
 
-            y0[x]     = (uint8_t)(((2991 * r00 + 10064 * g00 + 1016 * b00 + 8192) >> 14) + 16);
-            y0[x + 1] = (uint8_t)(((2991 * r01 + 10064 * g01 + 1016 * b01 + 8192) >> 14) + 16);
-            y1[x]     = (uint8_t)(((2991 * r10 + 10064 * g10 + 1016 * b10 + 8192) >> 14) + 16);
-            y1[x + 1] = (uint8_t)(((2991 * r11 + 10064 * g11 + 1016 * b11 + 8192) >> 14) + 16);
+                __m128i r0 = _mm_packs_epi32(
+                    _mm_and_si128(_mm_srli_epi32(a0, r_shift), mask_u8),
+                    _mm_and_si128(_mm_srli_epi32(a1, r_shift), mask_u8));
+                __m128i g0 = _mm_packs_epi32(
+                    _mm_and_si128(_mm_srli_epi32(a0, 8), mask_u8),
+                    _mm_and_si128(_mm_srli_epi32(a1, 8), mask_u8));
+                __m128i bl0 = _mm_packs_epi32(
+                    _mm_and_si128(_mm_srli_epi32(a0, b_shift), mask_u8),
+                    _mm_and_si128(_mm_srli_epi32(a1, b_shift), mask_u8));
 
-            int ra = (r00 + r01 + r10 + r11 + 2) >> 2;
-            int ga = (g00 + g01 + g10 + g11 + 2) >> 2;
-            int ba = (b00 + b01 + b10 + b11 + 2) >> 2;
+                __m128i r1 = _mm_packs_epi32(
+                    _mm_and_si128(_mm_srli_epi32(b0, r_shift), mask_u8),
+                    _mm_and_si128(_mm_srli_epi32(b1, r_shift), mask_u8));
+                __m128i g1 = _mm_packs_epi32(
+                    _mm_and_si128(_mm_srli_epi32(b0, 8), mask_u8),
+                    _mm_and_si128(_mm_srli_epi32(b1, 8), mask_u8));
+                __m128i bl1 = _mm_packs_epi32(
+                    _mm_and_si128(_mm_srli_epi32(b0, b_shift), mask_u8),
+                    _mm_and_si128(_mm_srli_epi32(b1, b_shift), mask_u8));
 
-            u0[x >> 1] = clamp_u8(((-1649 * ra - 5547 * ga + 7196 * ba + 8192) >> 14) + 128);
-            v0[x >> 1] = clamp_u8((( 7196 * ra - 6536 * ga -  660 * ba + 8192) >> 14) + 128);
+                __m128i y0_lo = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(_mm_unpacklo_epi16(r0, g0), c_yrg),
+                    _mm_madd_epi16(_mm_unpacklo_epi16(bl0, zero), c_yb)), c_round), 14);
+                __m128i y0_hi = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(_mm_unpackhi_epi16(r0, g0), c_yrg),
+                    _mm_madd_epi16(_mm_unpackhi_epi16(bl0, zero), c_yb)), c_round), 14);
+                _mm_storel_epi64((__m128i *)(y0 + x),
+                    _mm_packus_epi16(_mm_add_epi16(_mm_packs_epi32(y0_lo, y0_hi), c_yoff), zero));
+
+                __m128i y1_lo = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(_mm_unpacklo_epi16(r1, g1), c_yrg),
+                    _mm_madd_epi16(_mm_unpacklo_epi16(bl1, zero), c_yb)), c_round), 14);
+                __m128i y1_hi = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(_mm_unpackhi_epi16(r1, g1), c_yrg),
+                    _mm_madd_epi16(_mm_unpackhi_epi16(bl1, zero), c_yb)), c_round), 14);
+                _mm_storel_epi64((__m128i *)(y1 + x),
+                    _mm_packus_epi16(_mm_add_epi16(_mm_packs_epi32(y1_lo, y1_hi), c_yoff), zero));
+
+                __m128i ra = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_add_epi16(r0, r1), c_one16), c_2), 2);
+                __m128i ga = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_add_epi16(g0, g1), c_one16), c_2), 2);
+                __m128i ba = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_add_epi16(bl0, bl1), c_one16), c_2), 2);
+                __m128i rga = _mm_unpacklo_epi16(_mm_packs_epi32(ra, zero), _mm_packs_epi32(ga, zero));
+                __m128i bza = _mm_unpacklo_epi16(_mm_packs_epi32(ba, zero), zero);
+
+                __m128i uv_u = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(rga, c_urg), _mm_madd_epi16(bza, c_ub)), c_round), 14);
+                __m128i uv_v = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(rga, c_vrg), _mm_madd_epi16(bza, c_vb)), c_round), 14);
+                __m128i u8 = _mm_packus_epi16(_mm_add_epi16(_mm_packs_epi32(uv_u, zero), c_coff), zero);
+                __m128i v8 = _mm_packus_epi16(_mm_add_epi16(_mm_packs_epi32(uv_v, zero), c_coff), zero);
+                uint32_t u4, v4;
+                _mm_store_ss((float *)&u4, _mm_castsi128_ps(u8));
+                _mm_store_ss((float *)&v4, _mm_castsi128_ps(v8));
+                memcpy(u0 + (x >> 1), &u4, 4);
+                memcpy(v0 + (x >> 1), &v4, 4);
+            }
         }
+#endif
+        if (x < enc_w)
+            rgbx_to_yuv420p_bt709_scalar_row(p0, p1, x, enc_w, ro, go, bo, y0, y1, u0, v0);
     }
 }
 
+#define SLOT_COUNT 6
 #define AUDIO_RING_FRAMES (48000 * 2)
 
 typedef struct {
@@ -320,10 +417,14 @@ typedef struct {
     uint32_t cur_fmt, cur_w, cur_h, cur_stride;
     bool cur_y_invert;
 
-    ShmSlot slots[2];
+    ShmSlot slots[SLOT_COUNT];
+    bool slot_busy[SLOT_COUNT];
+    int slot_q[SLOT_COUNT];
+    int q_head;
+    int q_tail;
+    int q_count;
     int cap_idx;
-    int ready_idx;
-    int enc_idx;
+    bool first_frame_queued;
     pthread_mutex_t handoff_mtx;
     pthread_cond_t handoff_cv;
     bool enc_quit;
@@ -641,7 +742,9 @@ static bool muxer_init(Rec *r, int w, int h) {
     r->v_ctx->framerate = (AVRational){r->target_fps, 1};
     r->v_ctx->gop_size = r->target_fps * 2;
     r->v_ctx->max_b_frames = 0;
-    r->v_ctx->thread_count = 4;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    r->v_ctx->thread_count = ncpu >= 8 ? 6 : (ncpu >= 4 ? 4 : 2);
+    r->v_ctx->thread_type = FF_THREAD_FRAME;
     r->v_ctx->color_primaries = AVCOL_PRI_BT709;
     r->v_ctx->color_trc = AVCOL_TRC_BT709;
     r->v_ctx->colorspace = AVCOL_SPC_BT709;
@@ -653,8 +756,8 @@ static bool muxer_init(Rec *r, int w, int h) {
     char crf_s[16];
     snprintf(crf_s, sizeof(crf_s), "%d", r->crf);
     av_opt_set(r->v_ctx->priv_data, "preset", "ultrafast", 0);
-    av_opt_set(r->v_ctx->priv_data, "tune", "zerolatency", 0);
     av_opt_set(r->v_ctx->priv_data, "crf", crf_s, 0);
+    av_opt_set(r->v_ctx->priv_data, "x264-params", "rc-lookahead=0:sync-lookahead=0:bframes=0", 0);
 
     if (avcodec_open2(r->v_ctx, vcodec, NULL) < 0) return false;
     if (avcodec_parameters_from_context(r->v_stream->codecpar, r->v_ctx) < 0) return false;
@@ -716,26 +819,26 @@ static void *encoder_thread_main(void *arg) {
     Rec *r = arg;
     while (1) {
         pthread_mutex_lock(&r->handoff_mtx);
-        while (r->ready_idx < 0 && !r->enc_quit) {
+        while (r->q_count == 0 && !r->enc_quit) {
             /* Poll every 40ms so audio still drains when the screen is idle. */
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 40000000L;
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
             pthread_cond_timedwait(&r->handoff_cv, &r->handoff_mtx, &ts);
-            if (r->ready_idx < 0 && !r->enc_quit) {
+            if (r->q_count == 0 && !r->enc_quit) {
                 pthread_mutex_unlock(&r->handoff_mtx);
                 audio_drain_encode(r);
                 pthread_mutex_lock(&r->handoff_mtx);
             }
         }
-        if (r->ready_idx < 0 && r->enc_quit) {
+        if (r->q_count == 0 && r->enc_quit) {
             pthread_mutex_unlock(&r->handoff_mtx);
             break;
         }
-        int idx = r->ready_idx;
-        r->ready_idx = -1;
-        r->enc_idx = idx;
+        int idx = r->slot_q[r->q_head];
+        r->q_head = (r->q_head + 1) % SLOT_COUNT;
+        r->q_count--;
         int64_t pts = r->slots[idx].pts_us;
         pthread_mutex_unlock(&r->handoff_mtx);
 
@@ -754,7 +857,7 @@ static void *encoder_thread_main(void *arg) {
         }
 
         pthread_mutex_lock(&r->handoff_mtx);
-        r->enc_idx = -1;
+        r->slot_busy[idx] = false;
         pthread_cond_signal(&r->handoff_cv);
         pthread_mutex_unlock(&r->handoff_mtx);
     }
@@ -765,7 +868,7 @@ static void *encoder_thread_main(void *arg) {
         audio_drain_encode(r);
         if (r->frames_encoded > 0 && r->mono_start_us > 0) {
             int64_t end_pts = mono_us() - r->mono_start_us;
-            if (end_pts > r->last_enc_pts_us + 20000) {
+            if (end_pts > r->last_enc_pts_us + 20000 && av_frame_make_writable(r->v_frame) >= 0) {
                 r->v_frame->pts = end_pts;
                 if (avcodec_send_frame(r->v_ctx, r->v_frame) >= 0)
                     write_packets(r, r->v_ctx, r->v_stream, r->v_pkt);
@@ -790,22 +893,36 @@ static void sc_send_copy(Rec *r) {
     if (r->frame_copy_sent || !r->cur_frame) return;
     r->frame_copy_sent = true;
 
+    int idx = -1;
     pthread_mutex_lock(&r->handoff_mtx);
-    int idx = (r->enc_idx == 0) ? 1 : 0;
-    if (idx == r->ready_idx) idx = 1 - idx;
-    while (idx == r->enc_idx && !g_stop)
-        pthread_cond_wait(&r->handoff_cv, &r->handoff_mtx);
-    r->cap_idx = idx;
+    while (idx < 0 && !g_stop) {
+        for (int i = 0; i < SLOT_COUNT; i++) {
+            int cand = (r->cap_idx + 1 + i) % SLOT_COUNT;
+            if (!r->slot_busy[cand]) {
+                idx = cand;
+                break;
+            }
+        }
+        if (idx < 0)
+            pthread_cond_wait(&r->handoff_cv, &r->handoff_mtx);
+    }
+    if (idx >= 0) {
+        r->slot_busy[idx] = true;
+        r->cap_idx = idx;
+    }
     pthread_mutex_unlock(&r->handoff_mtx);
-    if (g_stop) return;
+    if (g_stop || idx < 0) return;
 
     if (!shm_slot_ensure(&r->slots[idx], r->shm, r->cur_fmt, r->cur_w, r->cur_h, r->cur_stride)) {
+        pthread_mutex_lock(&r->handoff_mtx);
+        r->slot_busy[idx] = false;
+        pthread_mutex_unlock(&r->handoff_mtx);
         fprintf(stderr, "fioren-rec: failed to allocate SHM capture buffer\n");
         g_stop = 1;
         return;
     }
 
-    if (r->sc_ver >= 2 && r->frames_encoded > 0)
+    if (r->sc_ver >= 2 && r->first_frame_queued)
         zwlr_screencopy_frame_v1_copy_with_damage(r->cur_frame, r->slots[idx].buf);
     else
         zwlr_screencopy_frame_v1_copy(r->cur_frame, r->slots[idx].buf);
@@ -846,15 +963,22 @@ static void sc_ready(void *data, struct zwlr_screencopy_frame_v1 *frame,
     if (pts_us < 0) pts_us = mono_us() - r->mono_start_us;
 
     int64_t min_step = (r->target_fps > 0) ? (1000000LL / r->target_fps - 2500LL) : 0;
+    int idx = r->cap_idx;
     if (r->last_cap_pts_us < 0 || (pts_us - r->last_cap_pts_us) >= min_step) {
         r->last_cap_pts_us = pts_us;
-        int idx = r->cap_idx;
         r->slots[idx].y_invert = r->cur_y_invert;
         r->slots[idx].pts_us = pts_us;
+        r->first_frame_queued = true;
 
         pthread_mutex_lock(&r->handoff_mtx);
-        r->ready_idx = idx;
+        r->slot_q[r->q_tail] = idx;
+        r->q_tail = (r->q_tail + 1) % SLOT_COUNT;
+        r->q_count++;
         pthread_cond_signal(&r->handoff_cv);
+        pthread_mutex_unlock(&r->handoff_mtx);
+    } else {
+        pthread_mutex_lock(&r->handoff_mtx);
+        r->slot_busy[idx] = false;
         pthread_mutex_unlock(&r->handoff_mtx);
     }
 
@@ -863,9 +987,17 @@ static void sc_ready(void *data, struct zwlr_screencopy_frame_v1 *frame,
 
 static void sc_failed(void *data, struct zwlr_screencopy_frame_v1 *frame) {
     Rec *r = data;
+    bool release_cap = r->frame_copy_sent;
+    int idx = r->cap_idx;
     zwlr_screencopy_frame_v1_destroy(frame);
     if (r->cur_frame == frame) r->cur_frame = NULL;
     r->frame_pending = false;
+    r->frame_copy_sent = false;
+    if (release_cap) {
+        pthread_mutex_lock(&r->handoff_mtx);
+        r->slot_busy[idx] = false;
+        pthread_mutex_unlock(&r->handoff_mtx);
+    }
     if (!g_stop) request_next_frame(r);
 }
 
@@ -936,8 +1068,7 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
     r.target_fps = fps > 0 ? fps : 60;
     r.crf = (crf >= 10 && crf <= 35) ? crf : 18;
     r.want_audio = want_audio;
-    r.ready_idx = -1;
-    r.enc_idx = -1;
+    r.cap_idx = -1;
     r.wl_start_us = -1;
     r.last_cap_pts_us = -1;
     r.last_enc_pts_us = -1;
@@ -1051,8 +1182,7 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
     free(r.a_ring);
 
     if (r.cur_frame) zwlr_screencopy_frame_v1_destroy(r.cur_frame);
-    shm_slot_free(&r.slots[0]);
-    shm_slot_free(&r.slots[1]);
+    for (int i = 0; i < SLOT_COUNT; i++) shm_slot_free(&r.slots[i]);
     if (r.sc_mgr) zwlr_screencopy_manager_v1_destroy(r.sc_mgr);
     if (r.output) wl_output_destroy(r.output);
     if (r.shm) wl_shm_destroy(r.shm);
