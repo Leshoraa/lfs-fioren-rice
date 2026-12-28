@@ -59,7 +59,7 @@
 #define MEDIA_W_CLOSED   308.0
 #define MEDIA_W_OPEN     396.0
 #define MEDIA_H_OPEN     104.0
-#define STATUS_W         174.0
+#define STATUS_W         226.0
 #define MAX_SHOW_DOTS    10
 
 typedef struct { double r, g, b, a; } Color;
@@ -928,6 +928,7 @@ static void rebuild_cap_surface(OutputLock *ol) {
 
     const double S = FB_SCALE;
     double cy = BAR_H * 0.5;
+    double sep_h = 10.0 * S, sep_w = 1.0 * S, sep_gap = 12.0 * S;
 
     int ww = 0, wh = 0, tw = 0, th = 0, bw = 0, bh = 0, bvw = 0, bvh = 0;
     PangoLayout *lw = mk_layout(cr, g_wifi_on ? "\uf1eb" : "\U000f092f", g_theme.font_main,
@@ -946,16 +947,28 @@ static void rebuild_cap_surface(OutputLock *ol) {
     PangoLayout *lv = mk_layout(cr, bat_s, g_theme.font_main,
                                 PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 9.8 * S, 0, &bvw, &bvh);
 
-    double total_w = ww + 12.5 * S + tw + 12.5 * S + bw + 9.0 * S + bvw;
+    double total_w = ww + sep_gap + sep_w + sep_gap
+                   + tw + sep_gap + sep_w + sep_gap
+                   + bw + 9.0 * S + bvw;
     double x = (STATUS_W - total_w) * 0.5;
 
     set_c(cr, with_a(g_theme.fg, g_wifi_on ? 0.84 : 0.40));
     cairo_move_to(cr, x, cy - wh * 0.5); pango_cairo_show_layout(cr, lw);
-    x += ww + 12.5 * S;
+    x += ww + sep_gap;
+
+    set_c(cr, with_a(g_theme.fg, 0.22));
+    cairo_rectangle(cr, x, cy - sep_h * 0.5, sep_w, sep_h);
+    cairo_fill(cr);
+    x += sep_w + sep_gap;
 
     set_c(cr, with_a(g_theme.fg, 0.74));
     cairo_move_to(cr, x, cy - th * 0.5); pango_cairo_show_layout(cr, lt);
-    x += tw + 12.5 * S;
+    x += tw + sep_gap;
+
+    set_c(cr, with_a(g_theme.fg, 0.22));
+    cairo_rectangle(cr, x, cy - sep_h * 0.5, sep_w, sep_h);
+    cairo_fill(cr);
+    x += sep_w + sep_gap;
 
     set_c(cr, with_a(g_theme.fg, 0.86));
     cairo_move_to(cr, x, cy - bh * 0.5); pango_cairo_show_layout(cr, lb);
@@ -1113,17 +1126,12 @@ static void render_output(OutputLock *ol, bool need_cb) {
         rounded_rect(cr, box_x + ins, box_y + ins, box_w - BAR_BORDER_W, box_h - BAR_BORDER_W, BAR_RADIUS);
         set_c(cr, with_a(g_theme.bg, ui_a));
         cairo_fill_preserve(cr);
-        Color bcol = mix_col(
-            mix_col(g_theme.border, with_a(g_theme.accent, 0.85), g_focus_anim * 0.6),
-            g_theme.err,
-            g_err_anim
-        );
-        bcol.a *= ui_a;
+        Color lock_ic = mix_col(mix_col(g_theme.accent, g_theme.fg, g_focus_anim * 0.5), g_theme.err, g_err_anim);
+        Color bcol = with_a(lock_ic, 0.90 * ui_a);
         set_c(cr, bcol);
         cairo_set_line_width(cr, BAR_BORDER_W);
         cairo_stroke(cr);
 
-        Color lock_ic = mix_col(mix_col(g_theme.accent, g_theme.fg, g_focus_anim * 0.5), g_theme.err, g_err_anim);
         draw_text_c(cr, "\uf023", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
                     13.0, 0, box_x + 22.0, bcy, with_a(lock_ic, 0.90 * ui_a));
 
@@ -1189,7 +1197,7 @@ static void render_output(OutputLock *ol, bool need_cb) {
         rounded_rect(cr, mx + ins, my + ins, mw - BAR_BORDER_W, mh - BAR_BORDER_W, rad);
         set_c(cr, with_a(g_theme.bg, ui_a));
         cairo_fill_preserve(cr);
-        set_c(cr, with_a(g_theme.border, ui_a));
+        set_c(cr, with_a(g_theme.accent, 0.90 * ui_a));
         cairo_set_line_width(cr, BAR_BORDER_W);
         cairo_stroke(cr);
 
@@ -1227,7 +1235,7 @@ static void render_output(OutputLock *ol, bool need_cb) {
                 double iy = mbcy - bs * 0.5;
 
                 rounded_rect(cr, ix, iy, bs, bs, 6.0);
-                set_c(cr, with_a(g_theme.border, body_a));
+                set_c(cr, with_a(g_theme.accent, 0.90 * body_a));
                 cairo_set_line_width(cr, 1.0);
                 cairo_stroke(cr);
                 draw_text_c(cr, "\U000f0387", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
@@ -1307,7 +1315,7 @@ static void render_output(OutputLock *ol, bool need_cb) {
         cairo_restore(cr);
 
         rounded_rect(cr, sx + ins, sy + ins, STATUS_W - BAR_BORDER_W, BAR_H - BAR_BORDER_W, BAR_RADIUS);
-        set_c(cr, with_a(g_theme.border, ui_a));
+        set_c(cr, with_a(g_theme.accent, 0.90 * ui_a));
         cairo_set_line_width(cr, BAR_BORDER_W);
         cairo_stroke(cr);
     }
