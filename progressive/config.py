@@ -267,7 +267,7 @@ keys = [
     ["NONE", "XF86KbdBrightnessUp", "spawn", "/usr/local/bin/fioren-hwctl kbd up"],
     ["NONE", "XF86KbdBrightnessDown", "spawn", "/usr/local/bin/fioren-hwctl kbd down"],
     ["NONE", "XF86KbdLightOnOff", "spawn", "/usr/local/bin/fioren-hwctl kbd cycle"],
-    ["MODKEY|SHIFT", "t", "spawn", "/usr/local/bin/fioren-hwctl touch toggle"],
+    ["MODKEY|SHIFT", "t", "toggletouch", None],
     ["MODKEY|ALT", "n", "spawn", "/usr/local/bin/fioren-hwctl numpad toggle"],
     ["MODKEY", "q", "killclient", None],
     ["MODKEY|SHIFT", "q", "quit", None],

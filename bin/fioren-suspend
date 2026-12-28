@@ -5,6 +5,5 @@ sync
 echo mem > /sys/power/state
 if [ -x /usr/local/bin/fioren-hwctl ]; then
     /usr/local/bin/fioren-hwctl -q kbd restore || true
-    /usr/local/bin/fioren-hwctl -q touch restore || true
 fi
 pkill -HUP -x fioren-numpad 2>/dev/null || true

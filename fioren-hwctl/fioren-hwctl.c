@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -262,175 +263,89 @@ static int cmd_kbd(int argc, char **argv) {
     return 0;
 }
 
-/* ==================== Touchscreen (i2c_hid_acpi bind/unbind) ==================== */
+/* ==================== Touchscreen (Progressive soft-toggle IPC) ==================== */
 
-static bool is_known_touchpad_name(const char *name) {
-    return strncmp(name, "i2c-ASUE", 8) == 0 ||
-           strncmp(name, "i2c-SYN", 7) == 0 ||
-           strncmp(name, "i2c-MSFT", 8) == 0;
-}
-
-static bool has_direct_input_prop(const char *i2c_dev_dir) {
-    DIR *d = opendir(i2c_dev_dir);
-    if (!d)
+static bool progressive_touch_ipc(const char *op, char *out, size_t out_cap) {
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) != 0)
         return false;
-    struct dirent *de;
-    bool is_direct = false;
-    while ((de = readdir(d)) != NULL && !is_direct) {
-        if (strchr(de->d_name, ':') == NULL)
-            continue;
-        char inp_dir[PATH_MAX];
-        int il = snprintf(inp_dir, sizeof(inp_dir), "%s/%s/input", i2c_dev_dir, de->d_name);
-        if (il < 0 || (size_t)il >= sizeof(inp_dir))
-            continue;
-        DIR *id = opendir(inp_dir);
-        if (!id)
-            continue;
-        struct dirent *ie;
-        while ((ie = readdir(id)) != NULL && !is_direct) {
-            if (strncmp(ie->d_name, "input", 5) != 0)
-                continue;
-            char name_path[PATH_MAX], prop_path[PATH_MAX];
-            char name_buf[128], prop_buf[64];
-            int nl = snprintf(name_path, sizeof(name_path), "%s/%s/name", inp_dir, ie->d_name);
-            int pl = snprintf(prop_path, sizeof(prop_path), "%s/%s/capabilities/properties", inp_dir, ie->d_name);
-            if (nl < 0 || (size_t)nl >= sizeof(name_path) || pl < 0 || (size_t)pl >= sizeof(prop_path))
-                continue;
-            if (!read_line(prop_path, prop_buf, sizeof(prop_buf))) {
-                pl = snprintf(prop_path, sizeof(prop_path), "%s/%s/properties", inp_dir, ie->d_name);
-                if (pl < 0 || (size_t)pl >= sizeof(prop_path) || !read_line(prop_path, prop_buf, sizeof(prop_buf)))
-                    continue;
-            }
-            /* Skip anything labeled Touchpad even if properties look strange. */
-            if (read_line(name_path, name_buf, sizeof(name_buf)) && strcasestr(name_buf, "touchpad") != NULL)
-                continue;
-            unsigned long prop = strtoul(prop_buf, NULL, 16);
-            /* INPUT_PROP_DIRECT == 0x01 (bit 1 -> mask 0x02) */
-            if (prop & 0x2UL)
-                is_direct = true;
-        }
-        closedir(id);
-    }
-    closedir(d);
-    return is_direct;
-}
-
-static bool is_known_touchscreen_id(const char *name) {
-    /* Prefix match for common I2C-HID touchscreen ACPI IDs (never ASUE touchpads). */
-    return strncmp(name, "i2c-WDHT", 8) == 0 ||
-           strncmp(name, "i2c-GDIX", 8) == 0 ||
-           strncmp(name, "i2c-WCOM", 8) == 0 ||
-           strncmp(name, "i2c-ELAN9", 9) == 0 ||
-           strncmp(name, "i2c-ATML", 8) == 0 ||
-           strncmp(name, "i2c-GXTP", 8) == 0 ||
-           strncmp(name, "i2c-NVTK", 8) == 0;
-}
-
-static bool find_touchscreen_dev(char *out, size_t cap) {
-    /* Exact ASUS Vivobook TN3402QA device first */
-    if (access(I2C_DEV_DIR "/i2c-WDHT1F01:00", F_OK) == 0) {
-        snprintf(out, cap, "i2c-WDHT1F01:00");
-        return true;
-    }
-    DIR *d = opendir(I2C_DEV_DIR);
-    if (!d)
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
         return false;
-    struct dirent *de;
-    bool found = false;
-    while ((de = readdir(d)) != NULL) {
-        if (strncmp(de->d_name, "i2c-", 4) != 0)
-            continue;
-        if (is_known_touchpad_name(de->d_name))
-            continue;
-        char full[PATH_MAX];
-        int dl = snprintf(full, sizeof(full), "%s/%s", I2C_DEV_DIR, de->d_name);
-        if (dl < 0 || (size_t)dl >= sizeof(full))
-            continue;
-        if (is_known_touchscreen_id(de->d_name) || has_direct_input_prop(full)) {
-            int ol = snprintf(out, cap, "%s", de->d_name);
-            if (ol >= 0 && (size_t)ol < cap) {
-                found = true;
-                break;
-            }
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2)
+                close(devnull);
         }
+        close(pfd[1]);
+        char cmd[32];
+        snprintf(cmd, sizeof(cmd), "touch %s", op);
+        char *const argv[] = { "progressivectl", "raw", cmd, NULL };
+        execvp("progressivectl", argv);
+        _exit(127);
     }
-    closedir(d);
-    return found;
-}
-
-static bool touch_is_bound(const char *dev) {
-    char p[PATH_MAX];
-    snprintf(p, sizeof(p), "%s/%s", I2C_HID_DRV_DIR, dev);
-    return access(p, F_OK) == 0;
-}
-
-static bool touch_set_bound(const char *dev, bool enable) {
-    if (touch_is_bound(dev) == enable)
-        return true;
-    char ctrl[PATH_MAX];
-    snprintf(ctrl, sizeof(ctrl), "%s/%s", I2C_HID_DRV_DIR, enable ? "bind" : "unbind");
-    char payload[128];
-    snprintf(payload, sizeof(payload), "%s\n", dev);
-    if (!write_str_file(ctrl, payload)) {
-        /* Some kernels accept without trailing newline */
-        if (!write_str_file(ctrl, dev))
-            return false;
+    close(pfd[1]);
+    size_t used = 0;
+    while (used + 1 < out_cap) {
+        ssize_t n = read(pfd[0], out + used, out_cap - 1 - used);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        used += (size_t)n;
     }
-    /* Wait briefly for driver state to settle (max ~500 ms). */
-    for (int i = 0; i < 25; i++) {
-        if (touch_is_bound(dev) == enable)
-            return true;
-        struct timespec ts = { 0, 20 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
-    }
-    return touch_is_bound(dev) == enable;
+    out[used] = '\0';
+    close(pfd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 && strstr(out, "\"ok\":true") != NULL;
 }
 
 static int cmd_touch(int argc, char **argv) {
     const char *op = (argc > 0) ? argv[0] : "status";
-    char dev[256];
-    if (!find_touchscreen_dev(dev, sizeof(dev))) {
-        fprintf(stderr, "fioren-hwctl: no I2C-HID touchscreen device found\n");
-        return 1;
-    }
-    bool cur = touch_is_bound(dev);
-    if (strcmp(op, "status") == 0) {
-        puts(cur ? "on" : "off");
-        return cur ? 0 : 1;
-    }
+    /* Never unbind i2c-WDHT1F01:00 at kernel level: re-binding hangs AMDI0010:01
+     * (i2c_designware) until reboot. Progressive keeps touchscreen soft-disabled
+     * by default on every start and handles live soft-toggling over IPC. */
+    if (strcmp(op, "restore") == 0)
+        return 0;
 
-    bool target;
+    const char *ipc_op = NULL;
     if (strcmp(op, "on") == 0 || strcmp(op, "enable") == 0) {
-        target = true;
+        ipc_op = "on";
     } else if (strcmp(op, "off") == 0 || strcmp(op, "disable") == 0) {
-        target = false;
+        ipc_op = "off";
     } else if (strcmp(op, "toggle") == 0) {
         if (!debounce_ok("touch", TOUCH_COOLDOWN_MS))
             return 0;
-        target = !cur;
-    } else if (strcmp(op, "restore") == 0) {
-        char buf[32];
-        if (!read_line(TOUCH_STATE_FILE, buf, sizeof(buf)))
-            return 0; /* Keep kernel default if no saved preference. */
-        if (strcmp(buf, "0") == 0 || strcasecmp(buf, "off") == 0 || strcasecmp(buf, "disabled") == 0)
-            target = false;
-        else if (strcmp(buf, "1") == 0 || strcasecmp(buf, "on") == 0 || strcasecmp(buf, "enabled") == 0)
-            target = true;
-        else
-            return 0;
+        ipc_op = "toggle";
+    } else if (strcmp(op, "status") == 0) {
+        ipc_op = "status";
     } else {
         fprintf(stderr, "usage: fioren-hwctl touch on|off|toggle|status|restore\n");
         return 2;
     }
 
-    if (!touch_set_bound(dev, target)) {
-        fprintf(stderr, "fioren-hwctl: failed to %s %s: %s\n",
-                target ? "bind" : "unbind", dev, strerror(errno));
+    char resp[256];
+    if (!progressive_touch_ipc(ipc_op, resp, sizeof(resp))) {
+        fprintf(stderr, "fioren-hwctl: progressive touch IPC failed (is updated progressive running?)\n");
         return 1;
     }
-    if (strcmp(op, "restore") != 0)
-        save_state_file(TOUCH_STATE_FILE, target ? "1" : "0");
-    notify_osd("fioren-touch", "input-touchscreen", "Touchscreen", target ? "Enabled" : "Disabled");
+    bool enabled = strstr(resp, "\"enabled\":true") != NULL;
+    if (strcmp(ipc_op, "status") == 0) {
+        puts(enabled ? "on" : "off");
+        return enabled ? 0 : 1;
+    }
     return 0;
 }
 
