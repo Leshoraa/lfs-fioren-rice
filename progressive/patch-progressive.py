@@ -943,6 +943,22 @@ def main():
             "\tcam_follow(&m->cam, f, now, cfg.animation_duration_camera, &to);\n"
             "\twake_monitor(m);\n}"
         ),
+        (
+            "\t\tif (m->cam.follow && uni_contains(u, m->cam.follow))\n"
+            "\t\t\tparent = m->cam.follow;\n",
+            "\t\tif (m->cam.follow && uni_contains(u, m->cam.follow))\n"
+            "\t\t\tparent = follow_target(m, m->cam.follow);\n"
+        ),
+        (
+            "\tif (!parent)\n"
+            "\t\tworld_fly_to(m, b, now, true);\n"
+            "\telse\n"
+            "\t\tworld_fly_to(m, parent, now, true);\n",
+            "\tif (!parent)\n"
+            "\t\tworld_fly_to(m, b, now, true);\n"
+            "\telse\n"
+            "\t\tworld_fly_to_window(m, b, now);\n"
+        ),
     ])
 
     # 2b. tags.h: clear smooth zoom state across workspace switches
