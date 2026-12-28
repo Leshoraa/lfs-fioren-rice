@@ -33,12 +33,12 @@ echo mem > /sys/power/state
 # Wait for s2idle EC/WMI resume to finish, restore charge threshold, and do a
 # single clean 0 -> saved-level bounce so asus-nb-wmi emits a real DEVS call
 # without flickering multiple times.
-sleep 1.5
+sleep 2.0
 apply_charge_limit
 if [ -n "$KBD_LED" ] && [ -n "$KBD_VAL" ] && [ -w "$KBD_LED" ]; then
     if [ "$KBD_VAL" != "0" ]; then
         printf '0\n' > "$KBD_LED" 2>/dev/null || true
-        sleep 0.25
+        sleep 0.5
     fi
     printf '%s\n' "$KBD_VAL" > "$KBD_LED" 2>/dev/null || true
 elif [ -x /usr/local/bin/fioren-hwctl ]; then
