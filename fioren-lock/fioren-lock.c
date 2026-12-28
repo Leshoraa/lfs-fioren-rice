@@ -52,9 +52,9 @@
 #endif
 
 #define FB_SCALE         1.2
-#define BAR_MARGIN_TOP   (3.0 * FB_SCALE)   /* 3.6 px — matches fioren-bar */
-#define BAR_MARGIN_LR    (8.0 * FB_SCALE)   /* 9.6 px — matches fioren-bar */
-#define BAR_H            (25.0 * FB_SCALE)  /* 30.0 px — matches fioren-bar */
+#define BAR_MARGIN_TOP   4.0                /* lround(3.0 * 1.2) — matches fioren-bar layer margin */
+#define BAR_MARGIN_LR    10.0               /* lround(8.0 * 1.2) — matches fioren-bar layer margin */
+#define BAR_H            30.0               /* lround(25.0 * 1.2) — matches fioren-bar height */
 #define BAR_RADIUS       (6.0 * FB_SCALE)   /* 7.2 px — matches fioren-bar */
 #define BAR_BORDER_W     (1.2 * FB_SCALE)   /* 1.44 px — matches fioren-bar */
 #define MEDIA_W_CLOSED   308.0
