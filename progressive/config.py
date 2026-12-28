@@ -36,7 +36,7 @@ class Appearance:
                                           # broken image is not applied. It fades in on reload as well.
     rootimage_zoom = 1.35                 # wallpaper magnification at zoom_max relative to zoom_min (1.0 = never zooms)
     rootimage_pan = 0.3                   # share of the camera movement the wallpaper follows (0 = fixed)
-    rootimage_animations = False          # True: the wallpaper moves with the camera (zoom, parallax);
+    rootimage_animations = True           # True: the wallpaper moves with the camera (zoom, parallax);
                                           # False: it is a static picture (no zoom, no shift, and no
                                           # animation of it during a 2D <-> 3D switch)
     rootimage_stars_visible = False       # True: the background stars are drawn over the wallpaper;
