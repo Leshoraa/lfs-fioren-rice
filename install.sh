@@ -103,6 +103,7 @@ UT_WORK="$TARGET/tmp/underterm-build"
 BAR_WORK="$TARGET/tmp/fioren-bar-build"
 FM_WORK="$TARGET/tmp/fioren-fm-build"
 VIEW_WORK="$TARGET/tmp/fioren-view-build"
+PORTAL_WORK="$TARGET/tmp/fioren-portal-build"
 REC_WORK="$TARGET/tmp/fioren-rec-build"
 DOAS_WORK="$TARGET/tmp/opendoas-build"
 NIX_WORK="$TARGET/tmp/nix-install"
@@ -140,7 +141,7 @@ cleanup() {
         fi
         rm -f "$RES_BAK"
     fi
-    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$VIEW_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK" "$FLAKE_WORK" "$HWCTL_WORK" "$LOCK_WORK"
+    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$VIEW_WORK" "$PORTAL_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK" "$FLAKE_WORK" "$HWCTL_WORK" "$LOCK_WORK"
     if [ "$HOST_MODE" -eq 1 ]; then
         for d in dev/pts dev sys proc; do
             mountpoint -q "$TARGET/$d" && umount "$TARGET/$d"
@@ -234,7 +235,7 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/etc/pipewire/client.conf.d" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" "$TARGET/usr/local/libexec" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-lock" "$TARGET/etc/init.d"
+    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/etc/init.d"
 
 install -m 644 "$REPO/etc/asound.conf"                  "$TARGET/etc/asound.conf"
 install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local.conf"
@@ -576,6 +577,20 @@ else
     else
         echo "WARN: libwebp/libpipewire/Wayland dev packages missing; skipping fioren-view build"
     fi
+
+    echo "[6g/8] Building & installing fioren-portal (on-demand FileChooser)"
+    rm -rf "$PORTAL_WORK"
+    mkdir -p "$PORTAL_WORK"
+    cp -a "$REPO/fioren-portal"/{fioren-portal.c,Makefile,org.freedesktop.portal.Desktop.service} "$PORTAL_WORK/"
+    cp -a "$REPO/fioren-portal"/{fioren-portal.c,Makefile,org.freedesktop.portal.Desktop.service} "$TARGET/usr/src/fioren-portal/"
+    run_in_target /bin/bash -c '
+    set -euo pipefail
+    cd /tmp/fioren-portal-build
+    make clean && make
+    make PREFIX=/usr install
+    strip --strip-unneeded /usr/bin/fioren-portal 2>/dev/null || true
+    ldd /usr/bin/fioren-portal | grep "not found" || echo "PORTAL_LDD_OK"
+    '
 fi
 
 if [ "$WITH_APPS" -eq 1 ]; then

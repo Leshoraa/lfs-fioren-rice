@@ -92,6 +92,7 @@ typedef struct {
 
 /* Globals */
 static volatile sig_atomic_t g_running = 1;
+static int g_exit_code = 0;
 static FmState g_st;
 static _Atomic uint64_t g_nav_gen = 1;
 static char g_ffmpeg_path[512] = "";
@@ -756,7 +757,8 @@ static void reload_dir(bool keep_sel) {
     refresh_fs_stats();
     if (g_toplevel) {
         char title[1088];
-        if (g_st.in_apps) snprintf(title, sizeof(title), "Applications — fioren-fm");
+        if (g_st.pick_mode && g_st.pick_title[0]) snprintf(title, sizeof(title), "%s — fioren-fm", g_st.pick_title);
+        else if (g_st.in_apps) snprintf(title, sizeof(title), "Applications — fioren-fm");
         else if (g_st.in_trash) snprintf(title, sizeof(title), "Trash — fioren-fm");
         else snprintf(title, sizeof(title), "%s — fioren-fm", g_st.cwd);
         xdg_toplevel_set_title(g_toplevel, title);
@@ -1699,9 +1701,82 @@ static void open_overflow_menu(void) {
     g_dirty = true;
 }
 
+static void picker_write_and_quit(const char *const *paths, int n) {
+    FILE *f = stdout;
+    if (g_st.pick_out[0]) {
+        f = fopen(g_st.pick_out, "w");
+        if (!f) { set_status("Cannot write output file", 3.0); return; }
+    }
+    for (int i = 0; i < n; i++)
+        fprintf(f, "%s\n", paths[i]);
+    fflush(f);
+    if (g_st.pick_out[0]) fclose(f);
+    g_exit_code = 0;
+    g_running = 0;
+}
+
+static void picker_confirm(void) {
+    if (g_st.pick_mode == 4) {
+        char nm[256];
+        snprintf(nm, sizeof(nm), "%s", g_st.pick_name);
+        size_t nl = strlen(nm);
+        while (nl > 0 && (nm[nl - 1] == ' ' || nm[nl - 1] == '\n' || nm[nl - 1] == '\r')) nm[--nl] = 0;
+        if (!nm[0]) { set_status("Enter a file name", 2.5); g_st.pick_name_focus = true; g_dirty = true; return; }
+        char full[1024];
+        if (nm[0] == '/') snprintf(full, sizeof(full), "%s", nm);
+        else fs_join_path(g_st.cwd, nm, full, sizeof(full));
+        const char *one[1] = { full };
+        picker_write_and_quit(one, 1);
+        return;
+    }
+    if (g_st.pick_mode == 3) {
+        const char *pick = g_st.cwd;
+        int dsel = 0;
+        for (int i = 0; i < g_st.nentries; i++) {
+            if (g_st.entries[i].selected && g_st.entries[i].is_dir) {
+                pick = g_st.entries[i].full;
+                dsel++;
+            }
+        }
+        if (dsel != 1) pick = g_st.cwd;
+        const char *one[1] = { pick };
+        picker_write_and_quit(one, 1);
+        return;
+    }
+    const char *sel[FM_MAX_SEL_PATHS];
+    int nsel = 0;
+    for (int i = 0; i < g_st.nentries && nsel < FM_MAX_SEL_PATHS; i++) {
+        if (g_st.entries[i].selected && !g_st.entries[i].is_dir)
+            sel[nsel++] = g_st.entries[i].full;
+    }
+    if (nsel == 0 && g_st.focus_idx >= 0 && g_st.focus_idx < g_st.nentries) {
+        FmEntry *fe = &g_st.entries[g_st.focus_idx];
+        if (fe->is_dir) { navigate_to(fe->full, true, false); return; }
+        sel[nsel++] = fe->full;
+    }
+    if (nsel == 0) { set_status("Select a file first", 2.5); return; }
+    if (g_st.pick_mode == 1) nsel = 1;
+    picker_write_and_quit(sel, nsel);
+}
+
 static void activate_entry(int idx) {
-    if (idx < 0 || idx >= g_st.nentries) return;
+    if (idx < 0 || idx >= g_st.nentries) {
+        if (g_st.pick_mode) picker_confirm();
+        return;
+    }
     FmEntry *e = &g_st.entries[idx];
+    if (g_st.pick_mode) {
+        if (e->is_dir) { navigate_to(e->full, true, false); return; }
+        if (g_st.pick_mode == 3) return;
+        if (g_st.pick_mode == 4) {
+            snprintf(g_st.pick_name, sizeof(g_st.pick_name), "%s", e->name);
+            picker_confirm();
+            return;
+        }
+        if (!e->selected) { clear_selection(); e->selected = true; }
+        picker_confirm();
+        return;
+    }
     if (e->is_desktop) {
         fs_spawn_shell_detached(e->exec_cmd, g_st.home);
         set_status("Launched app", 2.0);
@@ -1985,6 +2060,26 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial,
         return;
     }
 
+    if (hb && hb->kind == HIT_PICK_INPUT) {
+        g_st.pick_name_focus = true;
+        g_st.path_editing = false;
+        g_st.filter_open = false;
+        g_st.blink_t0 = now_sec();
+        g_st.blink_on = true;
+        g_dirty = true;
+        return;
+    }
+    if (hb && hb->kind == HIT_PICK_OK) {
+        picker_confirm();
+        return;
+    }
+    if (hb && hb->kind == HIT_PICK_CANCEL) {
+        g_exit_code = 1;
+        g_running = 0;
+        return;
+    }
+    if (g_st.pick_mode == 4 && g_st.pick_name_focus && (!hb || hb->kind != HIT_PICK_INPUT))
+        g_st.pick_name_focus = false;
     if (hb && hb->kind == HIT_PATH_BAR) {
         g_st.path_editing = true;
         snprintf(g_st.path_buf, sizeof(g_st.path_buf), "%s", g_st.cwd);
@@ -2091,6 +2186,8 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial,
             g_st.anchor_idx = idx;
         }
         g_st.focus_idx = idx;
+        if (g_st.pick_mode == 4 && !g_st.entries[idx].is_dir)
+            snprintf(g_st.pick_name, sizeof(g_st.pick_name), "%s", g_st.entries[idx].name);
         g_btn_down = true;
         g_down_x = g_px;
         g_down_y = g_py;
@@ -2242,10 +2339,28 @@ static void handle_key_sym(xkb_keysym_t sym, const char *utf8) {
         }
     }
 
+    if (g_st.pick_mode == 4 && g_st.pick_name_focus) {
+        if (sym == XKB_KEY_Escape) { g_st.pick_name_focus = false; }
+        else if (sym == XKB_KEY_Tab) { g_st.pick_name_focus = false; }
+        else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { picker_confirm(); return; }
+        else if (sym == XKB_KEY_BackSpace) { utf8_pop_back(g_st.pick_name); }
+        else if (utf8 && utf8[0] && !g_mod_ctrl && (unsigned char)utf8[0] >= 0x20) {
+            utf8_append(g_st.pick_name, sizeof(g_st.pick_name), utf8);
+        }
+        g_st.blink_t0 = now_sec();
+        g_st.blink_on = true;
+        g_dirty = true;
+        return;
+    }
+
     if (g_st.ctx_open && sym == XKB_KEY_Escape) { g_st.ctx_open = false; g_dirty = true; return; }
 
     if (g_mod_ctrl) {
-        if (sym == XKB_KEY_q || sym == XKB_KEY_Q) { g_running = 0; return; }
+        if (sym == XKB_KEY_q || sym == XKB_KEY_Q) {
+            if (g_st.pick_mode) g_exit_code = 1;
+            g_running = 0;
+            return;
+        }
         if (sym == XKB_KEY_l || sym == XKB_KEY_L) {
             g_st.path_editing = true;
             snprintf(g_st.path_buf, sizeof(g_st.path_buf), "%s", g_st.cwd);
@@ -2261,6 +2376,7 @@ static void handle_key_sym(xkb_keysym_t sym, const char *utf8) {
             return;
         }
         if (sym == XKB_KEY_a || sym == XKB_KEY_A) {
+            if (g_st.pick_mode == 1) return;
             for (int i = 0; i < g_st.nentries; i++) g_st.entries[i].selected = true;
             g_dirty = true; return;
         }
@@ -2300,6 +2416,7 @@ static void handle_key_sym(xkb_keysym_t sym, const char *utf8) {
         activate_entry(g_st.focus_idx);
         break;
     case XKB_KEY_Escape:
+        if (g_st.pick_mode) { g_exit_code = 1; g_running = 0; return; }
         clear_selection(); g_st.focus_idx = -1; g_dirty = true;
         break;
     case XKB_KEY_Right:
@@ -2519,6 +2636,19 @@ int main(int argc, char **argv) {
 
     fm_cfg_load_all();
     memset(&g_st, 0, sizeof(g_st));
+    const char *arg_start_dir = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--pick")) g_st.pick_mode = 1;
+        else if (!strcmp(argv[i], "--pick-multi")) g_st.pick_mode = 2;
+        else if (!strcmp(argv[i], "--pick-dir")) g_st.pick_mode = 3;
+        else if (!strcmp(argv[i], "--pick-save")) { g_st.pick_mode = 4; g_st.pick_name_focus = true; }
+        else if (!strcmp(argv[i], "--title") && i + 1 < argc) snprintf(g_st.pick_title, sizeof(g_st.pick_title), "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--start-dir") && i + 1 < argc) arg_start_dir = argv[++i];
+        else if (!strcmp(argv[i], "--save-name") && i + 1 < argc) snprintf(g_st.pick_name, sizeof(g_st.pick_name), "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--out") && i + 1 < argc) snprintf(g_st.pick_out, sizeof(g_st.pick_out), "%s", argv[++i]);
+        else if (argv[i][0] != '-') arg_start_dir = argv[i];
+    }
+    if (g_st.pick_mode) g_exit_code = 1;
     g_surf_w = g_cfg.win_w;
     g_surf_h = g_cfg.win_h;
     sync_ui_size();
@@ -2575,7 +2705,7 @@ int main(int argc, char **argv) {
 
     pthread_create(&g_worker, NULL, worker_main, NULL);
 
-    const char *start_dir = (argc > 1 && argv[1][0]) ? argv[1] : g_st.home;
+    const char *start_dir = (arg_start_dir && arg_start_dir[0]) ? arg_start_dir : g_st.home;
     navigate_to(start_dir, true, false);
     wl_display_roundtrip(g_dpy);
 
@@ -2585,6 +2715,7 @@ int main(int argc, char **argv) {
 
         double t = now_sec();
         bool editing = g_st.path_editing || g_st.filter_open ||
+                       (g_st.pick_mode == 4 && g_st.pick_name_focus) ||
                        (g_st.modal >= MODAL_PROMPT_MKDIR && g_st.modal <= MODAL_PROMPT_TAR);
         if (editing) {
             bool bon = ((int)((t - g_st.blink_t0) / 0.53) % 2) == 0;
@@ -2708,5 +2839,5 @@ int main(int argc, char **argv) {
     if (g_surf) wl_surface_destroy(g_surf);
     if (g_dd) wl_data_device_destroy(g_dd);
     if (g_dpy) wl_display_disconnect(g_dpy);
-    return 0;
+    return g_exit_code;
 }

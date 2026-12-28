@@ -47,6 +47,9 @@ typedef enum {
     HIT_MODAL_SIZE,
     HIT_MODAL_COPY_PATH,
     HIT_MODAL_INPUT,
+    HIT_PICK_OK,
+    HIT_PICK_CANCEL,
+    HIT_PICK_INPUT,
 } FmHitKind;
 
 typedef struct {
@@ -213,6 +216,13 @@ typedef struct {
     /* Pointer hover */
     FmHitKind hov_kind;
     int hov_arg;
+
+    /* Optional XDG portal file-picker mode */
+    int pick_mode;            /* 0=normal, 1=open, 2=open-multi, 3=dir, 4=save */
+    char pick_title[128];
+    char pick_name[256];
+    bool pick_name_focus;
+    char pick_out[1024];
 
     /* Hit boxes built each frame */
     FmHitBox hits[FM_MAX_HITS];
@@ -1040,7 +1050,7 @@ static void fm_render(cairo_t *cr, FmState *st, double now_sec) {
 
     /* Sidebar + body geometry */
     double sb_w = fm_sidebar_w((int)ww);
-    double st_h = 26.0;
+    double st_h = st->pick_mode ? 46.0 : 26.0;
     double body_y = tb_h;
     double body_h = wh - tb_h - st_h;
 
@@ -1313,7 +1323,7 @@ static void fm_render(cairo_t *cr, FmState *st, double now_sec) {
     }
     cairo_restore(cr);
 
-    /* Status bar (26 px, #0A0A0B) */
+    /* Status bar (26 px normal, 46 px picker footer) */
     double st_y = wh - st_h;
     fm_set_c(cr, pal->chrome);
     cairo_rectangle(cr, 0, st_y, ww, st_h);
@@ -1322,6 +1332,64 @@ static void fm_render(cairo_t *cr, FmState *st, double now_sec) {
     cairo_rectangle(cr, 0, st_y, ww, 1.0);
     cairo_fill(cr);
 
+    if (st->pick_mode) {
+        double btn_h = 28.0, btn_y = st_y + (st_h - btn_h) * 0.5;
+        double ok_w = 82.0, cancel_w = 78.0;
+        double ok_x = ww - 12.0 - ok_w;
+        double cancel_x = ok_x - 8.0 - cancel_w;
+        const char *ok_lbl = (st->pick_mode == 4) ? "Save"
+                           : (st->pick_mode == 3) ? "Select" : "Open";
+
+        if (st->pick_mode == 4) {
+            fm_txt_l(cr, "Name:", sans, PANGO_WEIGHT_MEDIUM, 11.4, 14.0, st_y + st_h * 0.5, pal->muted);
+            double in_x = 62.0, in_w = fmax(120.0, cancel_x - in_x - 14.0);
+            fm_draw_input_box(cr, in_x, btn_y, in_w, btn_h,
+                              st->pick_name, "filename...", st->pick_name_focus,
+                              st->blink_on, pal, sans, 11.5);
+            fm_push_hit(st, in_x, btn_y, in_w, btn_h, HIT_PICK_INPUT, 0);
+        } else {
+            int fcnt = 0;
+            const char *single_name = NULL;
+            for (int i = 0; i < st->nentries; i++) {
+                if (st->entries[i].selected) {
+                    if (st->pick_mode == 3 ? st->entries[i].is_dir : !st->entries[i].is_dir) {
+                        fcnt++;
+                        single_name = st->entries[i].name;
+                    }
+                }
+            }
+            char pmsg[256];
+            if (st->status_msg[0] && now_sec < st->status_until)
+                snprintf(pmsg, sizeof(pmsg), "%s", st->status_msg);
+            else if (st->pick_mode == 3)
+                snprintf(pmsg, sizeof(pmsg), "Folder: %s", (fcnt == 1 && single_name) ? single_name : st->cwd);
+            else if (fcnt == 1 && single_name)
+                snprintf(pmsg, sizeof(pmsg), "Selected: %s", single_name);
+            else if (fcnt > 1)
+                snprintf(pmsg, sizeof(pmsg), "%d files selected", fcnt);
+            else
+                snprintf(pmsg, sizeof(pmsg), "%s", st->pick_mode == 2 ? "Select one or more files (Ctrl+Click, Enter)" : "Select a file (Enter or double-click)");
+            fm_txt_l_ellip(cr, pmsg, sans, PANGO_WEIGHT_NORMAL, 11.4, 14.0, st_y + st_h * 0.5,
+                           fmax(80.0, cancel_x - 28.0), fm_with_a(pal->fg, 0.88));
+        }
+
+        bool hov_c = (st->hov_kind == HIT_PICK_CANCEL);
+        fm_rrect(cr, cancel_x, btn_y, cancel_w, btn_h, 6.0);
+        fm_set_c(cr, hov_c ? fm_with_a(pal->fg, 0.14) : pal->input);
+        cairo_fill_preserve(cr);
+        fm_set_c(cr, fm_with_a(pal->fg, 0.16));
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+        fm_txt_c(cr, "Cancel", sans, PANGO_WEIGHT_MEDIUM, 11.4, cancel_x + cancel_w * 0.5, st_y + st_h * 0.5, pal->fg);
+        fm_push_hit(st, cancel_x, btn_y, cancel_w, btn_h, HIT_PICK_CANCEL, 0);
+
+        bool hov_ok = (st->hov_kind == HIT_PICK_OK);
+        fm_rrect(cr, ok_x, btn_y, ok_w, btn_h, 6.0);
+        fm_set_c(cr, hov_ok ? fm_with_a(pal->accent, 0.90) : pal->accent);
+        cairo_fill(cr);
+        fm_txt_c(cr, ok_lbl, sans, PANGO_WEIGHT_SEMIBOLD, 11.4, ok_x + ok_w * 0.5, st_y + st_h * 0.5, pal->bg);
+        fm_push_hit(st, ok_x, btn_y, ok_w, btn_h, HIT_PICK_OK, 0);
+    } else {
     int scnt = 0;
     off_t sbytes = 0;
     for (int i = 0; i < st->nentries; i++) {
@@ -1353,6 +1421,7 @@ static void fm_render(cairo_t *cr, FmState *st, double now_sec) {
         double tg = (double)st->fs_total / (1024.0 * 1024.0 * 1024.0);
         snprintf(right_st, sizeof(right_st), "Free space: %.1f GiB (Total: %.1f GiB)", fg, tg);
         fm_txt_r(cr, right_st, sans, PANGO_WEIGHT_NORMAL, 11.2, ww - 12.0, st_y + st_h * 0.5, fm_with_a(pal->fg, 0.86));
+    }
     }
 
     /* Context menu & modals on top */
