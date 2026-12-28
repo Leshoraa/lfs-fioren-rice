@@ -1,6 +1,8 @@
 /*
  * fioren-lock — lightweight Wayland session lockscreen (ext-session-lock-v1)
- * Matching fioren-bar's OLED editorial aesthetic and live wallpaper palette.
+ * Flat OLED editorial aesthetic with Progressive-inspired orbital rings,
+ * smooth natural animations, top-capsule morphing music controller (Super+N
+ * or hover), and bottom-left track indicator.
  */
 #define _GNU_SOURCE
 #include <cairo.h>
@@ -43,6 +45,14 @@
 #define AUTH_HELPER_PATH "/usr/local/libexec/fioren-lock-auth"
 #endif
 
+#define ORBIT_R_MAIN     416.0
+#define CAP_W_CLOSED     290.0
+#define CAP_H_CLOSED      34.0
+#define CAP_W_OPEN       396.0
+#define CAP_H_OPEN       114.0
+#define CAP_Y             22.0
+#define MAX_SHOW_DOTS     10
+
 typedef struct { double r, g, b, a; } Color;
 
 typedef struct {
@@ -73,7 +83,7 @@ typedef struct OutputLock {
     int wp_w, wp_h;
 } OutputLock;
 
-/* Globals */
+/* Wayland globals */
 static struct wl_display *g_dpy = NULL;
 static struct wl_registry *g_reg = NULL;
 static struct wl_compositor *g_comp = NULL;
@@ -89,15 +99,24 @@ static struct xkb_context *g_xkb_ctx = NULL;
 static struct xkb_keymap *g_xkb_km = NULL;
 static struct xkb_state *g_xkb_st = NULL;
 
+/* Theme & system info */
 static Theme g_theme;
 static char g_user[64] = "user";
 static char g_host[32] = "LFS";
 static char g_wp_path[512] = "";
-static char g_media[128] = "";
+static char g_media[192] = "";
 static char g_media_artist[96] = "";
 static char g_media_title[128] = "";
 static bool g_media_active = false;
 static bool g_media_playing = false;
+
+static int g_bat_pct = -1;
+static bool g_ac_online = false;
+static int g_temp_c = -1;
+static bool g_wifi_on = false;
+static double g_sys_poll_ts = -100.0;
+
+/* Media controller (top-capsule morph) state */
 static bool g_media_pinned = false;
 static bool g_media_hover = false;
 static bool g_media_want = false;
@@ -111,12 +130,7 @@ static double g_ptr_x = -1.0, g_ptr_y = -1.0;
 static bool g_ptr_inside = false;
 static int g_last_w = 1920, g_last_h = 1200;
 
-static int g_bat_pct = -1;
-static bool g_ac_online = false;
-static int g_temp_c = -1;
-static bool g_wifi_on = false;
-static double g_sys_poll_ts = -100.0;
-
+/* Password & lock state */
 static char g_pw[256];
 static size_t g_pw_len = 0;
 static int g_wrong_dots = 0;
@@ -127,17 +141,31 @@ static bool g_alt = false;
 static bool g_wrong = false;
 static bool g_running = true;
 static bool g_locked = false;
+static bool g_unlocking = false;
 static int g_exit_code = 0;
 
+/* Animation state (zero continuous polling when idle) */
 static double g_start_ts = 0.0;
+static double g_unlock_ts = -100.0;
 static double g_shake_ts = -100.0;
 static double g_wrong_ts = -100.0;
-static double g_caret_ts = 0.0;
-static bool g_caret_on = true;
+static double g_err_anim = 0.0;
+static double g_err_from = 0.0;
+static double g_err_ts = -100.0;
+static double g_focus_anim = 0.0;
+static double g_focus_from = 0.0;
+static double g_focus_ts = -100.0;
+static bool g_focus_want = false;
+static double g_bullet_ts[MAX_SHOW_DOTS];
+static double g_orbit_phase = 0.15;
+static double g_orbit_from = 0.15;
+static double g_orbit_target = 0.15;
+static double g_orbit_ts = -100.0;
+static double g_caret_t0 = 0.0;
 static int g_last_min = -1;
 static bool g_dirty = true;
 
-/* Helpers */
+/* Utilities */
 static void wipe_mem(void *p, size_t n) {
     volatile unsigned char *v = (volatile unsigned char *)p;
     while (n--) *v++ = 0;
@@ -147,6 +175,33 @@ static double now_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static double ease_out_cubic(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    double inv = 1.0 - t;
+    return 1.0 - inv * inv * inv;
+}
+
+static double ease_in_out_cubic(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    return t < 0.5 ? 4.0 * t * t * t : 1.0 - pow(-2.0 * t + 2.0, 3.0) * 0.5;
+}
+
+static double spring_pop(double dt) {
+    if (dt < 0.0) return 0.25;
+    if (dt >= 0.22) return 1.0;
+    double t = dt / 0.22;
+    return 1.0 - exp(-7.5 * t) * cos(t * 5.2) * 0.72;
+}
+
+static double lock_scale(int W, int H) {
+    double sc = fmin((double)W / 1920.0, (double)H / 1200.0);
+    if (sc < 0.65) sc = 0.65;
+    if (sc > 1.50) sc = 1.50;
+    return sc;
 }
 
 static Color hex_col(const char *hex, double a) {
@@ -162,6 +217,18 @@ static Color hex_col(const char *hex, double a) {
 }
 
 static Color with_a(Color c, double a) { c.a = a; return c; }
+
+static Color mix_col(Color a, Color b, double t) {
+    if (t <= 0.0) return a;
+    if (t >= 1.0) return b;
+    return (Color){
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t
+    };
+}
+
 static void set_c(cairo_t *cr, Color c) { cairo_set_source_rgba(cr, c.r, c.g, c.b, c.a); }
 
 static bool read_line_file(const char *path, char *out, size_t cap) {
@@ -172,6 +239,13 @@ static bool read_line_file(const char *path, char *out, size_t cap) {
     size_t n = strlen(out);
     while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) out[--n] = 0;
     return n > 0;
+}
+
+static int count_utf8_cp(const char *s, size_t len) {
+    int n = 0;
+    for (size_t i = 0; i < len; i++)
+        if (((unsigned char)s[i] & 0xC0) != 0x80) n++;
+    return n;
 }
 
 static void load_theme(void) {
@@ -209,36 +283,7 @@ static void load_wallpaper_path(void) {
         g_wp_path[0] = 0;
 }
 
-static void utf8_trunc(const char *src, char *dst, size_t cap, int max_cp) {
-    if (cap == 0) return;
-    if (!src || !src[0]) { dst[0] = 0; return; }
-    int total = 0;
-    for (const char *p = src; *p; p++)
-        if (((unsigned char)*p & 0xC0) != 0x80) total++;
-    if (total <= max_cp) {
-        snprintf(dst, cap, "%s", src);
-        return;
-    }
-    int keep = max_cp > 1 ? max_cp - 1 : 1;
-    int seen = 0;
-    size_t i = 0, o = 0;
-    while (src[i] && o + 4 < cap) {
-        unsigned char c = (unsigned char)src[i];
-        if ((c & 0xC0) != 0x80) {
-            if (seen >= keep) break;
-            seen++;
-        }
-        dst[o++] = (char)c;
-        i++;
-    }
-    if (o + 3 < cap) {
-        dst[o++] = (char)0xe2;
-        dst[o++] = (char)0x80;
-        dst[o++] = (char)0xa6;
-    }
-    dst[o] = 0;
-}
-
+/* Media helpers */
 static void refresh_media(void) {
     g_media_poll_ts = now_sec();
     g_media[0] = 0;
@@ -263,11 +308,11 @@ static void refresh_media(void) {
                 if (t1[0]) snprintf(g_media_artist, sizeof(g_media_artist), "%.95s", t1);
                 if (t2 && t2[0]) snprintf(g_media_title, sizeof(g_media_title), "%.127s", t2);
                 if (g_media_artist[0] && g_media_title[0])
-                    snprintf(g_media, sizeof(g_media), "%.40s \u2014 %.56s", g_media_artist, g_media_title);
+                    snprintf(g_media, sizeof(g_media), "%s \u2014 %s", g_media_artist, g_media_title);
                 else if (g_media_title[0])
-                    snprintf(g_media, sizeof(g_media), "%.90s", g_media_title);
+                    snprintf(g_media, sizeof(g_media), "%s", g_media_title);
                 else if (g_media_artist[0])
-                    snprintf(g_media, sizeof(g_media), "%.90s", g_media_artist);
+                    snprintf(g_media, sizeof(g_media), "%s", g_media_artist);
             }
         }
     }
@@ -297,71 +342,13 @@ static void spawn_playerctl(const char *cmd) {
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) ;
 }
 
-static void update_media_anim(double now) {
-    double target = g_media_want ? 1.0 : 0.0;
-    if (g_media_anim_ts < 0.0) {
-        g_media_anim = target;
-        return;
-    }
-    double dt = now - g_media_anim_ts;
-    double dur = g_media_want ? 0.18 : 0.14;
-    if (dt >= dur) {
-        g_media_anim = target;
-        g_media_anim_ts = -100.0;
-        return;
-    }
-    if (dt < 0.0) dt = 0.0;
-    double t = dt / dur;
-    double inv = 1.0 - t;
-    double ease = 1.0 - inv * inv * inv;
-    g_media_anim = g_media_anim_from + (target - g_media_anim_from) * ease;
-}
-
-static void set_media_want(bool want) {
-    if (want == g_media_want) return;
-    double now = now_sec();
-    update_media_anim(now);
-    g_media_want = want;
-    g_media_anim_from = g_media_anim;
-    g_media_anim_ts = now;
-    if (want) refresh_media();
-    g_dirty = true;
-}
-
-static double lock_scale(int W, int H) {
-    double sc = fmin((double)W / 1920.0, (double)H / 1200.0);
-    if (sc < 0.65) sc = 0.65;
-    if (sc > 1.50) sc = 1.50;
-    return sc;
-}
-
-static void media_card_rect(double vh, double *ox, double *oy, double *ow, double *oh) {
-    *ow = 340.0;
-    *oh = 74.0;
-    *ox = 28.0;
-    *oy = vh - 54.0 - *oh;
-}
-
-static int media_hit_button(double vx, double vy, double vh) {
-    double cx, cy, cw, ch;
-    media_card_rect(vh, &cx, &cy, &cw, &ch);
-    double bcy = cy + ch * 0.5;
-    if (vy < bcy - 20.0 || vy > bcy + 20.0) return -1;
-    if (vx >= cx + cw - 100.0 && vx <= cx + cw - 72.0) return 0; /* Prev */
-    if (vx >= cx + cw - 70.0  && vx <= cx + cw - 38.0) return 1; /* Play/Pause */
-    if (vx >= cx + cw - 36.0  && vx <= cx + cw - 8.0)  return 2; /* Next */
-    return -1;
-}
-
 static void refresh_sys_info(bool force) {
     double now = now_sec();
     if (!force && now - g_sys_poll_ts < 5.0) return;
     g_sys_poll_ts = now;
 
-    /* Battery */
     g_bat_pct = -1;
     g_ac_online = false;
-    FILE *f;
     const char *bat_paths[] = {
         "/sys/class/power_supply/BATT/capacity",
         "/sys/class/power_supply/BAT0/capacity",
@@ -370,10 +357,7 @@ static void refresh_sys_info(bool force) {
     };
     for (int i = 0; bat_paths[i]; i++) {
         char buf[32];
-        if (read_line_file(bat_paths[i], buf, sizeof(buf))) {
-            g_bat_pct = atoi(buf);
-            break;
-        }
+        if (read_line_file(bat_paths[i], buf, sizeof(buf))) { g_bat_pct = atoi(buf); break; }
     }
     const char *ac_paths[] = {
         "/sys/class/power_supply/ACAD/online",
@@ -384,13 +368,9 @@ static void refresh_sys_info(bool force) {
     };
     for (int i = 0; ac_paths[i]; i++) {
         char buf[32];
-        if (read_line_file(ac_paths[i], buf, sizeof(buf))) {
-            g_ac_online = (atoi(buf) != 0);
-            break;
-        }
+        if (read_line_file(ac_paths[i], buf, sizeof(buf))) { g_ac_online = (atoi(buf) != 0); break; }
     }
 
-    /* CPU temp (prefer k10temp/coretemp, fallback acpitz) */
     g_temp_c = -1;
     for (int i = 0; i < 16; i++) {
         char np[96], tp[96], name[64], val[32];
@@ -399,17 +379,12 @@ static void refresh_sys_info(bool force) {
         if (!read_line_file(np, name, sizeof(name)) || !read_line_file(tp, val, sizeof(val)))
             continue;
         int tc = (int)(strtol(val, NULL, 10) / 1000);
-        if (!strcmp(name, "k10temp") || !strcmp(name, "coretemp")) {
-            g_temp_c = tc;
-            break;
-        }
-        if (g_temp_c < 0 && !strcmp(name, "acpitz"))
-            g_temp_c = tc;
+        if (!strcmp(name, "k10temp") || !strcmp(name, "coretemp")) { g_temp_c = tc; break; }
+        if (g_temp_c < 0 && !strcmp(name, "acpitz")) g_temp_c = tc;
     }
 
-    /* Wi-Fi / network online check via /proc/net/wireless + /sys/class/net */
     g_wifi_on = false;
-    f = fopen("/proc/net/wireless", "r");
+    FILE *f = fopen("/proc/net/wireless", "r");
     if (f) {
         char line[256];
         int ln = 0;
@@ -420,10 +395,134 @@ static void refresh_sys_info(bool force) {
         fclose(f);
     }
 
-    /* Media (only polled once on lock start or while controller is visible) */
-    if (force) {
-        refresh_media();
+    if (force) refresh_media();
+}
+
+/* Smooth transition updaters */
+static void update_anims(double now) {
+    /* Top-capsule morph */
+    double mt = g_media_want ? 1.0 : 0.0;
+    if (g_media_anim_ts < 0.0) {
+        g_media_anim = mt;
+    } else {
+        double dur = g_media_want ? 0.22 : 0.17;
+        double dt = now - g_media_anim_ts;
+        if (dt >= dur) { g_media_anim = mt; g_media_anim_ts = -100.0; }
+        else g_media_anim = g_media_anim_from + (mt - g_media_anim_from) * ease_out_cubic(dt / dur);
     }
+
+    /* Error palette transition */
+    double et = g_wrong ? 1.0 : 0.0;
+    if (g_err_ts < 0.0) {
+        g_err_anim = et;
+    } else {
+        double dur = g_wrong ? 0.14 : 0.34;
+        double dt = now - g_err_ts;
+        if (dt >= dur) { g_err_anim = et; g_err_ts = -100.0; }
+        else g_err_anim = g_err_from + (et - g_err_from) * ease_out_cubic(dt / dur);
+    }
+
+    /* Focus glow transition */
+    double ft = g_focus_want ? 1.0 : 0.0;
+    if (g_focus_ts < 0.0) {
+        g_focus_anim = ft;
+    } else {
+        double dur = g_focus_want ? 0.18 : 0.22;
+        double dt = now - g_focus_ts;
+        if (dt >= dur) { g_focus_anim = ft; g_focus_ts = -100.0; }
+        else g_focus_anim = g_focus_from + (ft - g_focus_from) * ease_out_cubic(dt / dur);
+    }
+
+    /* Gentle interaction-driven orbital glide (0% CPU when resting) */
+    if (g_orbit_ts < 0.0) {
+        g_orbit_phase = g_orbit_target;
+    } else {
+        double dt = now - g_orbit_ts;
+        if (dt >= 0.65) { g_orbit_phase = g_orbit_target; g_orbit_ts = -100.0; }
+        else g_orbit_phase = g_orbit_from + (g_orbit_target - g_orbit_from) * ease_out_cubic(dt / 0.65);
+    }
+}
+
+static void nudge_orbit(double delta) {
+    double now = now_sec();
+    update_anims(now);
+    g_orbit_from = g_orbit_phase;
+    g_orbit_target += delta;
+    g_orbit_ts = now;
+}
+
+static void set_media_want(bool want) {
+    if (want == g_media_want) return;
+    double now = now_sec();
+    update_anims(now);
+    g_media_want = want;
+    g_media_anim_from = g_media_anim;
+    g_media_anim_ts = now;
+    if (want) refresh_media();
+    nudge_orbit(want ? 0.14 : -0.06);
+    g_dirty = true;
+}
+
+static void set_err_state(bool on) {
+    if (on == g_wrong && g_err_ts < 0.0) return;
+    double now = now_sec();
+    update_anims(now);
+    g_wrong = on;
+    g_err_from = g_err_anim;
+    g_err_ts = now;
+    if (on) {
+        g_wrong_ts = now;
+        g_shake_ts = now;
+        nudge_orbit(-0.18);
+    }
+    g_dirty = true;
+}
+
+static void sync_focus_state(void) {
+    bool want = (g_pw_len > 0 && !g_wrong);
+    if (want == g_focus_want) return;
+    double now = now_sec();
+    update_anims(now);
+    g_focus_want = want;
+    g_focus_from = g_focus_anim;
+    g_focus_ts = now;
+    g_dirty = true;
+}
+
+static bool anim_active(double now) {
+    if (g_unlocking) return true;
+    if (now - g_start_ts < 0.40) return true;
+    if (g_shake_ts > 0.0 && now - g_shake_ts < 0.48) return true;
+    if (g_media_anim_ts >= 0.0 || g_err_ts >= 0.0 || g_focus_ts >= 0.0 || g_orbit_ts >= 0.0) return true;
+    if (g_pw_len > 0) return true; /* smooth caret breathing + bullet pop-in */
+    for (int i = 0; i < MAX_SHOW_DOTS; i++)
+        if (g_bullet_ts[i] > 0.0 && now - g_bullet_ts[i] < 0.24) return true;
+    return false;
+}
+
+static void cap_rect(double cx, double *ox, double *oy, double *ow, double *oh) {
+    *ow = CAP_W_CLOSED + (CAP_W_OPEN - CAP_W_CLOSED) * g_media_anim;
+    *oh = CAP_H_CLOSED + (CAP_H_OPEN - CAP_H_CLOSED) * g_media_anim;
+    *ox = cx - *ow * 0.5;
+    *oy = CAP_Y;
+}
+
+static int media_hit_button(double vx, double vy, double vw) {
+    double cx = vw * 0.5;
+    double ox, oy, ow, oh;
+    cap_rect(cx, &ox, &oy, &ow, &oh);
+    double body_y = oy + 35.0;
+    double body_h = oh - 35.0;
+    double mbcy = body_y + body_h * 0.5;
+    if (vy < oy + 34.0 || vy > oy + oh) return -1;
+    double px_next = ox + ow - 28.0;
+    double px_play = ox + ow - 60.0;
+    double px_prev = ox + ow - 92.0;
+    if (fabs(vy - mbcy) > 22.0) return -1;
+    if (fabs(vx - px_prev) <= 15.0) return 0;
+    if (fabs(vx - px_play) <= 16.5) return 1;
+    if (fabs(vx - px_next) <= 15.0) return 2;
+    return -1;
 }
 
 /* Wallpaper blur (3-pass separable box blur at half resolution) */
@@ -568,11 +667,15 @@ static void draw_text_c(cairo_t *cr, const char *txt, const char *fam,
     g_object_unref(l);
 }
 
-static void draw_text_l(cairo_t *cr, const char *txt, const char *fam,
-                        PangoWeight wt, PangoStyle st, double sz,
-                        int ls, double x, double cy, Color c) {
+static void draw_text_l_ellip(cairo_t *cr, const char *txt, const char *fam,
+                              PangoWeight wt, PangoStyle st, double sz,
+                              int ls, double x, double cy, double max_w, Color c) {
+    PangoLayout *l = mk_layout(cr, txt, fam, wt, st, sz, ls, NULL, NULL);
+    pango_layout_set_single_paragraph_mode(l, TRUE);
+    pango_layout_set_width(l, (int)(max_w * PANGO_SCALE));
+    pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
     int pw = 0, ph = 0;
-    PangoLayout *l = mk_layout(cr, txt, fam, wt, st, sz, ls, &pw, &ph);
+    pango_layout_get_pixel_size(l, &pw, &ph);
     cairo_move_to(cr, x, cy - ph * 0.5);
     set_c(cr, c);
     pango_cairo_show_layout(cr, l);
@@ -597,6 +700,84 @@ static void draw_diamond(cairo_t *cr, double cx, double cy, double r, Color fill
     rounded_rect(cr, -r, -r, r * 2.0, r * 2.0, r * 0.26);
     set_c(cr, fill);
     cairo_fill(cr);
+    cairo_restore(cr);
+}
+
+static void draw_orbit_rings(cairo_t *cr, double cx, double cy, double r_main,
+                             double phase, double err_t, double a) {
+    Color base = mix_col(g_theme.fg, g_theme.err, err_t);
+    Color sat  = mix_col(g_theme.accent, g_theme.err, err_t);
+
+    cairo_save(cr);
+    cairo_new_path(cr);
+    cairo_arc(cr, cx, cy, r_main, 0, 2.0 * M_PI);
+    set_c(cr, with_a(sat, 0.05 * a));
+    cairo_set_line_width(cr, 7.0);
+    cairo_stroke(cr);
+
+    cairo_new_path(cr);
+    cairo_arc(cr, cx, cy, r_main, 0, 2.0 * M_PI);
+    set_c(cr, with_a(base, (0.14 + 0.10 * err_t) * a));
+    cairo_set_line_width(cr, 1.05);
+    cairo_stroke(cr);
+
+    /* Subtle tilted elliptical secondary orbit */
+    cairo_save(cr);
+    cairo_translate(cr, cx, cy);
+    cairo_rotate(cr, -0.21);
+    cairo_scale(cr, 1.0, 0.50);
+    cairo_new_path(cr);
+    cairo_arc(cr, 0, 0, r_main * 1.12, 0, 2.0 * M_PI);
+    set_c(cr, with_a(base, 0.08 * a));
+    cairo_set_line_width(cr, 0.9);
+    cairo_stroke(cr);
+    double ang2 = phase * 0.65 + 2.35;
+    double sx2 = cos(ang2) * r_main * 1.12;
+    double sy2 = sin(ang2) * r_main * 1.12;
+    cairo_restore(cr);
+
+    double cs = cos(-0.21), sn = sin(-0.21);
+    double ex = cx + (sx2 * cs - (sy2 * 0.50) * sn);
+    double ey = cy + (sx2 * sn + (sy2 * 0.50) * cs);
+    cairo_new_path(cr);
+    cairo_arc(cr, ex, ey, 6.0, 0, 2.0 * M_PI);
+    set_c(cr, with_a(sat, 0.14 * a));
+    cairo_fill(cr);
+    cairo_new_path(cr);
+    cairo_arc(cr, ex, ey, 2.4, 0, 2.0 * M_PI);
+    set_c(cr, with_a(base, 0.72 * a));
+    cairo_fill(cr);
+
+    /* Primary diamond satellite + soft halo + trailing arc */
+    double ang1 = phase - 0.85;
+    double sx1 = cx + cos(ang1) * r_main;
+    double sy1 = cy + sin(ang1) * r_main;
+    cairo_new_path(cr);
+    cairo_arc(cr, sx1, sy1, 10.5, 0, 2.0 * M_PI);
+    set_c(cr, with_a(sat, 0.16 * a));
+    cairo_fill(cr);
+    draw_diamond(cr, sx1, sy1, 3.6, with_a(sat, 0.92 * a));
+
+    cairo_new_path(cr);
+    cairo_arc(cr, cx, cy, r_main, ang1 - 0.55, ang1);
+    set_c(cr, with_a(sat, (0.36 + 0.16 * err_t) * a));
+    cairo_set_line_width(cr, 1.35);
+    cairo_stroke(cr);
+
+    /* Opposite dot satellite */
+    double ang3 = phase + M_PI - 0.85;
+    cairo_new_path(cr);
+    cairo_arc(cr, cx + cos(ang3) * r_main, cy + sin(ang3) * r_main, 2.1, 0, 2.0 * M_PI);
+    set_c(cr, with_a(base, 0.42 * a));
+    cairo_fill(cr);
+
+    /* Inner hairline ring */
+    cairo_new_path(cr);
+    cairo_arc(cr, cx, cy, r_main - 26.0, 0, 2.0 * M_PI);
+    set_c(cr, with_a(base, 0.055 * a));
+    cairo_set_line_width(cr, 0.8);
+    cairo_stroke(cr);
+
     cairo_restore(cr);
 }
 
@@ -644,13 +825,6 @@ static ShmBuf *acquire_buf(OutputLock *ol) {
     return b;
 }
 
-static bool anim_active(double now) {
-    if (now - g_start_ts < 0.28) return true;
-    if (g_shake_ts > 0.0 && now - g_shake_ts < 0.42) return true;
-    if (g_media_anim_ts >= 0.0) return true;
-    return false;
-}
-
 static void on_frame_done(void *data, struct wl_callback *cb, uint32_t t) {
     (void)t;
     OutputLock *ol = data;
@@ -673,24 +847,20 @@ static void render_output(OutputLock *ol, bool need_anim) {
     }
 
     double now = now_sec();
-    double fade = (now - g_start_ts) / 0.24;
-    if (fade < 0.0) fade = 0.0;
-    if (fade > 1.0) fade = 1.0;
-    double fi = 1.0 - fade;
-    double ui_a = 1.0 - fi * fi * fi;
+    update_anims(now);
 
+    double in_e = ease_out_cubic((now - g_start_ts) / 0.38);
+    double out_e = g_unlocking ? ease_in_out_cubic((now - g_unlock_ts) / 0.26) : 0.0;
+    double ui_a = in_e * (1.0 - out_e);
+    double ui_scale = (0.965 + 0.035 * in_e) * (1.0 + 0.030 * out_e);
+    double ring_scale = (0.945 + 0.055 * in_e) * (1.0 + 0.045 * out_e);
+
+    /* Damped natural horizontal shake on wrong password */
     double shake_x = 0.0;
     if (g_shake_ts > 0.0) {
         double dt = now - g_shake_ts;
-        if (dt >= 0.0 && dt < 0.40) {
-            double env = (1.0 - dt / 0.40);
-            shake_x = sin(dt * 52.0) * 10.0 * env * env;
-        }
-    }
-
-    if (g_wrong && (now - g_wrong_ts) >= 2.6) {
-        g_wrong = false;
-        g_wrong_dots = 0;
+        if (dt >= 0.0 && dt < 0.46)
+            shake_x = sin(dt * 44.0) * 10.5 * exp(-dt * 6.5);
     }
 
     cairo_surface_t *cs = cairo_image_surface_create_for_data(
@@ -700,8 +870,8 @@ static void render_output(OutputLock *ol, bool need_anim) {
     int W = ol->w, H = ol->h;
     double sc = lock_scale(W, H);
     double vw = W / sc, vh = H / sc;
-    update_media_anim(now);
 
+    /* Solid dark base + blurred wallpaper fading smoothly in/out */
     set_c(cr, g_theme.bg);
     cairo_paint(cr);
     if (ol->wp_surf) {
@@ -715,10 +885,10 @@ static void render_output(OutputLock *ol, bool need_anim) {
     }
 
     cairo_pattern_t *vig = cairo_pattern_create_radial(
-        W * 0.5, H * 0.46, H * 0.14, W * 0.5, H * 0.5, W * 0.68);
-    cairo_pattern_add_color_stop_rgba(vig, 0.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.24);
-    cairo_pattern_add_color_stop_rgba(vig, 0.62, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.56);
-    cairo_pattern_add_color_stop_rgba(vig, 1.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.86);
+        W * 0.5, H * 0.5, H * 0.14, W * 0.5, H * 0.5, W * 0.68);
+    cairo_pattern_add_color_stop_rgba(vig, 0.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.24 * ui_a);
+    cairo_pattern_add_color_stop_rgba(vig, 0.62, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.56 * ui_a);
+    cairo_pattern_add_color_stop_rgba(vig, 1.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.86 * ui_a);
     cairo_set_source(cr, vig);
     cairo_paint(cr);
     cairo_pattern_destroy(vig);
@@ -726,6 +896,7 @@ static void render_output(OutputLock *ol, bool need_anim) {
     cairo_save(cr);
     cairo_scale(cr, sc, sc);
     double cx = vw * 0.5;
+    double cy = vh * 0.5;
 
     time_t tt = time(NULL);
     struct tm *tm = localtime(&tt);
@@ -738,227 +909,244 @@ static void render_output(OutputLock *ol, bool need_anim) {
             if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 32);
     }
 
-    /* Top floating status capsule */
-    {
-        char bat_s[32] = "", tmp_s[32] = "";
-        if (g_bat_pct >= 0)
-            snprintf(bat_s, sizeof(bat_s), "%s  %d%%", g_ac_online ? "\uf0e7" : "\uf241", g_bat_pct);
-        else
-            snprintf(bat_s, sizeof(bat_s), "\uf0e7  AC");
-        if (g_temp_c >= 0)
-            snprintf(tmp_s, sizeof(tmp_s), "%d\u00b0C", g_temp_c);
-        else
-            snprintf(tmp_s, sizeof(tmp_s), "--\u00b0C");
+    /* Orbit ring centered precisely at (cx, cy) */
+    draw_orbit_rings(cr, cx, cy, ORBIT_R_MAIN * ring_scale, g_orbit_phase, g_err_anim, ui_a);
 
-        double cap_w = 290.0, cap_h = 34.0;
-        double cap_x = cx - cap_w * 0.5, cap_y = 22.0;
-        rounded_rect(cr, cap_x, cap_y, cap_w, cap_h, 8.0);
-        set_c(cr, with_a(g_theme.bg, 0.86 * ui_a));
-        cairo_fill_preserve(cr);
-        set_c(cr, with_a(g_theme.fg, 0.16 * ui_a));
-        cairo_set_line_width(cr, 1.15);
-        cairo_stroke(cr);
+    /* Centerpiece stack (flat shadowless clock, balanced symmetrically inside orbit) */
+    cairo_save(cr);
+    cairo_translate(cr, cx, cy);
+    cairo_scale(cr, ui_scale, ui_scale);
+    cairo_translate(cr, -cx, -cy);
 
-        double cy = cap_y + cap_h * 0.5;
-        draw_text_c(cr, g_host, g_theme.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                    11.8, 1200, cap_x + 36.0, cy, with_a(g_theme.fg, 0.90 * ui_a));
-        set_c(cr, with_a(g_theme.fg, 0.25 * ui_a));
-        cairo_rectangle(cr, cap_x + 68.0, cy - 6.0, 1.0, 12.0);
-        cairo_fill(cr);
+    double clock_cy = cy - 114.0;
+    double date_y   = cy - 22.0;
+    double div_y    = cy + 12.0;
+    double user_y   = cy + 70.0;
+    double box_y    = cy + 102.0;
 
-        draw_text_c(cr, g_wifi_on ? "\U000f0928" : "\U000f092f", g_theme.font_main,
-                    PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 13.2, 0,
-                    cap_x + 92.0, cy, with_a(g_theme.fg, (g_wifi_on ? 0.84 : 0.40) * ui_a));
-        draw_text_c(cr, tmp_s, g_theme.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                    11.5, 0, cap_x + 138.0, cy, with_a(g_theme.fg, 0.74 * ui_a));
-        set_c(cr, with_a(g_theme.fg, 0.25 * ui_a));
-        cairo_rectangle(cr, cap_x + 170.0, cy - 6.0, 1.0, 12.0);
-        cairo_fill(cr);
-
-        draw_text_c(cr, bat_s, g_theme.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                    11.8, 0, cap_x + 216.0, cy, with_a(g_theme.fg, 0.90 * ui_a));
-        draw_text_c(cr, "\uf023", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                    11.5, 0, cap_x + 266.0, cy, with_a(g_theme.accent, 0.92 * ui_a));
-    }
-
-    /* Editorial italic clock + date + diamond divider */
-    double clock_cy = vh * 0.39;
-    draw_text_c(cr, clock_s, g_theme.font_serif, PANGO_WEIGHT_NORMAL, PANGO_STYLE_ITALIC,
-                148.0, 2000, cx + 2.0, clock_cy + 5.0, with_a(g_theme.bg, 0.55 * ui_a));
     draw_text_c(cr, clock_s, g_theme.font_serif, PANGO_WEIGHT_NORMAL, PANGO_STYLE_ITALIC,
                 148.0, 2000, cx, clock_cy, with_a(g_theme.fg, 0.96 * ui_a));
-
-    double date_y = clock_cy + 94.0;
     draw_text_c(cr, date_s, g_theme.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
                 13.0, 3200, cx, date_y, with_a(g_theme.fg, 0.64 * ui_a));
 
-    double div_y = date_y + 34.0;
     set_c(cr, with_a(g_theme.fg, 0.16 * ui_a));
     cairo_rectangle(cr, cx - 110.0, div_y, 94.0, 1.0);
     cairo_rectangle(cr, cx + 16.0, div_y, 94.0, 1.0);
     cairo_fill(cr);
-    draw_diamond(cr, cx, div_y + 0.5, 4.2, with_a(g_theme.accent, 0.88 * ui_a));
+    draw_diamond(cr, cx, div_y + 0.5, 4.2, with_a(mix_col(g_theme.accent, g_theme.err, g_err_anim), 0.88 * ui_a));
 
-    /* Username + Password capsule */
-    double user_y = div_y + 62.0;
     draw_text_c(cr, g_user, g_theme.font_serif, PANGO_WEIGHT_NORMAL, PANGO_STYLE_ITALIC,
                 21.0, 800, cx, user_y, with_a(g_theme.fg, 0.88 * ui_a));
 
-    int state = g_wrong ? 2 : (g_pw_len > 0 ? 1 : 0);
+    /* Password capsule with smooth focus/error glow and spring bullet pop-in */
     double box_w = 340.0, box_h = 52.0;
     double box_x = cx - box_w * 0.5 + shake_x;
-    double box_y = user_y + 34.0;
-
-    if (state == 1 || state == 2) {
-        Color gc = (state == 2) ? g_theme.err : g_theme.accent;
-        rounded_rect(cr, box_x - 3.0, box_y - 3.0, box_w + 6.0, box_h + 6.0, 12.5);
-        set_c(cr, with_a(gc, (state == 2 ? 0.18 : 0.10) * ui_a));
+    double glow_a = fmax(0.10 * g_focus_anim, 0.18 * g_err_anim);
+    if (glow_a > 0.005) {
+        Color gc = mix_col(g_theme.accent, g_theme.err, g_err_anim);
+        rounded_rect(cr, box_x - 3.5, box_y - 3.5, box_w + 7.0, box_h + 7.0, 13.0);
+        set_c(cr, with_a(gc, glow_a * ui_a));
         cairo_fill(cr);
     }
 
     rounded_rect(cr, box_x, box_y, box_w, box_h, 10.0);
     set_c(cr, with_a(g_theme.bg, 0.88 * ui_a));
     cairo_fill_preserve(cr);
-    Color bcol = (state == 2) ? with_a(g_theme.err, 0.88 * ui_a)
-               : (state == 1) ? with_a(g_theme.fg, 0.42 * ui_a)
-               :                with_a(g_theme.fg, 0.18 * ui_a);
+    Color bcol = mix_col(
+        mix_col(with_a(g_theme.fg, 0.18), with_a(g_theme.fg, 0.42), g_focus_anim),
+        with_a(g_theme.err, 0.88),
+        g_err_anim
+    );
+    bcol.a *= ui_a;
     set_c(cr, bcol);
-    cairo_set_line_width(cr, (state == 0) ? 1.15 : 1.45);
+    cairo_set_line_width(cr, 1.15 + 0.30 * fmax(g_focus_anim, g_err_anim));
     cairo_stroke(cr);
 
     double bcy = box_y + box_h * 0.5;
+    Color lock_ic = mix_col(mix_col(g_theme.accent, g_theme.fg, g_focus_anim), g_theme.err, g_err_anim);
     draw_text_c(cr, "\uf023", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                13.5, 0, box_x + 28.0, bcy,
-                with_a(state == 2 ? g_theme.err : (state == 1 ? g_theme.fg : g_theme.accent), 0.85 * ui_a));
+                13.5, 0, box_x + 28.0, bcy, with_a(lock_ic, 0.85 * ui_a));
 
-    if (state == 0) {
+    bool show_err_dots = (g_wrong || g_err_anim > 0.05) && g_pw_len == 0 && g_wrong_dots > 0;
+    if (g_pw_len == 0 && !show_err_dots) {
         draw_text_c(cr, "Enter password", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
                     12.5, 600, cx, bcy, with_a(g_theme.fg, 0.38 * ui_a));
-    } else {
-        /* Count UTF-8 codepoints (cap visually at 10 diamonds so box never overflows) */
-        int n = 0;
-        if (state == 2) {
-            n = g_wrong_dots;
-        } else {
-            for (size_t i = 0; i < g_pw_len; i++)
-                if ((g_pw[i] & 0xC0) != 0x80) n++;
-        }
-        int show = n > 10 ? 10 : n;
+    } else if (show_err_dots) {
+        int show = g_wrong_dots > MAX_SHOW_DOTS ? MAX_SHOW_DOTS : g_wrong_dots;
         double gap = 22.0;
-        if (state == 1) {
-            double sx = cx + shake_x - (show - 1) * gap * 0.5 - 4.0;
-            for (int i = 0; i < show; i++)
-                draw_diamond(cr, sx + i * gap, bcy, 4.4, with_a(g_theme.fg, 0.94 * ui_a));
-            if (g_caret_on) {
-                set_c(cr, with_a(g_theme.accent, 0.82 * ui_a));
-                cairo_rectangle(cr, sx + show * gap - 6.0, bcy - 9.0, 1.4, 18.0);
-                cairo_fill(cr);
-            }
-        } else {
-            double sx = cx + shake_x - (show > 0 ? (show - 1) * gap * 0.5 : 0.0);
-            for (int i = 0; i < show; i++)
-                draw_diamond(cr, sx + i * gap, bcy, 4.4, with_a(g_theme.err, 0.90 * ui_a));
+        double sx = cx + shake_x - (show - 1) * gap * 0.5;
+        for (int i = 0; i < show; i++)
+            draw_diamond(cr, sx + i * gap, bcy, 4.4, with_a(g_theme.err, 0.90 * g_err_anim * ui_a));
+    } else {
+        int n = count_utf8_cp(g_pw, g_pw_len);
+        int show = n > MAX_SHOW_DOTS ? MAX_SHOW_DOTS : n;
+        double gap = 22.0;
+        double sx = cx + shake_x - (show - 1) * gap * 0.5 - 4.0;
+        for (int i = 0; i < show; i++) {
+            double p = spring_pop(now - g_bullet_ts[i]);
+            draw_diamond(cr, sx + i * gap, bcy, 4.4 * p, with_a(g_theme.fg, 0.94 * ui_a));
         }
+        /* Smooth breathing caret */
+        double ca = 0.22 + 0.66 * (0.5 + 0.5 * cos((now - g_caret_t0) * 5.6));
+        set_c(cr, with_a(g_theme.accent, ca * ui_a));
+        cairo_rectangle(cr, sx + show * gap - 6.0, bcy - 9.0, 1.4, 18.0);
+        cairo_fill(cr);
     }
 
+    Color arr_ic = mix_col(g_theme.fg, g_theme.err, g_err_anim);
     draw_text_c(cr, "\uf061", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
                 12.5, 0, box_x + box_w - 26.0, bcy,
-                with_a(state == 2 ? g_theme.err : g_theme.fg, (state == 1 ? 0.78 : 0.32) * ui_a));
+                with_a(arr_ic, (g_pw_len > 0 ? 0.78 : 0.32) * ui_a));
 
-    if (g_wrong) {
+    if (g_err_anim > 0.02) {
         draw_text_c(cr, "Incorrect password", g_theme.font_main,
                     PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 11.4, 600,
-                    cx, box_y + box_h + 24.0, with_a(g_theme.err, 0.94 * ui_a));
+                    cx, box_y + box_h + 24.0, with_a(g_theme.err, 0.94 * g_err_anim * ui_a));
     } else if (g_caps) {
         draw_text_c(cr, "Caps Lock is on", g_theme.font_main,
                     PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL, 10.8, 600,
                     cx, box_y + box_h + 24.0, with_a(g_theme.accent, 0.82 * ui_a));
-    } else if (state == 0) {
+    } else if (g_pw_len == 0) {
         draw_text_c(cr, "press any key to unlock", g_theme.font_main,
                     PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 10.6, 800,
                     cx, box_y + box_h + 24.0, with_a(g_theme.fg, 0.44 * ui_a));
     }
+    cairo_restore(cr);
 
-    /* Bottom-left music controller card (Super+N or hover) */
-    if (g_media_anim > 0.01) {
-        double ma = g_media_anim * ui_a;
-        double mx, my, mw, mh;
-        media_card_rect(vh, &mx, &my, &mw, &mh);
-        my += (1.0 - g_media_anim) * 10.0;
+    /* Top floating status capsule — C2 downward morphing Music Controller (Super+N or hover) */
+    {
+        char bat_s[32], tmp_s[32];
+        if (g_bat_pct >= 0) snprintf(bat_s, sizeof(bat_s), "%s  %d%%", g_ac_online ? "\uf0e7" : "\uf241", g_bat_pct);
+        else snprintf(bat_s, sizeof(bat_s), "\uf0e7  AC");
+        if (g_temp_c >= 0) snprintf(tmp_s, sizeof(tmp_s), "%d\u00b0C", g_temp_c);
+        else snprintf(tmp_s, sizeof(tmp_s), "--\u00b0C");
 
-        rounded_rect(cr, mx, my, mw, mh, 10.0);
-        set_c(cr, with_a(g_theme.bg, 0.90 * ma));
+        double cap_x, cap_y, cap_w, cap_h;
+        cap_rect(cx, &cap_x, &cap_y, &cap_w, &cap_h);
+        double ma = g_media_anim;
+
+        rounded_rect(cr, cap_x, cap_y, cap_w, cap_h, 8.0 + 1.0 * ma);
+        set_c(cr, with_a(g_theme.bg, (0.86 + 0.08 * ma) * ui_a));
         cairo_fill_preserve(cr);
-        set_c(cr, with_a(g_theme.fg, 0.16 * ma));
-        cairo_set_line_width(cr, 1.05);
+        set_c(cr, with_a(g_theme.fg, (0.16 + 0.06 * ma) * ui_a));
+        cairo_set_line_width(cr, 1.15);
         cairo_stroke(cr);
 
-        double box_s = 46.0;
-        double ix = mx + 14.0, iy = my + (mh - box_s) * 0.5;
-        rounded_rect(cr, ix, iy, box_s, box_s, 7.0);
-        set_c(cr, with_a(g_theme.fg, 0.14 * ma));
-        cairo_set_line_width(cr, 0.9);
-        cairo_stroke(cr);
-        draw_text_c(cr, "\U000f0387", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                    16.0, 0, ix + box_s * 0.5, iy + box_s * 0.5,
-                    with_a(g_media_active ? g_theme.accent : g_theme.fg, (g_media_active ? 0.95 : 0.48) * ma));
-
-        char m_art[64], m_ttl[64], m_sub[96];
-        if (g_media_active && g_media_artist[0]) utf8_trunc(g_media_artist, m_art, sizeof(m_art), 19);
-        else snprintf(m_art, sizeof(m_art), "No Media");
-        if (g_media_active && g_media_title[0]) {
-            utf8_trunc(g_media_title, m_ttl, sizeof(m_ttl), 20);
-            snprintf(m_sub, sizeof(m_sub), "%s \u00b7 %s", m_ttl, g_media_playing ? "Playing" : "Paused");
-        } else {
-            snprintf(m_sub, sizeof(m_sub), "Idle");
-        }
-        double tx = ix + box_s + 12.0;
-        draw_text_l(cr, m_art, g_theme.font_serif, PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC,
-                    14.5, 200, tx, my + mh * 0.5 - 9.0, with_a(g_theme.fg, (g_media_active ? 0.96 : 0.68) * ma));
-        draw_text_l(cr, m_sub, g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                    10.2, 150, tx, my + mh * 0.5 + 10.5, with_a(g_theme.fg, 0.62 * ma));
-
-        double bcy = my + mh * 0.5;
-        double px_prev = mx + mw - 86.0;
-        double px_play = mx + mw - 54.0;
-        double px_next = mx + mw - 22.0;
-
-        if (g_media_btn_hover == 0) {
-            cairo_new_path(cr);
-            cairo_arc(cr, px_prev, bcy, 12.5, 0, 2.0 * M_PI);
-            set_c(cr, with_a(g_theme.fg, 0.12 * ma));
-            cairo_fill(cr);
-        }
-        draw_text_c(cr, "\uf048", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                    11.5, 0, px_prev, bcy, with_a(g_theme.fg, (g_media_btn_hover == 0 ? 0.98 : 0.78) * ma));
-
-        cairo_new_path(cr);
-        cairo_arc(cr, px_play, bcy, g_media_btn_hover == 1 ? 14.5 : 13.5, 0, 2.0 * M_PI);
-        set_c(cr, with_a(g_theme.accent, (g_media_btn_hover == 1 ? 1.0 : 0.92) * ma));
+        double row_x = cx - CAP_W_CLOSED * 0.5;
+        double tcy = cap_y + 17.0;
+        draw_text_c(cr, g_host, g_theme.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
+                    11.8, 1200, row_x + 36.0, tcy, with_a(g_theme.fg, 0.90 * ui_a));
+        set_c(cr, with_a(g_theme.fg, 0.25 * ui_a));
+        cairo_rectangle(cr, row_x + 68.0, tcy - 6.0, 1.0, 12.0);
         cairo_fill(cr);
-        draw_text_c(cr, g_media_playing ? "\uf04c" : "\uf04b", g_theme.font_main,
-                    PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL, 10.5, 0,
-                    g_media_playing ? px_play : px_play + 0.8, bcy, with_a(g_theme.bg, ma));
 
-        if (g_media_btn_hover == 2) {
-            cairo_new_path(cr);
-            cairo_arc(cr, px_next, bcy, 12.5, 0, 2.0 * M_PI);
-            set_c(cr, with_a(g_theme.fg, 0.12 * ma));
-            cairo_fill(cr);
+        draw_text_c(cr, g_wifi_on ? "\U000f0928" : "\U000f092f", g_theme.font_main,
+                    PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 13.2, 0,
+                    row_x + 92.0, tcy, with_a(g_theme.fg, (g_wifi_on ? 0.84 : 0.40) * ui_a));
+        draw_text_c(cr, tmp_s, g_theme.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                    11.5, 0, row_x + 138.0, tcy, with_a(g_theme.fg, 0.74 * ui_a));
+        set_c(cr, with_a(g_theme.fg, 0.25 * ui_a));
+        cairo_rectangle(cr, row_x + 170.0, tcy - 6.0, 1.0, 12.0);
+        cairo_fill(cr);
+
+        draw_text_c(cr, bat_s, g_theme.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                    11.8, 0, row_x + 216.0, tcy, with_a(g_theme.fg, 0.90 * ui_a));
+        draw_text_c(cr, "\uf023", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                    11.5, 0, row_x + 266.0, tcy,
+                    with_a(mix_col(g_theme.accent, g_theme.err, g_err_anim), 0.92 * ui_a));
+
+        if (ma > 0.02) {
+            double body_a = fmax(0.0, (ma - 0.18) / 0.82) * ui_a;
+            if (body_a > 0.01) {
+                cairo_save(cr);
+                rounded_rect(cr, cap_x, cap_y, cap_w, cap_h, 9.0);
+                cairo_clip(cr);
+
+                set_c(cr, with_a(g_theme.fg, 0.12 * body_a));
+                cairo_rectangle(cr, cap_x + 16.0, cap_y + 34.0, cap_w - 32.0, 1.0);
+                cairo_fill(cr);
+
+                double body_y = cap_y + 35.0;
+                double body_h = cap_h - 35.0;
+                double mbcy = body_y + body_h * 0.5;
+                double bs = 44.0;
+                double ix = cap_x + 16.0;
+                double iy = mbcy - bs * 0.5;
+
+                rounded_rect(cr, ix, iy, bs, bs, 7.0);
+                set_c(cr, with_a(g_theme.fg, 0.14 * body_a));
+                cairo_set_line_width(cr, 0.9);
+                cairo_stroke(cr);
+                draw_text_c(cr, "\U000f0387", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                            15.5, 0, ix + bs * 0.5, mbcy,
+                            with_a(g_media_active ? g_theme.accent : g_theme.fg,
+                                   (g_media_active ? 0.95 : 0.48) * body_a));
+
+                double px_next = cap_x + cap_w - 28.0;
+                double px_play = cap_x + cap_w - 60.0;
+                double px_prev = cap_x + cap_w - 92.0;
+
+                double tx = ix + bs + 13.0;
+                double max_tw = (px_prev - 22.0) - tx;
+                if (max_tw > 20.0) {
+                    const char *art = (g_media_active && g_media_artist[0]) ? g_media_artist : "No Media";
+                    char status_s[192];
+                    if (g_media_active && g_media_title[0])
+                        snprintf(status_s, sizeof(status_s), "%s  \u00b7  %s", g_media_title,
+                                 g_media_playing ? "Playing" : "Paused");
+                    else
+                        snprintf(status_s, sizeof(status_s), "Idle");
+
+                    draw_text_l_ellip(cr, art, g_theme.font_serif, PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC,
+                                      14.5, 200, tx, mbcy - 9.5, max_tw,
+                                      with_a(g_theme.fg, (g_media_active ? 0.96 : 0.68) * body_a));
+                    draw_text_l_ellip(cr, status_s, g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                                      10.2, 100, tx, mbcy + 10.0, max_tw,
+                                      with_a(g_theme.fg, 0.62 * body_a));
+                }
+
+                if (g_media_btn_hover == 0) {
+                    cairo_new_path(cr);
+                    cairo_arc(cr, px_prev, mbcy, 12.5, 0, 2.0 * M_PI);
+                    set_c(cr, with_a(g_theme.fg, 0.12 * body_a));
+                    cairo_fill(cr);
+                }
+                draw_text_c(cr, "\uf048", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                            11.5, 0, px_prev, mbcy, with_a(g_theme.fg, (g_media_btn_hover == 0 ? 0.98 : 0.80) * body_a));
+
+                cairo_new_path(cr);
+                cairo_arc(cr, px_play, mbcy, g_media_btn_hover == 1 ? 14.5 : 13.5, 0, 2.0 * M_PI);
+                set_c(cr, with_a(g_theme.accent, (g_media_btn_hover == 1 ? 1.0 : 0.94) * body_a));
+                cairo_fill(cr);
+                draw_text_c(cr, g_media_playing ? "\uf04c" : "\uf04b", g_theme.font_main,
+                            PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL, 10.5, 0,
+                            g_media_playing ? px_play : px_play + 0.8, mbcy, with_a(g_theme.bg, body_a));
+
+                if (g_media_btn_hover == 2) {
+                    cairo_new_path(cr);
+                    cairo_arc(cr, px_next, mbcy, 12.5, 0, 2.0 * M_PI);
+                    set_c(cr, with_a(g_theme.fg, 0.12 * body_a));
+                    cairo_fill(cr);
+                }
+                draw_text_c(cr, "\uf051", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                            11.5, 0, px_next, mbcy, with_a(g_theme.fg, (g_media_btn_hover == 2 ? 0.98 : 0.80) * body_a));
+
+                cairo_restore(cr);
+            }
         }
-        draw_text_c(cr, "\uf051", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                    11.5, 0, px_next, bcy, with_a(g_theme.fg, (g_media_btn_hover == 2 ? 0.98 : 0.78) * ma));
     }
 
-    /* Bottom corners */
-    char med_line[160];
+    /* Bottom-left subtle playing track line (ellipsized safely) */
+    char med_line[256];
     if (g_media[0])
         snprintf(med_line, sizeof(med_line), "%s   %s", g_media_playing ? "\U000f0387" : "\U000f03e4", g_media);
     else
         snprintf(med_line, sizeof(med_line), "\U000f0387   No media playing");
-    double med_a = (g_media_want ? 0.82 : (g_media[0] ? 0.56 : 0.46)) * ui_a;
-    draw_text_l(cr, med_line, g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                11.0, 300, 34.0, vh - 30.0, with_a(g_theme.fg, med_a));
+    draw_text_l_ellip(cr, med_line, g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                      11.0, 300, 34.0, vh - 30.0, vw * 0.48,
+                      with_a(g_theme.fg, (g_media[0] ? 0.56 : 0.46) * ui_a));
+
+    /* Bottom-right hints */
     draw_text_r(cr, "super+n media   \u00b7   enter unlock   \u00b7   esc clear", g_theme.font_main,
                 PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 10.8, 400,
                 vw - 34.0, vh - 30.0, with_a(g_theme.fg, 0.46 * ui_a));
@@ -1018,6 +1206,7 @@ static bool verify_password(void) {
 static void clear_pw(void) {
     wipe_mem(g_pw, sizeof(g_pw));
     g_pw_len = 0;
+    for (int i = 0; i < MAX_SHOW_DOTS; i++) g_bullet_ts[i] = -100.0;
 }
 
 static void pop_utf8(void) {
@@ -1026,6 +1215,8 @@ static void pop_utf8(void) {
         g_pw[g_pw_len] = 0;
         if ((c & 0xC0) != 0x80) break;
     }
+    int n = count_utf8_cp(g_pw, g_pw_len);
+    if (n >= 0 && n < MAX_SHOW_DOTS) g_bullet_ts[n] = -100.0;
 }
 
 /* Wayland keyboard listener */
@@ -1070,14 +1261,13 @@ static void kb_repeat_info(void *data, struct wl_keyboard *kb, int32_t rate, int
 static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time_ms,
                    uint32_t key, uint32_t state) {
     (void)data; (void)kb; (void)serial; (void)time_ms;
-    if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !g_xkb_st) return;
+    if (g_unlocking || state != WL_KEYBOARD_KEY_STATE_PRESSED || !g_xkb_st) return;
 
     uint32_t kc = key + 8;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(g_xkb_st, kc);
-    g_caret_ts = now_sec();
-    g_caret_on = true;
+    g_caret_t0 = now_sec();
 
-    /* Allow ONLY Super+N to toggle the lockscreen music controller; swallow all other Super/Alt chords. */
+    /* Allow ONLY Super+N to toggle the top-bar music controller; swallow all other Super/Alt chords. */
     if (g_super && (sym == XKB_KEY_n || sym == XKB_KEY_N)) {
         g_media_pinned = !g_media_pinned;
         set_media_want(g_media_pinned || g_media_hover);
@@ -1087,15 +1277,17 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
 
     if (sym == XKB_KEY_Escape || (g_ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U || sym == XKB_KEY_c || sym == XKB_KEY_C))) {
         clear_pw();
-        g_wrong = false;
         g_wrong_dots = 0;
+        set_err_state(false);
+        sync_focus_state();
         g_dirty = true;
         return;
     }
     if (sym == XKB_KEY_BackSpace) {
         pop_utf8();
-        g_wrong = false;
         g_wrong_dots = 0;
+        set_err_state(false);
+        sync_focus_state();
         g_dirty = true;
         return;
     }
@@ -1104,18 +1296,17 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
         if (verify_password()) {
             clear_pw();
             g_wrong_dots = 0;
-            g_running = false;
             g_exit_code = 0;
-        } else {
-            int dots = 0;
-            for (size_t i = 0; i < g_pw_len; i++)
-                if ((g_pw[i] & 0xC0) != 0x80) dots++;
-            g_wrong_dots = dots > 10 ? 10 : dots;
-            clear_pw();
-            g_wrong = true;
-            g_shake_ts = now_sec();
-            g_wrong_ts = g_shake_ts;
+            g_unlocking = true;
+            g_unlock_ts = now_sec();
+            nudge_orbit(0.42);
             g_dirty = true;
+        } else {
+            int dots = count_utf8_cp(g_pw, g_pw_len);
+            g_wrong_dots = dots > MAX_SHOW_DOTS ? MAX_SHOW_DOTS : dots;
+            clear_pw();
+            set_err_state(true);
+            sync_focus_state();
         }
         return;
     }
@@ -1125,11 +1316,15 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
     int n = xkb_state_key_get_utf8(g_xkb_st, kc, u8, sizeof(u8));
     if (n > 0 && (unsigned char)u8[0] >= 0x20 && u8[0] != 0x7f) {
         if (g_pw_len + (size_t)n < sizeof(g_pw)) {
+            int prev_cp = count_utf8_cp(g_pw, g_pw_len);
             memcpy(g_pw + g_pw_len, u8, (size_t)n);
             g_pw_len += (size_t)n;
             g_pw[g_pw_len] = 0;
-            g_wrong = false;
+            if (prev_cp < MAX_SHOW_DOTS) g_bullet_ts[prev_cp] = now_sec();
             g_wrong_dots = 0;
+            set_err_state(false);
+            sync_focus_state();
+            nudge_orbit(0.028);
             g_dirty = true;
         }
         wipe_mem(u8, sizeof(u8));
@@ -1145,8 +1340,9 @@ static const struct wl_keyboard_listener g_kb_l = {
     .repeat_info = kb_repeat_info,
 };
 
+/* Wayland pointer listener (hover/click top-capsule music controller) */
 static void update_pointer_hover(void) {
-    if (!g_ptr_inside || g_last_w <= 0 || g_last_h <= 0) {
+    if (g_unlocking || !g_ptr_inside || g_last_w <= 0 || g_last_h <= 0) {
         if (g_media_hover || g_media_btn_hover != -1) {
             g_media_hover = false;
             g_media_btn_hover = -1;
@@ -1156,17 +1352,15 @@ static void update_pointer_hover(void) {
         return;
     }
     double sc = lock_scale(g_last_w, g_last_h);
-    double vh = g_last_h / sc;
+    double vw = g_last_w / sc;
+    double cx = vw * 0.5;
     double vx = g_ptr_x / sc;
     double vy = g_ptr_y / sc;
 
-    double cx, cy, cw, ch;
-    media_card_rect(vh, &cx, &cy, &cw, &ch);
-    bool in_hint = (vx >= 0.0 && vx <= 368.0 && vy >= vh - 68.0 && vy <= vh);
-    bool in_card = (g_media_want || g_media_anim > 0.05) &&
-                   (vx >= cx - 12.0 && vx <= cx + cw + 12.0 && vy >= cy - 12.0 && vy <= vh);
-    bool hover = in_hint || in_card;
-    int btn = (g_media_want || g_media_anim > 0.25) ? media_hit_button(vx, vy, vh) : -1;
+    double ox, oy, ow, oh;
+    cap_rect(cx, &ox, &oy, &ow, &oh);
+    bool hover = (vx >= ox - 10.0 && vx <= ox + ow + 10.0 && vy >= 0.0 && vy <= oy + oh + 10.0);
+    int btn = (g_media_want || g_media_anim > 0.35) ? media_hit_button(vx, vy, vw) : -1;
 
     if (hover != g_media_hover) {
         g_media_hover = hover;
@@ -1202,16 +1396,16 @@ static void ptr_motion(void *data, struct wl_pointer *p, uint32_t time_ms,
 static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time_ms,
                        uint32_t button, uint32_t state) {
     (void)data; (void)p; (void)serial; (void)time_ms;
-    if (state != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) return;
-    if (!(g_media_want || g_media_anim > 0.25)) return;
+    if (g_unlocking || state != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) return;
+    if (!(g_media_want || g_media_anim > 0.35)) return;
     double sc = lock_scale(g_last_w, g_last_h);
-    double vh = g_last_h / sc;
-    int btn = media_hit_button(g_ptr_x / sc, g_ptr_y / sc, vh);
+    int btn = media_hit_button(g_ptr_x / sc, g_ptr_y / sc, g_last_w / sc);
     if (btn == 0) spawn_playerctl("previous");
     else if (btn == 1) spawn_playerctl("play-pause");
     else if (btn == 2) spawn_playerctl("next");
     else return;
     g_media_recheck_ts = now_sec() + 0.14;
+    nudge_orbit(btn == 0 ? -0.09 : 0.09);
     g_dirty = true;
 }
 static void ptr_axis(void *data, struct wl_pointer *p, uint32_t time_ms, uint32_t axis, wl_fixed_t val) {
@@ -1347,6 +1541,7 @@ static const struct wl_registry_listener g_reg_l = {
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     wl_list_init(&g_outputs);
+    for (int i = 0; i < MAX_SHOW_DOTS; i++) g_bullet_ts[i] = -100.0;
 
     struct passwd *pw = getpwuid(getuid());
     if (pw && pw->pw_name && pw->pw_name[0])
@@ -1377,7 +1572,12 @@ int main(void) {
     }
 
     g_start_ts = now_sec();
-    g_caret_ts = g_start_ts;
+    g_caret_t0 = g_start_ts;
+    g_orbit_from = -0.18;
+    g_orbit_phase = -0.18;
+    g_orbit_target = 0.15;
+    g_orbit_ts = g_start_ts;
+
     g_lock = ext_session_lock_manager_v1_lock(g_lock_mgr);
     ext_session_lock_v1_add_listener(g_lock, &g_lock_l, NULL);
 
@@ -1391,15 +1591,12 @@ int main(void) {
     int wfd = wl_display_get_fd(g_dpy);
     while (g_running) {
         double now = now_sec();
-        if (g_pw_len > 0 && now - g_caret_ts >= 0.53) {
-            g_caret_ts = now;
-            g_caret_on = !g_caret_on;
-            g_dirty = true;
+        if (g_unlocking && now - g_unlock_ts >= 0.26) {
+            g_running = false;
+            break;
         }
         if (g_wrong && now - g_wrong_ts >= 2.6) {
-            g_wrong = false;
-            g_wrong_dots = 0;
-            g_dirty = true;
+            set_err_state(false);
         }
         if (g_media_recheck_ts > 0.0 && now >= g_media_recheck_ts) {
             g_media_recheck_ts = -100.0;
@@ -1424,9 +1621,6 @@ int main(void) {
         int poll_ms = 5000;
         if (anim_active(now)) {
             poll_ms = 12;
-        } else if (g_pw_len > 0) {
-            double rem = 0.53 - (now - g_caret_ts);
-            poll_ms = rem > 0.01 ? (int)(rem * 1000.0) + 5 : 15;
         } else if (g_wrong) {
             double rem = 2.6 - (now - g_wrong_ts);
             poll_ms = rem > 0.01 ? (int)(rem * 1000.0) + 10 : 20;
