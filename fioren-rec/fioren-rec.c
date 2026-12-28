@@ -24,9 +24,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
-#include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
-#include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
 
 #include <pipewire/pipewire.h>
@@ -242,22 +240,63 @@ static bool shm_slot_ensure(ShmSlot *s, struct wl_shm *shm, uint32_t fmt, uint32
     return true;
 }
 
-static enum AVPixelFormat wl_fmt_to_av(uint32_t fmt) {
+static bool wl_fmt_rgb_offsets(uint32_t fmt, int *ro, int *go, int *bo) {
     switch (fmt) {
         case WL_SHM_FORMAT_XRGB8888:
         case WL_SHM_FORMAT_ARGB8888:
-            return AV_PIX_FMT_BGR0;
+            *bo = 0; *go = 1; *ro = 2; return true;
         case WL_SHM_FORMAT_XBGR8888:
         case WL_SHM_FORMAT_ABGR8888:
-            return AV_PIX_FMT_RGB0;
+            *ro = 0; *go = 1; *bo = 2; return true;
         case WL_SHM_FORMAT_RGBX8888:
         case WL_SHM_FORMAT_RGBA8888:
-            return AV_PIX_FMT_0BGR;
+            *bo = 1; *go = 2; *ro = 3; return true;
         case WL_SHM_FORMAT_BGRX8888:
         case WL_SHM_FORMAT_BGRA8888:
-            return AV_PIX_FMT_0RGB;
+            *ro = 1; *go = 2; *bo = 3; return true;
         default:
-            return AV_PIX_FMT_NONE;
+            return false;
+    }
+}
+
+static inline uint8_t clamp_u8(int v) {
+    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+/* Direct BT.709 limited-range RGBX->YUV420P; avoids slow/broken non-asm libswscale. */
+static void rgbx_to_yuv420p_bt709(const uint8_t *src, uint32_t src_h, int stride, bool y_invert,
+                                  int enc_w, int enc_h, int ro, int go, int bo,
+                                  uint8_t *dst_y, int ys, uint8_t *dst_u, int us, uint8_t *dst_v, int vs) {
+    for (int y = 0; y < enc_h; y += 2) {
+        int sy0 = y_invert ? ((int)src_h - 1 - y) : y;
+        int sy1 = y_invert ? ((int)src_h - 2 - y) : (y + 1);
+        const uint8_t *p0 = src + (size_t)sy0 * (size_t)stride;
+        const uint8_t *p1 = src + (size_t)sy1 * (size_t)stride;
+        uint8_t *y0 = dst_y + (size_t)y * (size_t)ys;
+        uint8_t *y1 = dst_y + (size_t)(y + 1) * (size_t)ys;
+        uint8_t *u0 = dst_u + (size_t)(y >> 1) * (size_t)us;
+        uint8_t *v0 = dst_v + (size_t)(y >> 1) * (size_t)vs;
+
+        for (int x = 0; x < enc_w; x += 2) {
+            int o0 = x * 4;
+            int o1 = o0 + 4;
+            int r00 = p0[o0 + ro], g00 = p0[o0 + go], b00 = p0[o0 + bo];
+            int r01 = p0[o1 + ro], g01 = p0[o1 + go], b01 = p0[o1 + bo];
+            int r10 = p1[o0 + ro], g10 = p1[o0 + go], b10 = p1[o0 + bo];
+            int r11 = p1[o1 + ro], g11 = p1[o1 + go], b11 = p1[o1 + bo];
+
+            y0[x]     = (uint8_t)(((2991 * r00 + 10064 * g00 + 1016 * b00 + 8192) >> 14) + 16);
+            y0[x + 1] = (uint8_t)(((2991 * r01 + 10064 * g01 + 1016 * b01 + 8192) >> 14) + 16);
+            y1[x]     = (uint8_t)(((2991 * r10 + 10064 * g10 + 1016 * b10 + 8192) >> 14) + 16);
+            y1[x + 1] = (uint8_t)(((2991 * r11 + 10064 * g11 + 1016 * b11 + 8192) >> 14) + 16);
+
+            int ra = (r00 + r01 + r10 + r11 + 2) >> 2;
+            int ga = (g00 + g01 + g10 + g11 + 2) >> 2;
+            int ba = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+            u0[x >> 1] = clamp_u8(((-1649 * ra - 5547 * ga + 7196 * ba + 8192) >> 14) + 128);
+            v0[x >> 1] = clamp_u8((( 7196 * ra - 6536 * ga -  660 * ba + 8192) >> 14) + 128);
+        }
     }
 }
 
@@ -304,9 +343,6 @@ typedef struct {
     AVCodecContext *v_ctx;
     AVFrame *v_frame;
     AVPacket *v_pkt;
-    struct SwsContext *sws;
-    enum AVPixelFormat sws_src_fmt;
-    int sws_w, sws_h;
     int enc_w, enc_h;
     bool header_written;
 
@@ -655,36 +691,16 @@ static bool muxer_init(Rec *r, int w, int h) {
 }
 
 static bool encode_slot(Rec *r, const ShmSlot *s, int64_t pts_us) {
-    enum AVPixelFormat src_fmt = wl_fmt_to_av(s->fmt);
-    if (src_fmt == AV_PIX_FMT_NONE) return false;
-
-    if (!r->sws || r->sws_src_fmt != src_fmt || r->sws_w != (int)s->w || r->sws_h != (int)s->h) {
-        if (r->sws) sws_freeContext(r->sws);
-        r->sws = sws_getContext((int)s->w, (int)s->h, src_fmt,
-                                r->enc_w, r->enc_h, AV_PIX_FMT_YUV420P,
-                                SWS_FAST_BILINEAR, NULL, NULL, NULL);
-        if (!r->sws) return false;
-        const int *inv_tbl = sws_getCoefficients(SWS_CS_ITU709);
-        sws_setColorspaceDetails(r->sws, inv_tbl, 1, inv_tbl, 0, 0, 1 << 16, 1 << 16);
-        r->sws_src_fmt = src_fmt;
-        r->sws_w = (int)s->w;
-        r->sws_h = (int)s->h;
-    }
-
+    int ro, go, bo;
+    if (!wl_fmt_rgb_offsets(s->fmt, &ro, &go, &bo)) return false;
+    if ((int)s->w < r->enc_w || (int)s->h < r->enc_h) return false;
     if (av_frame_make_writable(r->v_frame) < 0) return false;
 
-    const uint8_t *src_planes[4] = {0};
-    int src_strides[4] = {0};
-    if (s->y_invert) {
-        src_planes[0] = s->data + (size_t)(s->h - 1) * s->stride;
-        src_strides[0] = -(int)s->stride;
-    } else {
-        src_planes[0] = s->data;
-        src_strides[0] = (int)s->stride;
-    }
-
-    sws_scale(r->sws, src_planes, src_strides, 0, (int)s->h,
-              r->v_frame->data, r->v_frame->linesize);
+    rgbx_to_yuv420p_bt709(s->data, s->h, (int)s->stride, s->y_invert,
+                          r->enc_w, r->enc_h, ro, go, bo,
+                          r->v_frame->data[0], r->v_frame->linesize[0],
+                          r->v_frame->data[1], r->v_frame->linesize[1],
+                          r->v_frame->data[2], r->v_frame->linesize[2]);
 
     if (pts_us <= r->last_enc_pts_us) pts_us = r->last_enc_pts_us + 1000;
     r->v_frame->pts = pts_us;
@@ -799,7 +815,8 @@ static void sc_buffer(void *data, struct zwlr_screencopy_frame_v1 *frame,
                       uint32_t format, uint32_t width, uint32_t height, uint32_t stride) {
     (void)frame;
     Rec *r = data;
-    if (wl_fmt_to_av(format) == AV_PIX_FMT_NONE) return;
+    int ro, go, bo;
+    if (!wl_fmt_rgb_offsets(format, &ro, &go, &bo)) return;
     r->cur_fmt = format;
     r->cur_w = width;
     r->cur_h = height;
@@ -1027,7 +1044,6 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
     if (r.v_ctx) avcodec_free_context(&r.v_ctx);
     if (r.v_frame) av_frame_free(&r.v_frame);
     if (r.v_pkt) av_packet_free(&r.v_pkt);
-    if (r.sws) sws_freeContext(r.sws);
     if (r.a_ctx) avcodec_free_context(&r.a_ctx);
     if (r.a_frame) av_frame_free(&r.a_frame);
     if (r.a_pkt) av_packet_free(&r.a_pkt);
