@@ -13,7 +13,8 @@ System-wide Wayland desktop stack for **Linux From Scratch 13.0 (OpenRC)** runni
 | `fioren-bar` | `fioren-bar/` | Pure C top bar + C2 morph launcher (`Super+D`), wallpaper carousel (`Super+Alt+W`), clipboard gallery (`Super+V`), Control Center (`Super+N`), power menu (`Alt+P`), OSD/notifications (`notify.h`), 60 FPS double-buffered SHM + SIMD panel cache, PipeWire-matched cubic dB volume curve, live recording timer, dynamic palette extraction (`palette.h`) with live VSCodium sync, and automatic Wayland + sandbox handling for Electron/Chromium apps |
 | `fioren-fm` | `fioren-fm/` | Native C Wayland file manager with icon/thumb/detail/compact views, ZIP/TAR ops, image compression, and drag-and-drop |
 | `fioren-rec` | `fioren-rec/` | Native C Wayland screen recorder (`wlr-screencopy-v1` + `libx264` 60 FPS CRF 18 BT.709 MP4 `+faststart` + PipeWire AAC desktop audio), toggled via `Super+R` |
-| System configs | `etc/`, `bin/` | PipeWire/WirePlumber low-RAM profiles, `/etc/asound.conf`, `lowmem.sh`, `wayland-apps.sh`, `doas.conf`, `nix.conf`, portable laptop sysfs/udev rules, `start-progressive`, `fioren-shot`, `volume`, `brightness`, `wifi-tui` |
+| `fioren-hwctl` / `fioren-numpad` | `fioren-hwctl/` | Zero-dep pure-C ASUS Vivobook hardware CLI (`kbd`, `touch`, `numpad`) and `poll()`-driven NumberPad 2.0 daemon (`hidraw` `HIDIOCSFEATURE` primary, `i2c-dev` fallback, `/dev/uinput` virtual keyboard) |
+| System configs | `etc/`, `bin/` | PipeWire/WirePlumber low-RAM profiles, `/etc/asound.conf`, `lowmem.sh`, `wayland-apps.sh`, `doas.conf`, `nix.conf`, portable laptop sysfs/udev rules, OpenRC `fioren-numpad`, `start-progressive`, `fioren-shot`, `volume`, `brightness`, `wifi-tui` |
 
 ## Installation
 
@@ -21,7 +22,7 @@ System-wide Wayland desktop stack for **Linux From Scratch 13.0 (OpenRC)** runni
 
 Minimal requirements on pure LFS before running the installer:
 - Bootable LFS with working internet connection, `curl`, `tar`, `xz`, and `/etc/ssl/certs/ca-certificates.crt`.
-- Kernel drivers enabled for your hardware: DRM/KMS GPU (`amdgpu` / `i915` / `nouveau`), network/Wi-Fi, sound (`snd_hda_intel`), input (`evdev`/`hid`), and `CONFIG_USER_NS=y` (recommended so Electron/Chromium apps run sandboxed without `--no-sandbox`).
+- Kernel drivers enabled for your hardware: DRM/KMS GPU (`amdgpu` / `i915` / `nouveau`), network/Wi-Fi, sound (`snd_hda_intel`), input (`evdev`/`hid`), `CONFIG_INPUT_UINPUT=y/m` (plus optional `CONFIG_I2C_CHARDEV=y/m` fallback) for `fioren-numpad`, and `CONFIG_USER_NS=y` (recommended so Electron/Chromium apps run sandboxed without `--no-sandbox`).
 - A non-root user (e.g. `fioren`).
 
 Log in on TTY inside LFS, clone or copy this repo, and run:
@@ -96,7 +97,7 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 | Shell prompt (`starship`) | `/etc/starship.toml` | Loaded via `/etc/profile.d/starship.sh` |
 | GTK3/GTK4 & GSettings (dark theme, file dialogs, DPI/cursor for GUI apps) | `/etc/gtk-{3,4}.0/settings.ini` | `~/.config/gtk-{3,4}.0/settings.ini`, `~/.config/glib-2.0/settings/keyfile` (read by Firefox, LibreWolf, Electron/VSCodium, and other GTK apps; native desktop components do not use GTK; zero daemon) |
 | Audio (`PipeWire` / `WirePlumber` / `ALSA`) | `/etc/asound.conf`, `/etc/pipewire/*.conf.d/50-minimal.conf`, `/etc/wireplumber/wireplumber.conf.d/50-minimal.conf` | Low-RAM profile; full audio quality preserved |
-| Hardware state & boot hooks | `/etc/local.d/vivobook-sysfs.start`, `/etc/udev/rules.d/*.rules` | Persisted states in `/etc/fioren-{wallpaper,power-profile,charge-limit,brightness,audio,bluetooth}` |
+| Hardware state & boot hooks | `/etc/local.d/vivobook-sysfs.start`, `/etc/udev/rules.d/*.rules`, `/etc/init.d/fioren-numpad` | Persisted states in `/etc/fioren-{wallpaper,power-profile,charge-limit,brightness,audio,bluetooth,kbd-backlight,touchscreen}` |
 | Session env & TTY1 auto-start | `/etc/profile.d/{wayland-apps,lowmem,nix,zz-auto-progressive}.sh` | Session wrapper at `/usr/local/bin/start-progressive` |
 | Privileges & Nix | `/etc/doas.conf`, `/etc/nix/nix.conf` | Templates for user apps in `/etc/fioren-templates/` |
 | Desktop apps (`--with-apps`) | `~/.config/VSCodium/User/settings.json`, `~/.config/btop/btop.conf`, `~/.config/Antigravity IDE/User/settings.json` | VSCodium colors auto-sync live whenever wallpaper changes |
@@ -113,6 +114,9 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 | `Super+N` | Toggle Control Center & notifications |
 | `Alt+P` | Toggle Power Menu |
 | `Super+R` | Toggle native screen recording (`fioren-rec`, saves to `~/Videos/Recordings/`) |
+| `Super+Shift+T` | Toggle touchscreen (`fioren-hwctl touch toggle`) |
+| `Super+Alt+N` | Toggle ASUS NumberPad (`fioren-hwctl numpad toggle`, or tap top-right corner of touchpad) |
+| `XF86KbdBrightnessUp/Down` / `LightOnOff` | Adjust or cycle keyboard backlight (`fioren-hwctl kbd up/down/cycle`) |
 | `Print` | Fullscreen screenshot (`fioren-shot full`) |
 | `Super+Shift+S` | Area screenshot (`fioren-shot area`) |
 | `Super+Ctrl+S` | 5s delayed fullscreen screenshot (`fioren-shot timer5`) |

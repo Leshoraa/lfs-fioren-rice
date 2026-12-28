@@ -106,12 +106,13 @@ REC_WORK="$TARGET/tmp/fioren-rec-build"
 DOAS_WORK="$TARGET/tmp/opendoas-build"
 NIX_WORK="$TARGET/tmp/nix-install"
 FLAKE_WORK="$TARGET/tmp/fioren-flake"
+HWCTL_WORK="$TARGET/tmp/fioren-hwctl-build"
 RES_BAK=""
 DID_MOUNT=0
 
 run_in_target() {
     if [ "$HOST_MODE" -eq 1 ]; then
-        chroot "$TARGET" "$@"
+        chroot "$TARGET" env PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$@"
     else
         "$@"
     fi
@@ -137,7 +138,7 @@ cleanup() {
         fi
         rm -f "$RES_BAK"
     fi
-    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK" "$FLAKE_WORK"
+    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK" "$FLAKE_WORK" "$HWCTL_WORK"
     if [ "$HOST_MODE" -eq 1 ]; then
         for d in dev/pts dev sys proc; do
             mountpoint -q "$TARGET/$d" && umount "$TARGET/$d"
@@ -285,11 +286,11 @@ if run_in_target id "$TARGET_USER" >/dev/null 2>&1; then
     done
 fi
 
-if [ -e "$TARGET/etc/init.d/local" ] && [ -d "$TARGET/etc/runlevels/default" ] && [ ! -e "$TARGET/etc/runlevels/default/local" ]; then
-    ln -s /etc/init.d/local "$TARGET/etc/runlevels/default/local"
+if [ -e "$TARGET/etc/init.d/local" ] && [ -d "$TARGET/etc/runlevels/default" ]; then
+    ln -sfn /etc/init.d/local "$TARGET/etc/runlevels/default/local"
 fi
-if [ -e "$TARGET/etc/init.d/fioren-numpad" ] && [ -d "$TARGET/etc/runlevels/default" ] && [ ! -e "$TARGET/etc/runlevels/default/fioren-numpad" ]; then
-    ln -s /etc/init.d/fioren-numpad "$TARGET/etc/runlevels/default/fioren-numpad"
+if [ -e "$TARGET/etc/init.d/fioren-numpad" ] && [ -d "$TARGET/etc/runlevels/default" ]; then
+    ln -sfn /etc/init.d/fioren-numpad "$TARGET/etc/runlevels/default/fioren-numpad"
 fi
 
 install -m 755 "$REPO/bin/start-progressive" "$TARGET/usr/local/bin/start-progressive"
@@ -305,16 +306,22 @@ install -m 644 "$REPO/share/applications/fioren-fm.desktop" "$TARGET/usr/share/a
 
 echo "[2b/8] Building & installing fioren-hwctl & fioren-numpad (pure C)"
 cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,Makefile} "$TARGET/usr/src/fioren-hwctl/"
-rm -rf "$TARGET/tmp/fioren-hwctl-build"
-mkdir -p "$TARGET/tmp/fioren-hwctl-build"
-cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,Makefile} "$TARGET/tmp/fioren-hwctl-build/"
-run_in_target /bin/bash -c '
-set -euo pipefail
-cd /tmp/fioren-hwctl-build
-make clean && make
-make PREFIX=/usr/local install
-strip --strip-unneeded /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad 2>/dev/null || true
-'
+chown -R root:root "$TARGET/usr/src/fioren-hwctl"
+if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1'; then
+    rm -rf "$HWCTL_WORK"
+    mkdir -p "$HWCTL_WORK"
+    cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,Makefile} "$HWCTL_WORK/"
+    run_in_target /bin/bash -c '
+    set -euo pipefail
+    cd /tmp/fioren-hwctl-build
+    make clean && make
+    make PREFIX=/usr/local install
+    strip --strip-unneeded /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad 2>/dev/null || true
+    ldd /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad | grep "not found" && exit 1 || echo "HWCTL_LDD_OK"
+    '
+else
+    echo "WARN: cc/make missing in target; skipping fioren-hwctl/fioren-numpad build"
+fi
 
 echo "[3/8] Installing font & wallpapers"
 install -m 644 "$REPO/fonts/NotoSerif-SemiBoldItalic.ttf" "$TARGET/usr/share/fonts/noto/NotoSerif-SemiBoldItalic.ttf"
@@ -429,8 +436,8 @@ depend() {
 }
 EOF
         chmod 755 "$TARGET/etc/init.d/seatd"
-        if [ -d "$TARGET/etc/runlevels/default" ] && [ ! -e "$TARGET/etc/runlevels/default/seatd" ]; then
-            ln -s /etc/init.d/seatd "$TARGET/etc/runlevels/default/seatd"
+        if [ -d "$TARGET/etc/runlevels/default" ]; then
+            ln -sfn /etc/init.d/seatd "$TARGET/etc/runlevels/default/seatd"
         fi
         if [ "$HOST_MODE" -eq 0 ] && command -v rc-service >/dev/null 2>&1; then
             rc-service seatd start 2>/dev/null || true
