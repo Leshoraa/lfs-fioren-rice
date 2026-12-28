@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -96,6 +97,12 @@ static _Atomic uint64_t g_nav_gen = 1;
 static char g_ffmpeg_path[512] = "";
 static bool g_ffmpeg_checked = false;
 static pthread_mutex_t g_ff_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int g_inotify_fd = -1;
+static int g_inotify_wd = -1;
+static char g_inotify_path[1024] = "";
+static bool g_dir_reload_pending = false;
+static bool g_dir_self_gone = false;
+static double g_dir_reload_at = 0.0;
 
 /* Wayland state */
 static struct wl_display *g_dpy = NULL;
@@ -758,6 +765,68 @@ static void reload_dir(bool keep_sel) {
     g_dirty = true;
 }
 
+static void dir_watch_close_watch(void) {
+    if (g_inotify_fd >= 0 && g_inotify_wd >= 0) {
+        inotify_rm_watch(g_inotify_fd, g_inotify_wd);
+    }
+    g_inotify_wd = -1;
+    g_inotify_path[0] = 0;
+}
+
+static void dir_watch_sync(void) {
+    if (g_inotify_fd < 0)
+        g_inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (g_inotify_fd < 0) return;
+
+    if (g_st.in_apps || !g_st.cwd[0]) {
+        dir_watch_close_watch();
+        return;
+    }
+    if (g_inotify_wd >= 0 && strcmp(g_inotify_path, g_st.cwd) == 0)
+        return;
+
+    dir_watch_close_watch();
+    uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
+                    IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+    int wd = inotify_add_watch(g_inotify_fd, g_st.cwd, mask);
+    if (wd >= 0) {
+        g_inotify_wd = wd;
+        snprintf(g_inotify_path, sizeof(g_inotify_path), "%s", g_st.cwd);
+    }
+}
+
+static void dir_watch_drain(void) {
+    if (g_inotify_fd < 0) return;
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    bool trigger = false;
+    for (;;) {
+        ssize_t n = read(g_inotify_fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (char *p = buf; p < buf + n; ) {
+            const struct inotify_event *ev = (const struct inotify_event *)p;
+            p += sizeof(*ev) + ev->len;
+            if (ev->mask & IN_Q_OVERFLOW) {
+                trigger = true;
+                continue;
+            }
+            if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) {
+                g_dir_self_gone = true;
+                trigger = true;
+                continue;
+            }
+            if (ev->wd != g_inotify_wd) continue;
+            if (ev->len > 0 && ev->name[0] == '.' && !g_st.show_hidden) continue;
+            if (ev->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
+                            IN_CLOSE_WRITE | IN_ATTRIB))
+                trigger = true;
+        }
+    }
+    if (trigger) {
+        g_dir_reload_pending = true;
+        g_dir_reload_at = now_sec() + 0.18;
+    }
+}
+
 static void navigate_to(const char *path, bool push_hist, bool apps_mode) {
     g_st.ctx_open = false;
     g_st.in_apps = apps_mode;
@@ -790,6 +859,9 @@ static void navigate_to(const char *path, bool push_hist, bool apps_mode) {
         }
     }
     reload_dir(false);
+    g_dir_reload_pending = false;
+    g_dir_self_gone = false;
+    dir_watch_sync();
 }
 
 static void drain_worker_results(void) {
@@ -2529,6 +2601,29 @@ int main(int argc, char **argv) {
             handle_key_sym(sym, utf8);
             g_rep_next = t + 1.0 / fmax(1.0, (double)g_rep_rate);
         }
+        if (g_dir_reload_pending && t >= g_dir_reload_at) {
+            if (g_btn_down || g_drag_src || g_st.modal != MODAL_NONE || g_st.ctx_open) {
+                g_dir_reload_at = t + 0.25;
+            } else {
+                bool gone = g_dir_self_gone;
+                g_dir_reload_pending = false;
+                g_dir_self_gone = false;
+                if (gone && !g_st.in_apps && access(g_st.cwd, F_OK) != 0) {
+                    char par[1024];
+                    snprintf(par, sizeof(par), "%s", g_st.cwd);
+                    while (access(par, F_OK) != 0 && strcmp(par, "/") != 0) {
+                        char up[1024];
+                        fs_parent_dir(par, up, sizeof(up));
+                        if (!strcmp(up, par)) break;
+                        snprintf(par, sizeof(par), "%s", up);
+                    }
+                    navigate_to(access(par, F_OK) == 0 ? par : g_st.home, true, false);
+                } else if (!g_st.in_apps) {
+                    reload_dir(true);
+                    dir_watch_sync();
+                }
+            }
+        }
         if (t - last_poll >= 0.5) {
             last_poll = t;
             char user_cfg[512];
@@ -2554,11 +2649,18 @@ int main(int argc, char **argv) {
         }
 
         int timeout = (editing || g_rep_key) ? 60 : (g_st.status_msg[0] ? 200 : 500);
-        struct pollfd pfds[2] = {
+        if (g_dir_reload_pending) {
+            int rem = (int)ceil((g_dir_reload_at - t) * 1000.0);
+            if (rem < 10) rem = 10;
+            if (rem < timeout) timeout = rem;
+        }
+        struct pollfd pfds[3] = {
             { .fd = wl_display_get_fd(g_dpy), .events = POLLIN },
             { .fd = g_wake_fd[0], .events = POLLIN },
+            { .fd = g_inotify_fd, .events = POLLIN },
         };
-        int pr = poll(pfds, 2, timeout);
+        int nfds = (g_inotify_fd >= 0) ? 3 : 2;
+        int pr = poll(pfds, (nfds_t)nfds, timeout);
         if (pr < 0) {
             wl_display_cancel_read(g_dpy);
             if (errno == EINTR) continue;
@@ -2568,6 +2670,8 @@ int main(int argc, char **argv) {
             wl_display_cancel_read(g_dpy);
             break;
         }
+        if (pr > 0 && nfds > 2 && (pfds[2].revents & POLLIN))
+            dir_watch_drain();
         if (pr > 0 && (pfds[0].revents & POLLIN)) {
             if (wl_display_read_events(g_dpy) < 0) break;
             if (wl_display_dispatch_pending(g_dpy) < 0) break;
@@ -2591,6 +2695,8 @@ int main(int argc, char **argv) {
     shm_destroy(&g_drag_shm);
     if (g_wake_fd[0] >= 0) close(g_wake_fd[0]);
     if (g_wake_fd[1] >= 0) close(g_wake_fd[1]);
+    dir_watch_close_watch();
+    if (g_inotify_fd >= 0) close(g_inotify_fd);
     if (g_xkb_state) xkb_state_unref(g_xkb_state);
     if (g_xkb_map) xkb_keymap_unref(g_xkb_map);
     if (g_xkb_ctx) xkb_context_unref(g_xkb_ctx);
