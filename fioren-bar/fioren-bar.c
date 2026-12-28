@@ -320,6 +320,7 @@ static void nt_toast_motion(double x, double y);
 static void nt_toast_click_cur(void);
 static void nt_apply_config_geom(void);
 static void nt_remove_toast_at(int idx, uint32_t reason);
+static void nt_click_toast_at(int idx);
 static bool nt_has_critical_toast(void);
 static void nt_dock_measure_rows(cairo_t *cr, int compact_w, int *out_w, int *out_h,
                                  double *out_osd_h, double card_h[8]);
@@ -3187,7 +3188,7 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
         } else if (h->kind == HIT_PWR_CONFIRM) {
             pwr_exec(h->arg);
         } else if (h->kind == HIT_TOAST) {
-            nt_remove_toast_at(h->arg, 2);
+            nt_click_toast_at(h->arg);
         } else if (h->kind == HIT_REC) {
             spawn_cmd("fioren-rec stop");
         }

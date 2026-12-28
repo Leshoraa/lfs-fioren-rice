@@ -43,6 +43,7 @@ typedef struct {
     char summary[128];
     char body[384];
     int urgency;        /* 0=low, 1=normal, 2=critical */
+    bool has_default_action;
     double expire_at;
     double born_at;
     double duration;
@@ -57,6 +58,7 @@ typedef struct {
     char summary[128];
     char body[384];
     int urgency;
+    bool has_default_action;
     int timeout_ms;
 } PendingToast;
 
@@ -584,6 +586,28 @@ static void nt_emit_closed(uint32_t id, uint32_t reason) {
     g_object_unref(conn);
 }
 
+static void nt_emit_action(uint32_t id, const char *action_key) {
+    pthread_mutex_lock(&g_nt_lock);
+    GDBusConnection *conn = g_nt_conn;
+    if (conn) g_object_ref(conn);
+    pthread_mutex_unlock(&g_nt_lock);
+    if (!conn || id == 0 || !action_key || !action_key[0]) {
+        if (conn) g_object_unref(conn);
+        return;
+    }
+    g_dbus_connection_emit_signal(conn, NULL, "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications", "ActionInvoked",
+        g_variant_new("(us)", id, action_key), NULL);
+    g_object_unref(conn);
+}
+
+static void nt_click_toast_at(int idx) {
+    if (idx < 0 || idx >= g_ntoasts) return;
+    if (g_toasts[idx].has_default_action)
+        nt_emit_action(g_toasts[idx].id, "default");
+    nt_remove_toast_at(idx, 2);
+}
+
 static void nt_remove_toast_at(int idx, uint32_t reason) {
     if (idx < 0 || idx >= g_ntoasts) return;
     uint32_t id = g_toasts[idx].id;
@@ -906,7 +930,7 @@ static void nt_toast_motion(double x, double y) {
 static void nt_toast_click(double y) {
     for (int i = 0; i < g_ntoasts; i++) {
         if (y >= g_toasts[i].y0 && y <= g_toasts[i].y1) {
-            nt_remove_toast_at(i, 2);
+            nt_click_toast_at(i);
             return;
         }
     }
@@ -994,6 +1018,7 @@ static void nt_drain_queue(void) {
             snprintf(t->summary, sizeof(t->summary), "%s", pt.summary);
             snprintf(t->body, sizeof(t->body), "%s", pt.body);
             t->urgency = pt.urgency;
+            t->has_default_action = pt.has_default_action;
             double dur = pt.timeout_ms > 0 ? (double)pt.timeout_ms / 1000.0
                        : (pt.timeout_ms == 0 ? 3600.0 : (pt.urgency == 2 ? g_cfg.toast_timeout_critical_sec : g_cfg.toast_timeout_sec));
             t->born_at = now;
@@ -1170,6 +1195,10 @@ static const gchar g_nt_xml[] =
     "      <arg type='u' name='id'/>"
     "      <arg type='u' name='reason'/>"
     "    </signal>"
+    "    <signal name='ActionInvoked'>"
+    "      <arg type='u' name='id'/>"
+    "      <arg type='s' name='action_key'/>"
+    "    </signal>"
     "  </interface>"
     "</node>";
 
@@ -1180,6 +1209,7 @@ static void nt_method_call(GDBusConnection *conn, const gchar *sender, const gch
     if (!strcmp(method, "GetCapabilities")) {
         GVariantBuilder b;
         g_variant_builder_init(&b, G_VARIANT_TYPE("as"));
+        g_variant_builder_add(&b, "s", "actions");
         g_variant_builder_add(&b, "s", "body");
         g_variant_builder_add(&b, "s", "body-markup");
         g_dbus_method_invocation_return_value(inv, g_variant_new("(as)", &b));
@@ -1220,7 +1250,17 @@ static void nt_method_call(GDBusConnection *conn, const gchar *sender, const gch
             }
             g_variant_iter_free(hints);
         }
-        if (acts) g_variant_iter_free(acts);
+        bool has_default_action = false;
+        if (acts) {
+            const gchar *ak = NULL;
+            gsize idx = 0;
+            while (g_variant_iter_next(acts, "&s", &ak)) {
+                if ((idx % 2 == 0) && ak && !strcmp(ak, "default"))
+                    has_default_action = true;
+                idx++;
+            }
+            g_variant_iter_free(acts);
+        }
 
         pthread_mutex_lock(&g_nt_lock);
         uint32_t id = repl > 0 ? repl : g_nt_next_id++;
@@ -1233,6 +1273,7 @@ static void nt_method_call(GDBusConnection *conn, const gchar *sender, const gch
             snprintf(pt->summary, sizeof(pt->summary), "%s", sum ? sum : "");
             snprintf(pt->body, sizeof(pt->body), "%s", body ? body : "");
             pt->urgency = urgency;
+            pt->has_default_action = has_default_action;
             pt->timeout_ms = timeout;
             g_nt_qtail = (g_nt_qtail + 1) % 16;
             g_nt_qcount++;
@@ -1308,6 +1349,7 @@ static void nt_push_internal(const char *app, const char *summary, const char *b
         snprintf(pt->summary, sizeof(pt->summary), "%s", summary ? summary : "");
         snprintf(pt->body, sizeof(pt->body), "%s", body ? body : "");
         pt->urgency = urgency;
+        pt->has_default_action = false;
         pt->timeout_ms = timeout_ms;
         g_nt_qtail = (g_nt_qtail + 1) % 16;
         g_nt_qcount++;
