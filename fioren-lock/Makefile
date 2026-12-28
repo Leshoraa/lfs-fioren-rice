@@ -26,7 +26,7 @@ fioren-lock: fioren-lock.c ../fioren-bar/stb_image.h $(GEN)
 	$(CC) $(CFLAGS) -I. -Igen $(shell $(PKGCFG) --cflags $(PKGS)) \
 		fioren-lock.c \
 		gen/ext-session-lock-v1-client-protocol.c \
-		-o $@ $(LDFLAGS) $(shell $(PKGCFG) --libs $(PKGS)) -lm
+		-o $@ $(LDFLAGS) $(shell $(PKGCFG) --libs $(PKGS)) -ljpeg -lm
 
 fioren-lock-auth: fioren-lock-auth.c
 	$(CC) $(CFLAGS) -std=c11 fioren-lock-auth.c -o $@ $(LDFLAGS) -lcrypt

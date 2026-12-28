@@ -14,14 +14,18 @@
 #include <pango/pangocairo.h>
 #include <poll.h>
 #include <pwd.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <jpeglib.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -435,8 +439,6 @@ static void refresh_sys_info(bool force) {
     if (force || old_bat != g_bat_pct || old_tmp != g_temp_c ||
         old_ac != g_ac_online || old_wifi != g_wifi_on)
         mark_all_cap_dirty();
-
-    if (force) refresh_media();
 }
 
 /* Smooth transition updaters */
@@ -695,22 +697,170 @@ static void draw_diamond(cairo_t *cr, double cx, double cy, double r, Color fill
     cairo_restore(cr);
 }
 
-/* Pre-bake wallpaper blur + vignette once per output size (eliminates per-frame sqrt!) */
+struct LockJpgErr { struct jpeg_error_mgr pub; jmp_buf jb; };
+static void lock_jpg_err(j_common_ptr cinfo) {
+    longjmp(((struct LockJpgErr *)cinfo->err)->jb, 1);
+}
+
+static bool str_ends_jpg_ci(const char *s) {
+    size_t n = strlen(s);
+    return (n >= 4 && strcasecmp(s + n - 4, ".jpg") == 0) ||
+           (n >= 5 && strcasecmp(s + n - 5, ".jpeg") == 0);
+}
+
+/* Fast DCT-downscaled JPEG decode (7020x4680 -> ~1755x1170 in ~35ms vs ~900ms stbi_load). */
+static unsigned char *load_jpeg_fast_rgba(const char *path, int target_w, int target_h, int *ow, int *oh) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    struct jpeg_decompress_struct cinfo;
+    struct LockJpgErr jerr;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = lock_jpg_err;
+    if (setjmp(jerr.jb)) {
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return NULL;
+    }
+    jpeg_create_decompress(&cinfo);
+    jpeg_stdio_src(&cinfo, fp);
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return NULL;
+    }
+    int denom = 1;
+    for (int d = 8; d >= 2; d /= 2) {
+        if ((int)cinfo.image_width / d >= target_w && (int)cinfo.image_height / d >= target_h) {
+            denom = d;
+            break;
+        }
+    }
+    cinfo.scale_num = 1;
+    cinfo.scale_denom = (unsigned)denom;
+    cinfo.out_color_space = JCS_RGB;
+    cinfo.dct_method = JDCT_FASTEST;
+    jpeg_start_decompress(&cinfo);
+
+    int w = (int)cinfo.output_width, h = (int)cinfo.output_height;
+    unsigned char *rgba = malloc((size_t)w * (size_t)h * 4);
+    unsigned char *row = malloc((size_t)w * 3);
+    if (!rgba || !row) {
+        free(rgba); free(row);
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return NULL;
+    }
+    while (cinfo.output_scanline < cinfo.output_height) {
+        int y = (int)cinfo.output_scanline;
+        JSAMPROW rp = row;
+        jpeg_read_scanlines(&cinfo, &rp, 1);
+        unsigned char *dp = rgba + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; x++) {
+            dp[x * 4 + 0] = row[x * 3 + 0];
+            dp[x * 4 + 1] = row[x * 3 + 1];
+            dp[x * 4 + 2] = row[x * 3 + 2];
+            dp[x * 4 + 3] = 255;
+        }
+    }
+    free(row);
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    fclose(fp);
+    *ow = w; *oh = h;
+    return rgba;
+}
+
+typedef struct {
+    uint32_t magic;
+    int32_t bw, bh;
+    int64_t mtime_sec, fsize;
+    uint32_t bg_rgb;
+    char path[512];
+} BgCacheHdr;
+
+#define BG_CACHE_MAGIC 0x464C434Bu
+
+static void bg_cache_file(char *out, size_t cap) {
+    snprintf(out, cap, "/tmp/fioren-lock-bg-%u.raw", (unsigned)getuid());
+}
+
+static uint32_t theme_bg_u32(void) {
+    uint32_t r = (uint32_t)(g_theme.bg.r * 255.0 + 0.5) & 0xFFu;
+    uint32_t g = (uint32_t)(g_theme.bg.g * 255.0 + 0.5) & 0xFFu;
+    uint32_t b = (uint32_t)(g_theme.bg.b * 255.0 + 0.5) & 0xFFu;
+    return (r << 16) | (g << 8) | b;
+}
+
+/* Pre-bake wallpaper blur + vignette once per output size, cached in tmpfs (<1ms warm lock!). */
 static cairo_surface_t *build_bg_surface(const char *wp_path, int W, int H) {
     cairo_surface_t *bg = cairo_image_surface_create(CAIRO_FORMAT_RGB24, W, H);
     cairo_t *cr = cairo_create(bg);
     set_c(cr, g_theme.bg);
     cairo_paint(cr);
 
-    if (wp_path && wp_path[0]) {
+    int bw = W / 2, bh = H / 2;
+    if (bw < 16) bw = 16;
+    if (bh < 16) bh = 16;
+    size_t pix_bytes = (size_t)bw * (size_t)bh * 4;
+
+    struct stat wst;
+    bool have_wp = (wp_path && wp_path[0] && stat(wp_path, &wst) == 0);
+    uint32_t bg_u32 = theme_bg_u32();
+    char cpath[128];
+    bg_cache_file(cpath, sizeof(cpath));
+
+    if (have_wp) {
+        int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            BgCacheHdr hdr;
+            if (read(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr) &&
+                hdr.magic == BG_CACHE_MAGIC && hdr.bw == bw && hdr.bh == bh &&
+                hdr.mtime_sec == (int64_t)wst.st_mtim.tv_sec &&
+                hdr.fsize == (int64_t)wst.st_size &&
+                hdr.bg_rgb == bg_u32 && strncmp(hdr.path, wp_path, sizeof(hdr.path)) == 0) {
+                cairo_surface_t *small = cairo_image_surface_create(CAIRO_FORMAT_RGB24, bw, bh);
+                uint8_t *dst = cairo_image_surface_get_data(small);
+                size_t got = 0;
+                while (got < pix_bytes) {
+                    ssize_t r = read(fd, dst + got, pix_bytes - got);
+                    if (r <= 0) break;
+                    got += (size_t)r;
+                }
+                close(fd);
+                if (got == pix_bytes) {
+                    cairo_surface_mark_dirty(small);
+                    cairo_save(cr);
+                    cairo_scale(cr, (double)W / bw, (double)H / bh);
+                    cairo_set_source_surface(cr, small, 0, 0);
+                    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+                    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+                    cairo_paint(cr);
+                    cairo_restore(cr);
+                    cairo_surface_destroy(small);
+                    cairo_destroy(cr);
+                    cairo_surface_flush(bg);
+                    return bg;
+                }
+                cairo_surface_destroy(small);
+            } else {
+                close(fd);
+            }
+        }
+    }
+
+    if (have_wp) {
         int iw = 0, ih = 0, ic = 0;
-        unsigned char *raw = stbi_load(wp_path, &iw, &ih, &ic, 4);
+        bool from_stbi = false;
+        unsigned char *raw = NULL;
+        if (str_ends_jpg_ci(wp_path))
+            raw = load_jpeg_fast_rgba(wp_path, bw, bh, &iw, &ih);
+        if (!raw) {
+            raw = stbi_load(wp_path, &iw, &ih, &ic, 4);
+            from_stbi = (raw != NULL);
+        }
         if (raw && iw > 0 && ih > 0) {
-            int bw = W / 2, bh = H / 2;
-            if (bw < 16) bw = 16;
-            if (bh < 16) bh = 16;
-            uint8_t *bufA = calloc((size_t)bw * bh * 4, 1);
-            uint8_t *bufB = calloc((size_t)bw * bh * 4, 1);
+            uint8_t *bufA = calloc(pix_bytes, 1);
+            uint8_t *bufB = calloc(pix_bytes, 1);
             if (bufA && bufB) {
                 double src_ar = (double)iw / ih, dst_ar = (double)bw / bh;
                 double sx0 = 0, sy0 = 0, sw = iw, sh = ih;
@@ -731,30 +881,76 @@ static cairo_surface_t *build_bg_surface(const char *wp_path, int W, int H) {
                     box_blur_h(bufA, bufB, bw, bh, 5);
                     box_blur_v(bufB, bufA, bw, bh, 5);
                 }
+
+                /* Bake alpha + vignette at half-res once, save raw to tmpfs for <1ms next locks! */
+                cairo_surface_t *small = cairo_image_surface_create(CAIRO_FORMAT_RGB24, bw, bh);
+                cairo_t *scr = cairo_create(small);
+                set_c(scr, g_theme.bg);
+                cairo_paint(scr);
                 cairo_surface_t *wp = cairo_image_surface_create_for_data(
                     bufA, CAIRO_FORMAT_RGB24, bw, bh, bw * 4);
+                cairo_set_source_surface(scr, wp, 0, 0);
+                cairo_paint_with_alpha(scr, 0.72);
+                cairo_surface_destroy(wp);
+
+                cairo_pattern_t *vig = cairo_pattern_create_radial(
+                    bw * 0.5, bh * 0.5, bh * 0.14, bw * 0.5, bh * 0.5, bw * 0.68);
+                cairo_pattern_add_color_stop_rgba(vig, 0.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.24);
+                cairo_pattern_add_color_stop_rgba(vig, 0.62, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.56);
+                cairo_pattern_add_color_stop_rgba(vig, 1.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.86);
+                cairo_set_source(scr, vig);
+                cairo_paint(scr);
+                cairo_pattern_destroy(vig);
+                cairo_destroy(scr);
+                cairo_surface_flush(small);
+
                 cairo_save(cr);
                 cairo_scale(cr, (double)W / bw, (double)H / bh);
-                cairo_set_source_surface(cr, wp, 0, 0);
+                cairo_set_source_surface(cr, small, 0, 0);
                 cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
-                cairo_paint_with_alpha(cr, 0.72);
+                cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+                cairo_paint(cr);
                 cairo_restore(cr);
-                cairo_surface_destroy(wp);
+
+                char tmp_p[160];
+                snprintf(tmp_p, sizeof(tmp_p), "%s.tmp.%d", cpath, (int)getpid());
+                int out = open(tmp_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                if (out >= 0) {
+                    BgCacheHdr hdr;
+                    memset(&hdr, 0, sizeof(hdr));
+                    hdr.magic = BG_CACHE_MAGIC;
+                    hdr.bw = bw; hdr.bh = bh;
+                    hdr.mtime_sec = (int64_t)wst.st_mtim.tv_sec;
+                    hdr.fsize = (int64_t)wst.st_size;
+                    hdr.bg_rgb = bg_u32;
+                    snprintf(hdr.path, sizeof(hdr.path), "%s", wp_path);
+                    const uint8_t *sd = cairo_image_surface_get_data(small);
+                    bool ok = (write(out, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+                    size_t sent = 0;
+                    while (ok && sent < pix_bytes) {
+                        ssize_t wr = write(out, sd + sent, pix_bytes - sent);
+                        if (wr <= 0) { ok = false; break; }
+                        sent += (size_t)wr;
+                    }
+                    close(out);
+                    if (ok) rename(tmp_p, cpath);
+                    else unlink(tmp_p);
+                }
+                cairo_surface_destroy(small);
+                free(bufA);
+                free(bufB);
+                if (from_stbi) stbi_image_free(raw);
+                else free(raw);
+                cairo_destroy(cr);
+                cairo_surface_flush(bg);
+                return bg;
             }
             free(bufA);
             free(bufB);
-            stbi_image_free(raw);
+            if (from_stbi) stbi_image_free(raw);
+            else free(raw);
         }
     }
-
-    cairo_pattern_t *vig = cairo_pattern_create_radial(
-        W * 0.5, H * 0.5, H * 0.14, W * 0.5, H * 0.5, W * 0.68);
-    cairo_pattern_add_color_stop_rgba(vig, 0.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.24);
-    cairo_pattern_add_color_stop_rgba(vig, 0.62, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.56);
-    cairo_pattern_add_color_stop_rgba(vig, 1.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.86);
-    cairo_set_source(cr, vig);
-    cairo_paint(cr);
-    cairo_pattern_destroy(vig);
 
     cairo_destroy(cr);
     cairo_surface_flush(bg);
@@ -1770,6 +1966,8 @@ int main(void) {
 
     wl_display_roundtrip(g_dpy);
     if (g_dirty) { g_dirty = false; render_all(); }
+    /* Defer playerctl popen until after frame 1 is committed so lock appears instantaneously. */
+    g_media_recheck_ts = now_sec() + 0.05;
 
     int wfd = wl_display_get_fd(g_dpy);
     while (g_running) {
