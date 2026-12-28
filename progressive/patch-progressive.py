@@ -451,9 +451,37 @@ def main():
         ),
         (
             "static void\nwp_settle(void)\n{\n\tMonitor *m;\n\n\tif (wp_prev) {\n"
-            "\t\twlr_buffer_drop(wp_prev);\n\t\twp_prev = NULL;\n\t}",
+            "\t\twlr_buffer_drop(wp_prev);\n\t\twp_prev = NULL;\n\t}\n"
+            "\twp_t0 = 0.0;\n"
+            "\twl_list_for_each(m, &mons, link)\n"
+            "\t\twp_drop_nodes(&m->wp_old);\n}",
             "static void\nwp_settle(void)\n{\n\tMonitor *m;\n\n\tif (wp_prev) {\n"
-            "\t\twp_drop_if_uncached(wp_prev);\n\t\twp_prev = NULL;\n\t}"
+            "\t\twp_drop_if_uncached(wp_prev);\n\t\twp_prev = NULL;\n\t}\n"
+            "\twp_t0 = 0.0;\n"
+            "\twl_list_for_each(m, &mons, link) {\n"
+            "\t\twp_drop_nodes(&m->wp_old);\n"
+            "\t\tm->wp_key[0] = 1e30;\n"
+            "\t\tif (m->blur_layer)\n"
+            "\t\t\twlr_scene_optimized_blur_mark_dirty(m->blur_layer);\n"
+            "\t}\n}"
+        ),
+        (
+            "\t\tm->wp_key[0] = 1e30;\n"
+            "\t\twake_monitor(m);",
+            "\t\tm->wp_key[0] = 1e30;\n"
+            "\t\tif (m->blur_layer)\n"
+            "\t\t\twlr_scene_optimized_blur_mark_dirty(m->blur_layer);\n"
+            "\t\twake_monitor(m);"
+        ),
+        (
+            "\tif (m->wp_old)\n"
+            "\t\twp_place(m, m->wp_old, wp_prev, mag, raw_x, raw_y, a_old);\n"
+            "\treturn fading || switching;",
+            "\tif (m->wp_old)\n"
+            "\t\twp_place(m, m->wp_old, wp_prev, mag, raw_x, raw_y, a_old);\n"
+            "\tif (fading && m->blur_layer)\n"
+            "\t\twlr_scene_optimized_blur_mark_dirty(m->blur_layer);\n"
+            "\treturn fading || switching;"
         ),
         (
             "/* Loads `path` (already expanded) */\n"
