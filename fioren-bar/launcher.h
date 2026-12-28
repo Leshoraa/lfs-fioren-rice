@@ -972,6 +972,12 @@ static void ln_toggle_power(void) {
     else ln_open_mode(5);
 }
 
+static void ln_open_power(void) {
+    if (g_ln_open && g_ln_mode == 5) return;
+    if (g_ln_open) ln_switch_mode(5);
+    else ln_open_mode(5);
+}
+
 static void ln_tick_anim(void) {
     if (g_ln_animating) {
         double elapsed = ln_now_sec() - g_ln_anim_t0;

@@ -256,6 +256,7 @@ keys = [
     ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],
     ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],
     ["ALT", "p", "spawn", "pkill -RTMIN+4 -x fioren-bar"],
+    ["NONE", "XF86PowerOff", "spawn", "pkill -RTMIN+7 -x fioren-bar"],
     ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],
     ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],
     ["NONE", "Print", "spawn", "fioren-shot full"],

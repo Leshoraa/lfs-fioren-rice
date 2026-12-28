@@ -311,20 +311,20 @@ install -m 644 "$REPO/share/applications/wifi-tui.desktop" "$TARGET/usr/share/ap
 install -m 644 "$REPO/share/applications/fioren-fm.desktop" "$TARGET/usr/share/applications/fioren-fm.desktop"
 install -m 644 "$REPO/share/applications/fioren-view.desktop" "$TARGET/usr/share/applications/fioren-view.desktop"
 
-echo "[2b/8] Building & installing fioren-hwctl & fioren-numpad (pure C)"
-cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,Makefile} "$TARGET/usr/src/fioren-hwctl/"
+echo "[2b/8] Building & installing fioren-hwctl, fioren-numpad, fioren-volume & fioren-brightness (pure C)"
+cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,fioren-volume.c,fioren-brightness.c,Makefile} "$TARGET/usr/src/fioren-hwctl/"
 chown -R root:root "$TARGET/usr/src/fioren-hwctl"
 if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1'; then
     rm -rf "$HWCTL_WORK"
     mkdir -p "$HWCTL_WORK"
-    cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,Makefile} "$HWCTL_WORK/"
+    cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,fioren-volume.c,fioren-brightness.c,Makefile} "$HWCTL_WORK/"
     run_in_target /bin/bash -c '
     set -euo pipefail
     cd /tmp/fioren-hwctl-build
     make clean && make
     make PREFIX=/usr/local install
-    strip --strip-unneeded /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad 2>/dev/null || true
-    ldd /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad | grep "not found" && exit 1 || echo "HWCTL_LDD_OK"
+    strip --strip-unneeded /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad /usr/local/bin/volume /usr/local/bin/brightness 2>/dev/null || true
+    ldd /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad /usr/local/bin/volume /usr/local/bin/brightness | grep "not found" && exit 1 || echo "HWCTL_LDD_OK"
     '
 else
     echo "WARN: cc/make missing in target; skipping fioren-hwctl/fioren-numpad build"
@@ -333,7 +333,7 @@ fi
 echo "[2c/8] Building & installing fioren-lock & fioren-lock-auth (pure C)"
 cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile} "$TARGET/usr/src/fioren-lock/"
 chown -R root:root "$TARGET/usr/src/fioren-lock"
-if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && command -v wayland-scanner >/dev/null 2>&1 && for p in wayland-client wayland-protocols cairo pangocairo pango gobject-2.0 glib-2.0 xkbcommon; do pkg-config --exists "$p" 2>/dev/null || exit 1; done'; then
+if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && command -v wayland-scanner >/dev/null 2>&1 && for p in wayland-client wayland-protocols cairo pangocairo pango gobject-2.0 glib-2.0 xkbcommon libjpeg; do pkg-config --exists "$p" 2>/dev/null || exit 1; done'; then
     rm -rf "$LOCK_WORK"
     mkdir -p "$LOCK_WORK/fioren-lock" "$LOCK_WORK/fioren-bar"
     cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile} "$LOCK_WORK/fioren-lock/"
@@ -601,6 +601,19 @@ if [ "$WITH_APPS" -eq 1 ]; then
     fi
     ensure_target_dns
     run_in_target su - "$TARGET_USER" -c '/usr/local/bin/fioren-nix-apps'
+    T_HOME_APPS="$(run_in_target sh -c "eval echo ~$TARGET_USER")"
+    if [ -f "$TARGET$T_HOME_APPS/.nix-profile/bin/gsr-kms-server" ]; then
+        install -o root -g root -m 0755 "$TARGET$T_HOME_APPS/.nix-profile/bin/gsr-kms-server" "$TARGET/usr/local/bin/gsr-kms-server"
+        run_in_target /bin/sh -c '
+            SETCAP="$(command -v setcap 2>/dev/null || true)"
+            [ -n "$SETCAP" ] || [ ! -x /sbin/setcap ] || SETCAP=/sbin/setcap
+            if [ -n "$SETCAP" ]; then
+                "$SETCAP" cap_sys_admin+ep /usr/local/bin/gsr-kms-server && echo "GSR_KMS_SETCAP_OK"
+            else
+                echo "WARN: setcap not found; run: doas setcap cap_sys_admin+ep /usr/local/bin/gsr-kms-server"
+            fi
+        '
+    fi
 else
     echo "[7/8] Skipping extra Nix apps (pass --with-apps or run fioren-nix-apps later)"
 fi

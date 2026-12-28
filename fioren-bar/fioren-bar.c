@@ -180,6 +180,7 @@ static volatile sig_atomic_t g_toggle_walls = 0;
 static volatile sig_atomic_t g_toggle_clip = 0;
 static volatile sig_atomic_t g_toggle_control = 0;
 static volatile sig_atomic_t g_toggle_power = 0;
+static volatile sig_atomic_t g_open_power = 0;
 static volatile sig_atomic_t g_rec_check = 0;
 static volatile sig_atomic_t g_bl_check = 0;
 
@@ -398,6 +399,8 @@ static void on_sig(int sig) {
         g_rec_check = 1;
     else if (sig == SIGRTMIN + 6)
         g_bl_check = 1;
+    else if (sig == SIGRTMIN + 7)
+        g_open_power = 1;
     else
         g_running = 0;
 }
@@ -3524,6 +3527,7 @@ int main(void) {
     signal(SIGRTMIN + 4, on_sig);
     signal(SIGRTMIN + 5, on_sig);
     signal(SIGRTMIN + 6, on_sig);
+    signal(SIGRTMIN + 7, on_sig);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, on_sigchld);
 
@@ -3653,6 +3657,10 @@ int main(void) {
         if (g_toggle_power) {
             g_toggle_power = 0;
             ln_toggle_power();
+        }
+        if (g_open_power) {
+            g_open_power = 0;
+            ln_open_power();
         }
         if (g_rec_check) {
             g_rec_check = 0;
