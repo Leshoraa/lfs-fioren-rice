@@ -155,6 +155,7 @@ static int g_exit_code = 0;
 
 /* Animation state */
 static double g_start_ts = 0.0;
+static bool g_first_frame_pending = true;
 static double g_unlock_ts = -100.0;
 static double g_shake_ts = -100.0;
 static double g_wrong_ts = -100.0;
@@ -1010,6 +1011,15 @@ static void render_output(OutputLock *ol, bool need_cb) {
     ensure_caches(ol);
 
     double now = now_sec();
+    if (g_first_frame_pending) {
+        g_first_frame_pending = false;
+        g_start_ts = now;
+        g_caret_t0 = now;
+        g_orbit_nudge_from = -0.22;
+        g_orbit_nudge = -0.22;
+        g_orbit_nudge_target = 0.0;
+        g_orbit_nudge_ts = now;
+    }
     update_anims(now);
 
     double in_e = ease_out_cubic((now - g_start_ts) / 0.38);
@@ -1036,20 +1046,11 @@ static void render_output(OutputLock *ol, bool need_cb) {
     double vw = W / sc, vh = H / sc;
     double cx = vw * 0.5, cy = vh * 0.5;
 
-    /* Ultra-fast pre-baked backdrop blit (raw memcpy speed in steady state!) */
-    if (!fading) {
-        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-        cairo_set_source_surface(cr, ol->bg_surf, 0, 0);
-        cairo_paint(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    } else {
-        set_c(cr, g_theme.bg);
-        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-        cairo_paint(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-        cairo_set_source_surface(cr, ol->bg_surf, 0, 0);
-        cairo_paint_with_alpha(cr, ui_a);
-    }
+    /* Always paint pre-baked backdrop immediately (no black flash on frame 1 or unlock) */
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_surface(cr, ol->bg_surf, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
     cairo_save(cr);
     cairo_scale(cr, sc, sc);
@@ -1644,6 +1645,34 @@ static const struct ext_session_lock_v1_listener g_lock_l = {
     .finished = lock_finished,
 };
 
+static void out_geometry(void *data, struct wl_output *o, int32_t x, int32_t y,
+                         int32_t pw, int32_t ph, int32_t sp, const char *make,
+                         const char *model, int32_t tr) {
+    (void)data; (void)o; (void)x; (void)y; (void)pw; (void)ph;
+    (void)sp; (void)make; (void)model; (void)tr;
+}
+static void out_mode(void *data, struct wl_output *o, uint32_t flags,
+                     int32_t w, int32_t h, int32_t refresh) {
+    (void)o; (void)refresh;
+    OutputLock *ol = data;
+    if ((flags & WL_OUTPUT_MODE_CURRENT) && w > 0 && h > 0 && !ol->configured) {
+        ol->w = w;
+        ol->h = h;
+    }
+}
+static void out_done(void *data, struct wl_output *o) { (void)data; (void)o; }
+static void out_scale(void *data, struct wl_output *o, int32_t f) { (void)data; (void)o; (void)f; }
+static void out_name(void *data, struct wl_output *o, const char *n) { (void)data; (void)o; (void)n; }
+static void out_desc(void *data, struct wl_output *o, const char *d) { (void)data; (void)o; (void)d; }
+static const struct wl_output_listener g_out_l = {
+    .geometry = out_geometry,
+    .mode = out_mode,
+    .done = out_done,
+    .scale = out_scale,
+    .name = out_name,
+    .description = out_desc,
+};
+
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
                        const char *iface, uint32_t ver) {
     (void)data;
@@ -1661,6 +1690,7 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
         if (!ol) return;
         ol->name = name;
         ol->output = wl_registry_bind(reg, name, &wl_output_interface, ver < 4 ? ver : 4);
+        wl_output_add_listener(ol->output, &g_out_l, ol);
         wl_list_insert(&g_outputs, &ol->link);
         if (g_lock) output_lock_create_surface(ol);
     }
@@ -1711,17 +1741,30 @@ int main(void) {
         return 1;
     }
 
+    /* Fetch wl_output current modes and pre-bake backdrop/text/SHM caches BEFORE locking
+     * so locked_bg never flashes black while decoding and blurring the wallpaper. */
+    wl_display_roundtrip(g_dpy);
+    OutputLock *ol;
+    wl_list_for_each(ol, &g_outputs, link) {
+        if (ol->w <= 0 || ol->h <= 0) {
+            ol->w = g_last_w;
+            ol->h = g_last_h;
+        }
+        ensure_caches(ol);
+        (void)acquire_buf(ol);
+    }
+
     g_start_ts = now_sec();
     g_caret_t0 = g_start_ts;
     g_orbit_nudge_from = -0.22;
     g_orbit_nudge = -0.22;
     g_orbit_nudge_target = 0.0;
     g_orbit_nudge_ts = g_start_ts;
+    g_first_frame_pending = true;
 
     g_lock = ext_session_lock_manager_v1_lock(g_lock_mgr);
     ext_session_lock_v1_add_listener(g_lock, &g_lock_l, NULL);
 
-    OutputLock *ol;
     wl_list_for_each(ol, &g_outputs, link)
         output_lock_create_surface(ol);
 
