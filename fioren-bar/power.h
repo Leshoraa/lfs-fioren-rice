@@ -1,17 +1,20 @@
 #ifndef FIOREN_POWER_H
 #define FIOREN_POWER_H
 
-#define PWR_PANEL_W 416.0
+#define PWR_PANEL_W 496.0
 #define PWR_PANEL_H 116.0
 
-static int g_pwr_sel = 0;         /* 0=Suspend, 1=Logout, 2=Reboot, 3=Poweroff */
-static int g_pwr_confirm = -1;    /* -1=menu, 1..3=awaiting confirmation */
+#define PWR_COUNT 5
+
+static int g_pwr_sel = 0;         /* 0=Lock, 1=Suspend, 2=Logout, 3=Reboot, 4=Poweroff */
+static int g_pwr_confirm = -1;    /* -1=menu, 2..4=awaiting confirmation */
 static int g_pwr_confirm_sel = 1; /* 0=Cancel, 1=Confirm action */
 
-static const char *const PWR_ICOS[4]  = { "\U000f0f65", "\uf08b", "\uf021", "\uf011" };
-static const char *const PWR_NAMES[4] = { "Suspend", "Logout", "Reboot", "Poweroff" };
-static const char *const PWR_KEYS[4]  = { "s", "e", "r", "p" };
-static const char *const PWR_PROMPTS[4] = {
+static const char *const PWR_ICOS[PWR_COUNT]  = { "\uf023", "\U000f0f65", "\uf08b", "\uf021", "\uf011" };
+static const char *const PWR_NAMES[PWR_COUNT] = { "Lock", "Suspend", "Logout", "Reboot", "Poweroff" };
+static const char *const PWR_KEYS[PWR_COUNT]  = { "l", "s", "e", "r", "p" };
+static const char *const PWR_PROMPTS[PWR_COUNT] = {
+    "",
     "",
     "Exit compositor now?",
     "Reboot system now?",
@@ -21,13 +24,19 @@ static const char *const PWR_PROMPTS[4] = {
 static void pwr_on_open(void) {
     g_pwr_confirm = -1;
     g_pwr_confirm_sel = 1;
-    if (g_pwr_sel < 0 || g_pwr_sel > 3) g_pwr_sel = 0;
+    if (g_pwr_sel < 0 || g_pwr_sel >= PWR_COUNT) g_pwr_sel = 0;
 }
 
 static void pwr_exec(int idx) {
     ln_close();
     switch (idx) {
     case 0:
+        spawn_cmd(
+            "if command -v fioren-lock >/dev/null 2>&1 && ! pgrep -x fioren-lock >/dev/null 2>&1; then "
+            "setsid fioren-lock </dev/null >/dev/null 2>&1 & fi"
+        );
+        break;
+    case 1:
         spawn_cmd(
             "if command -v fioren-lock >/dev/null 2>&1 && ! pgrep -x fioren-lock >/dev/null 2>&1; then "
             "setsid fioren-lock </dev/null >/dev/null 2>&1 & sleep 0.5; fi; "
@@ -42,16 +51,16 @@ static void pwr_exec(int idx) {
             "else exec underterm -e su -c 'sync && echo mem > /sys/power/state'; fi"
         );
         break;
-    case 1:
+    case 2:
         spawn_cmd("progressivectl quit");
         break;
-    case 2:
+    case 3:
         spawn_cmd(
             "if command -v doas >/dev/null 2>&1 && doas -n /sbin/reboot 2>/dev/null; then :; "
             "else exec underterm -e su -c /sbin/reboot; fi"
         );
         break;
-    case 3:
+    case 4:
         spawn_cmd(
             "if command -v doas >/dev/null 2>&1 && doas -n /sbin/poweroff 2>/dev/null; then :; "
             "else exec underterm -e su -c /sbin/poweroff; fi"
@@ -63,10 +72,10 @@ static void pwr_exec(int idx) {
 }
 
 static void pwr_activate(int idx) {
-    if (idx < 0 || idx > 3) return;
+    if (idx < 0 || idx >= PWR_COUNT) return;
     g_pwr_sel = idx;
-    if (idx == 0) {
-        pwr_exec(0);
+    if (idx <= 1) {
+        pwr_exec(idx);
     } else {
         g_pwr_confirm = idx;
         g_pwr_confirm_sel = 1;
@@ -95,21 +104,23 @@ static void pwr_handle_keysym(xkb_keysym_t sym) {
     }
 
     if (sym == XKB_KEY_Left || sym == XKB_KEY_h || sym == XKB_KEY_Up || sym == XKB_KEY_k) {
-        g_pwr_sel = (g_pwr_sel + 3) % 4;
+        g_pwr_sel = (g_pwr_sel + PWR_COUNT - 1) % PWR_COUNT;
         g_dirty = true;
-    } else if (sym == XKB_KEY_Right || sym == XKB_KEY_l || sym == XKB_KEY_Down || sym == XKB_KEY_j) {
-        g_pwr_sel = (g_pwr_sel + 1) % 4;
+    } else if (sym == XKB_KEY_Right || sym == XKB_KEY_Down || sym == XKB_KEY_j) {
+        g_pwr_sel = (g_pwr_sel + 1) % PWR_COUNT;
         g_dirty = true;
     } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) {
         pwr_activate(g_pwr_sel);
-    } else if (sym == XKB_KEY_s || sym == XKB_KEY_S) {
+    } else if (sym == XKB_KEY_l || sym == XKB_KEY_L) {
         pwr_activate(0);
-    } else if (sym == XKB_KEY_e || sym == XKB_KEY_E) {
+    } else if (sym == XKB_KEY_s || sym == XKB_KEY_S) {
         pwr_activate(1);
-    } else if (sym == XKB_KEY_r || sym == XKB_KEY_R) {
+    } else if (sym == XKB_KEY_e || sym == XKB_KEY_E) {
         pwr_activate(2);
-    } else if (sym == XKB_KEY_p || sym == XKB_KEY_P) {
+    } else if (sym == XKB_KEY_r || sym == XKB_KEY_R) {
         pwr_activate(3);
+    } else if (sym == XKB_KEY_p || sym == XKB_KEY_P) {
+        pwr_activate(4);
     }
 }
 
@@ -173,11 +184,11 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
 
     if (g_pwr_confirm < 0) {
         double gap = 8.0;
-        double cw = (iw - gap * 3.0) / 4.0;
+        double cw = (iw - gap * (PWR_COUNT - 1)) / (double)PWR_COUNT;
         double ch = 72.0;
         double cy0 = y + 30.0;
 
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < PWR_COUNT; i++) {
             double cx = px + i * (cw + gap);
             bool act = (i == g_pwr_sel);
             rounded_rect(cr, cx, cy0, cw, ch, 7.5);

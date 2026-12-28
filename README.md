@@ -113,8 +113,7 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 | `Super+Alt+W` | Toggle `Walls` wallpaper selector (live palette sync to bar, compositor, terminal, VSCodium) |
 | `Super+V` | Toggle `Clip` clipboard history |
 | `Super+N` | Toggle Control Center & notifications |
-| `Alt+P` | Toggle Power Menu (auto-locks with `fioren-lock` before `Suspend` if installed) |
-| `Super+Alt+L` | Lock screen with `fioren-lock` (`ext-session-lock-v1`) |
+| `Alt+P` | Toggle Power Menu (`Lock` `l` / `Suspend` `s` / `Logout` `e` / `Reboot` `r` / `Poweroff` `p`; auto-locks on `Suspend`) |
 | `Super+R` | Toggle native screen recording (`fioren-rec`, saves to `~/Videos/Recordings/`) |
 | `Super+Shift+T` | Toggle touchscreen soft-enable in Progressive (`toggletouch`, disabled by default on every boot) |
 | `Super+Alt+N` | Toggle ASUS NumberPad (`fioren-hwctl numpad toggle`, or tap top-right corner of touchpad) |

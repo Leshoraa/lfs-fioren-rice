@@ -2048,7 +2048,7 @@ static bool cc_is_notif_col(double x);
 static void nt_hist_remove_id(uint32_t id);
 static void nt_hist_clear_app(const char *app);
 static void nt_hist_clear_all(void);
-#define PWR_PANEL_W 416.0
+#define PWR_PANEL_W 496.0
 #define PWR_PANEL_H 116.0
 static void draw_power_body(cairo_t *cr, double x, double y, double w, double h, double a);
 static void pwr_activate(int idx);
