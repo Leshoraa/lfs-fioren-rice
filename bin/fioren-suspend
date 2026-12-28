@@ -14,34 +14,41 @@ apply_charge_limit() {
 }
 
 KBD_LED=""
+KBD_MAX="3"
 KBD_VAL=""
 for f in /sys/class/leds/*kbd_backlight/brightness; do
     if [ -r "$f" ]; then
         KBD_LED="$f"
-        KBD_VAL="$(cat "$f" 2>/dev/null || true)"
+        mf="${f%brightness}max_brightness"
+        [ -r "$mf" ] && KBD_MAX="$(cat "$mf" 2>/dev/null | tr -d ' \r\n' || printf '3')"
+        case "$KBD_MAX" in [1-9]|[1-9][0-9]) ;; *) KBD_MAX="3" ;; esac
+        KBD_VAL="$(cat "$f" 2>/dev/null | tr -d ' \r\n' || true)"
         break
     fi
 done
-if [ -z "$KBD_VAL" ] && [ -s /etc/fioren-kbd-backlight ]; then
-    KBD_VAL="$(head -n 1 /etc/fioren-kbd-backlight 2>/dev/null | tr -d ' \r\n' || true)"
-fi
+# Always wake with keyboard backlight ON: prefer current >0, then saved >0, else max.
+case "$KBD_VAL" in
+    [1-9]|[1-9][0-9]) ;;
+    *)
+        KBD_VAL="$(head -n 1 /etc/fioren-kbd-backlight 2>/dev/null | tr -d ' \r\n' || true)"
+        case "$KBD_VAL" in [1-9]|[1-9][0-9]) ;; *) KBD_VAL="$KBD_MAX" ;; esac
+        ;;
+esac
+[ "$KBD_VAL" -gt "$KBD_MAX" ] 2>/dev/null && KBD_VAL="$KBD_MAX"
 
 apply_charge_limit
 sync
 echo mem > /sys/power/state
 
 # Wait for s2idle EC/WMI resume to finish, restore charge threshold, and do a
-# single clean 0 -> saved-level bounce so asus-nb-wmi emits a real DEVS call
-# without flickering multiple times.
+# single proven 0 -> 0.5s -> level bounce so asus-nb-wmi emits a real DEVS call.
 sleep 2.0
 apply_charge_limit
-if [ -n "$KBD_LED" ] && [ -n "$KBD_VAL" ] && [ -w "$KBD_LED" ]; then
-    if [ "$KBD_VAL" != "0" ]; then
-        printf '0\n' > "$KBD_LED" 2>/dev/null || true
-        sleep 0.5
-    fi
+if [ -n "$KBD_LED" ] && [ -w "$KBD_LED" ]; then
+    printf '0\n' > "$KBD_LED" 2>/dev/null || true
+    sleep 0.5
     printf '%s\n' "$KBD_VAL" > "$KBD_LED" 2>/dev/null || true
 elif [ -x /usr/local/bin/fioren-hwctl ]; then
-    /usr/local/bin/fioren-hwctl -q kbd restore || true
+    /usr/local/bin/fioren-hwctl -q kbd set "$KBD_VAL" || true
 fi
 pkill -HUP -x fioren-numpad 2>/dev/null || true
