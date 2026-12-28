@@ -1178,10 +1178,9 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
         else if (sym == XKB_KEY_m || sym == XKB_KEY_M) toggle_sound_mute();
         else if (sym == XKB_KEY_b || sym == XKB_KEY_B) cc_toggle_charge();
         else if (sym == XKB_KEY_Up || sym == XKB_KEY_k) {
-            if (g_cc_scroll > 0) { g_cc_scroll--; g_dirty = true; }
+            cc_scroll_by(-48.0);
         } else if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {
-            g_cc_scroll++;
-            g_dirty = true;
+            cc_scroll_by(48.0);
         }
         return;
     }

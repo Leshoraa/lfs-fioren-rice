@@ -2063,6 +2063,7 @@ static void cc_expand_group(int gidx);
 static void cc_collapse_group(void);
 static void cc_reset_notif_anims(void);
 static void cc_toggle_body_expand(uint32_t id);
+static void cc_scroll_by(double dy);
 static bool cc_is_notif_col(double x);
 static void nt_hist_remove_id(uint32_t id);
 static void nt_hist_clear_app(const char *app);
@@ -3232,9 +3233,7 @@ static void ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t
                 else if (hc->arg == 1) adjust_mic_vol(v < 0 ? g_cfg.vol_step_pct : -g_cfg.vol_step_pct);
                 else if (hc->arg == 2) adjust_backlight(v < 0 ? g_cfg.bl_step_pct : -g_cfg.bl_step_pct);
             } else if (cc_is_notif_col(g_ptr_x)) {
-                g_cc_scroll += (v > 0 ? 1 : -1);
-                if (g_cc_scroll < 0) g_cc_scroll = 0;
-                g_dirty = true;
+                cc_scroll_by(v * 2.4);
             }
             return;
         }

@@ -62,6 +62,33 @@ static double g_cc_grp_prog = 0.0;
 static double g_cc_grp_from = 0.0;
 static double g_cc_grp_t0 = 0.0;
 static bool g_cc_grp_anim = false;
+static double g_cc_scroll_y = 0.0;
+static double g_cc_scroll_target = 0.0;
+static double g_cc_scroll_max = 0.0;
+static double g_cc_scroll_last_ts = 0.0;
+
+static void cc_scroll_reset(void) {
+    g_cc_scroll = 0;
+    g_cc_scroll_y = 0.0;
+    g_cc_scroll_target = 0.0;
+    g_cc_scroll_max = 0.0;
+    g_cc_scroll_last_ts = anim_now_sec();
+}
+
+static void cc_scroll_by(double dy) {
+    if (g_cc_scroll_max <= 0.5) {
+        g_cc_scroll_target = 0.0;
+        return;
+    }
+    double nt = g_cc_scroll_target + dy;
+    if (nt < 0.0) nt = 0.0;
+    if (nt > g_cc_scroll_max) nt = g_cc_scroll_max;
+    if (fabs(nt - g_cc_scroll_target) > 0.01) {
+        g_cc_scroll_target = nt;
+        if (g_cc_scroll_last_ts <= 0.0) g_cc_scroll_last_ts = anim_now_sec();
+        g_dirty = true;
+    }
+}
 
 static double cc_body_prog(uint32_t id) {
     for (int i = 0; i < g_cc_nbody_exp; i++) {
@@ -102,7 +129,7 @@ static void cc_collapse_group(void) {
     g_cc_grp_from = g_cc_grp_prog;
     g_cc_grp_t0 = anim_now_sec();
     g_cc_grp_anim = true;
-    g_cc_scroll = 0;
+    cc_scroll_reset();
     g_dirty = true;
 }
 
@@ -112,10 +139,25 @@ static void cc_reset_notif_anims(void) {
     g_cc_grp_prog = 0.0;
     g_cc_grp_anim = false;
     g_cc_nbody_exp = 0;
-    g_cc_scroll = 0;
+    cc_scroll_reset();
 }
 
 static void cc_tick_notif_anims(double now) {
+    if (g_cc_scroll_last_ts <= 0.0) g_cc_scroll_last_ts = now;
+    double sdt = now - g_cc_scroll_last_ts;
+    g_cc_scroll_last_ts = now;
+    if (sdt > 0.05) sdt = 0.05;
+    if (sdt > 0.0) {
+        double diff = g_cc_scroll_target - g_cc_scroll_y;
+        if (fabs(diff) >= 0.25) {
+            double k = 1.0 - exp(-sdt * 18.0);
+            g_cc_scroll_y += diff * k;
+            if (fabs(g_cc_scroll_target - g_cc_scroll_y) < 0.25)
+                g_cc_scroll_y = g_cc_scroll_target;
+        } else {
+            g_cc_scroll_y = g_cc_scroll_target;
+        }
+    }
     if (g_cc_grp_anim) {
         double target = g_cc_expanded_app[0] ? 1.0 : 0.0;
         double t = (now - g_cc_grp_t0) / CC_GRP_ANIM_DUR;
@@ -421,6 +463,7 @@ static bool cc_split_needs_frame(void) {
         }
     }
     if (g_cc_grp_anim) active = true;
+    if (fabs(g_cc_scroll_target - g_cc_scroll_y) >= 0.25) active = true;
     for (int i = 0; i < g_cc_nbody_exp; i++) {
         if (g_cc_body_exp[i].anim) { active = true; break; }
     }
@@ -490,7 +533,7 @@ static void cc_expand_group(int gidx) {
         g_cc_grp_from = g_cc_grp_prog;
         g_cc_grp_t0 = anim_now_sec();
         g_cc_grp_anim = true;
-        g_cc_scroll = 0;
+        cc_scroll_reset();
         g_dirty = true;
     }
 }
@@ -1120,36 +1163,49 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
     double mh = 62.0;
     double my = y + 326.0 - mh;
     double clip_top = y + 32.0, clip_bot = my - 8.0;
+    double active_max_scroll = 0.0;
 
     if (g_nt_nhist == 0) {
+        g_cc_scroll_max = 0.0;
+        g_cc_scroll_target = 0.0;
+        g_cc_scroll_y = 0.0;
         draw_ln_text_c(cr, g_nt_dnd ? "Do Not Disturb active" : "No notifications",
                        g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
                        9.4, nx + nw * 0.5, (clip_top + clip_bot) * 0.5, with_alpha(g_pal.fg, 0.58 * a));
     } else {
         cairo_save(cr);
-        cairo_rectangle(cr, nx - 2.0, clip_top, nw + 4.0, clip_bot - clip_top);
+        cairo_rectangle(cr, nx - 2.0, clip_top, nw + 8.0, clip_bot - clip_top);
         cairo_clip(cr);
 
         double gp = g_cc_grp_prog;
         bool target_exp = (g_cc_expanded_app[0] != 0);
 
-        /* Grouped overview layer (fades & glides slightly upward when expanding into an app) */
+        /* Grouped overview layer: smooth pixel scroll, exact total height & bottom clamp */
         if (gp < 0.999) {
             double oa = a * (1.0 - gp);
             double oy_off = -10.0 * gp;
-            double gy = y + 36.0 + oy_off;
-            int shown = 0;
-            for (int g = g_cc_scroll; g < g_cc_ngroups && shown < 3 && gy < clip_bot; g++) {
+            double scr = target_exp ? 0.0 : g_cc_scroll_y;
+            double gy0 = y + 36.0 + oy_off - scr;
+            double gy = gy0;
+            double last_gap = 0.0;
+            double last_tail = 0.0;
+            for (int g = 0; g < g_cc_ngroups; g++) {
                 CcNotifGroup *ng = &g_cc_groups[g];
                 int extra = ng->count - 1;
                 double ch = cc_draw_notif_card(cr, nx, gy, nw, &g_nt_hist[ng->first_idx],
                                                ng->app, extra, oa, !target_exp, clip_top, clip_bot);
-                gy += ch + (extra >= 2 ? 14.0 : (extra == 1 ? 10.5 : 7.0));
-                shown++;
+                last_tail = (extra >= 2 ? 8.0 : (extra == 1 ? 4.5 : 0.0));
+                last_gap = (extra >= 2 ? 14.0 : (extra == 1 ? 10.5 : 7.0));
+                gy += ch + last_gap;
+            }
+            if (!target_exp && g_cc_ngroups > 0) {
+                double total_h = (gy - last_gap + last_tail) - gy0;
+                double vis_h = clip_bot - (y + 36.0);
+                active_max_scroll = total_h > vis_h ? (total_h - vis_h) : 0.0;
             }
         }
 
-        /* Expanded app subrows layer (smooth fade & slide down + growing accent rail) */
+        /* Expanded app subrows layer: pinned header + smooth scrolling subrow viewport */
         if (gp > 0.001 && g_cc_grp_shown[0]) {
             double ea = a * gp;
             double ey_off = (1.0 - gp) * 14.0;
@@ -1179,26 +1235,62 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
                     g_hits[g_nhits++] = (HitBox){ nx + nw - 28.0, y + 33.0, 30.0, 20.0, HIT_CC_NT_CLEAR_APP, 0 };
             }
 
-            double sy0 = y + 57.0 + ey_off;
+            double sub_top = y + 54.0 + ey_off;
+            cairo_save(cr);
+            cairo_rectangle(cr, nx - 2.0, sub_top, nw + 8.0, clip_bot - sub_top);
+            cairo_clip(cr);
+
+            double scr = target_exp ? g_cc_scroll_y : 0.0;
+            double sy0 = y + 57.0 + ey_off - scr;
             double sy = sy0;
-            int shown = 0, skipped = 0;
-            for (int i = 0; i < g_nt_nhist && shown < 4 && sy < clip_bot; i++) {
+            int shown = 0;
+            for (int i = 0; i < g_nt_nhist; i++) {
                 const char *ap = g_nt_hist[i].app[0] ? g_nt_hist[i].app : g_cfg.notify_app_fallback;
                 if (strcasecmp(ap, app_key) != 0) continue;
-                if (skipped < g_cc_scroll) { skipped++; continue; }
                 double row_h = cc_draw_subrow(cr, nx + 13.0, sy, nw - 13.0, &g_nt_hist[i],
-                                              ea, target_exp, clip_top, clip_bot);
+                                              ea, target_exp, sub_top, clip_bot);
                 sy += row_h + 6.0;
                 shown++;
             }
             if (shown > 0) {
-                double rail_h = (sy - 6.0 - sy0) * gp;
+                double total_h = (sy - 6.0) - sy0;
+                double rail_h = total_h * gp;
                 if (rail_h > 1.0) {
                     set_color(cr, with_alpha(g_pal.color12, 0.42 * ea));
                     cairo_rectangle(cr, nx + 4.5, sy0, 1.5, rail_h);
                     cairo_fill(cr);
                 }
+                if (target_exp) {
+                    double vis_h = clip_bot - (y + 57.0);
+                    active_max_scroll = total_h > vis_h ? (total_h - vis_h) : 0.0;
+                }
             }
+            cairo_restore(cr);
+        }
+
+        /* Subtle 2px scrollbar thumb when content exceeds viewport */
+        g_cc_scroll_max = active_max_scroll;
+        if (g_cc_scroll_target > g_cc_scroll_max) {
+            g_cc_scroll_target = g_cc_scroll_max;
+            g_dirty = true;
+        }
+        if (g_cc_scroll_y > g_cc_scroll_max + 0.25) {
+            g_cc_scroll_y += (g_cc_scroll_max - g_cc_scroll_y) * 0.35;
+            if (fabs(g_cc_scroll_max - g_cc_scroll_y) < 0.25) g_cc_scroll_y = g_cc_scroll_max;
+        }
+        if (g_cc_scroll_max > 1.0) {
+            double sb_top = (target_exp ? (y + 58.0) : (y + 38.0));
+            double sb_h = (clip_bot - 4.0) - sb_top;
+            double vis_h = sb_h;
+            double tot_h = vis_h + g_cc_scroll_max;
+            double thumb_h = fmax(20.0, sb_h * (vis_h / tot_h));
+            double frac = g_cc_scroll_y / g_cc_scroll_max;
+            if (frac < 0.0) frac = 0.0;
+            if (frac > 1.0) frac = 1.0;
+            double thumb_y = sb_top + (sb_h - thumb_h) * frac;
+            rounded_rect(cr, nx + nw + 4.0, thumb_y, 2.0, thumb_h, 1.0);
+            set_color(cr, with_alpha(g_pal.fg, 0.26 * a));
+            cairo_fill(cr);
         }
 
         cairo_restore(cr);
