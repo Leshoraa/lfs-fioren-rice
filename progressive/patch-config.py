@@ -66,6 +66,7 @@ for old, new in repls:
 for pat in (
     r'^[ \t]*\["MODKEY\|SHIFT",[ \t]*"s",[ \t]*"togglemode",[ \t]*None\],.*\n',
     r'^[ \t]*\["MODKEY\|CTRL",[ \t]*"s",[ \t]*"flydown",[ \t]*None\],.*\n',
+    r'^[ \t]*\["MODKEY",[ \t]*"c",[ \t]*"cameracenter",[ \t]*None\],.*\n',
 ):
     s2, n = re.subn(pat, "", s, flags=re.MULTILINE)
     if n:
@@ -77,6 +78,8 @@ if anchor in s:
     ins_at = anchor
     for key, line in [
         ('["MODKEY", "e", "spawn", "fioren-fm"]', '    ["MODKEY", "e", "spawn", "fioren-fm"],\n'),
+        ('    ["MODKEY", "b", "spawn", "firefox"],\n', '    ["MODKEY", "b", "spawn", "firefox"],\n'),
+        ('["MODKEY", "c", "spawn",', '    ["MODKEY", "c", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/codium\\" ]; then exec \\"$HOME/.local/bin/codium\\"; fi; f=\\"\\"; [ -e /proc/self/ns/user ] || f=\\"--no-sandbox\\"; exec codium --ozone-platform-hint=auto $f\'"],\n'),
         ("RTMIN+1", '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'),
         ("RTMIN+2", '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'),
         ("RTMIN+3", '    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],\n'),

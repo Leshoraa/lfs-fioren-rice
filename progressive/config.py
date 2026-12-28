@@ -250,6 +250,8 @@ keys = [
     ["MODKEY", "t", "spawn", "underterm"],
     ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],
     ["MODKEY", "e", "spawn", "fioren-fm"],
+    ["MODKEY", "b", "spawn", "firefox"],
+    ["MODKEY", "c", "spawn", "sh -c 'if [ -x \"$HOME/.local/bin/codium\" ]; then exec \"$HOME/.local/bin/codium\"; fi; f=\"\"; [ -e /proc/self/ns/user ] || f=\"--no-sandbox\"; exec codium --ozone-platform-hint=auto $f'"],
     ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],
     ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],
     ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],
@@ -278,7 +280,6 @@ keys = [
     ["MODKEY|SHIFT", "Tab", "focusprev", None],
     ["MODKEY", "Up", "focusup", None],
     ["MODKEY", "Down", "focusdown", None],
-    ["MODKEY", "c", "cameracenter", None],
     ["MODKEY", "grave", "cameraoverview", None],    # zoom out to see every system, again to return
     ["MODKEY", "0", "camerareset", None],
     # Zoom hanya lewat SUPER+ALT + 2-finger scroll

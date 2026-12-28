@@ -1865,6 +1865,8 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["MODKEY", "t", "spawn", "underterm"],\n'
             '    ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],\n'
             '    ["MODKEY", "e", "spawn", "fioren-fm"],\n'
+            '    ["MODKEY", "b", "spawn", "firefox"],\n'
+            '    ["MODKEY", "c", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/codium\\" ]; then exec \\"$HOME/.local/bin/codium\\"; fi; f=\\"\\"; [ -e /proc/self/ns/user ] || f=\\"--no-sandbox\\"; exec codium --ozone-platform-hint=auto $f\'"],\n'
             '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'
             '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'
             '    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],\n'
@@ -1891,6 +1893,10 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["MODKEY", "Down", "focuschild", None],',
             '    ["MODKEY", "Up", "focusup", None],\n'
             '    ["MODKEY", "Down", "focusdown", None],'
+        ),
+        (
+            '    ["MODKEY", "c", "cameracenter", None],\n',
+            ''
         ),
         (
             '    ["MODKEY", "equal", "zoomin", None],\n'
