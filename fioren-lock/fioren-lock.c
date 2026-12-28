@@ -304,8 +304,8 @@ static void load_theme(void) {
         else if (sscanf(line, "palette = 13=%63s", val) == 1) g_theme.secondary = hex_col(val, 1.0);
     }
     fclose(f);
-    /* Exact fioren-bar border formula: mix_black(color1, 0.68, 1.0) */
-    g_theme.border = (Color){ g_theme.err.r * 0.68, g_theme.err.g * 0.68, g_theme.err.b * 0.68, 1.0 };
+    /* Exact fioren-bar border formula: mix_black(color1, 0.68, 1.0) = color1 * (1 - 0.68) */
+    g_theme.border = (Color){ g_theme.err.r * 0.32, g_theme.err.g * 0.32, g_theme.err.b * 0.32, 1.0 };
 }
 
 static void load_wallpaper_path(void) {
@@ -1127,7 +1127,8 @@ static void render_output(OutputLock *ol, bool need_cb) {
         set_c(cr, with_a(g_theme.bg, ui_a));
         cairo_fill_preserve(cr);
         Color lock_ic = mix_col(mix_col(g_theme.accent, g_theme.fg, g_focus_anim * 0.5), g_theme.err, g_err_anim);
-        Color bcol = with_a(lock_ic, 0.90 * ui_a);
+        Color bcol = mix_col(g_theme.border, g_theme.err, g_err_anim);
+        bcol.a = ui_a;
         set_c(cr, bcol);
         cairo_set_line_width(cr, BAR_BORDER_W);
         cairo_stroke(cr);
@@ -1197,7 +1198,7 @@ static void render_output(OutputLock *ol, bool need_cb) {
         rounded_rect(cr, mx + ins, my + ins, mw - BAR_BORDER_W, mh - BAR_BORDER_W, rad);
         set_c(cr, with_a(g_theme.bg, ui_a));
         cairo_fill_preserve(cr);
-        set_c(cr, with_a(g_theme.accent, 0.90 * ui_a));
+        set_c(cr, with_a(g_theme.border, ui_a));
         cairo_set_line_width(cr, BAR_BORDER_W);
         cairo_stroke(cr);
 
@@ -1235,7 +1236,7 @@ static void render_output(OutputLock *ol, bool need_cb) {
                 double iy = mbcy - bs * 0.5;
 
                 rounded_rect(cr, ix, iy, bs, bs, 6.0);
-                set_c(cr, with_a(g_theme.accent, 0.90 * body_a));
+                set_c(cr, with_a(g_theme.border, body_a));
                 cairo_set_line_width(cr, 1.0);
                 cairo_stroke(cr);
                 draw_text_c(cr, "\U000f0387", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
@@ -1315,7 +1316,7 @@ static void render_output(OutputLock *ol, bool need_cb) {
         cairo_restore(cr);
 
         rounded_rect(cr, sx + ins, sy + ins, STATUS_W - BAR_BORDER_W, BAR_H - BAR_BORDER_W, BAR_RADIUS);
-        set_c(cr, with_a(g_theme.accent, 0.90 * ui_a));
+        set_c(cr, with_a(g_theme.border, ui_a));
         cairo_set_line_width(cr, BAR_BORDER_W);
         cairo_stroke(cr);
     }
