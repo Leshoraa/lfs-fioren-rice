@@ -6,25 +6,25 @@
 
 #define PWR_COUNT 5
 
-static int g_pwr_sel = 0;         /* 0=Lock, 1=Suspend, 2=Logout, 3=Reboot, 4=Poweroff */
-static int g_pwr_confirm = -1;    /* -1=menu, 2..4=awaiting confirmation */
+static int g_pwr_sel = 3;         /* 0=Poweroff, 1=Reboot, 2=Suspend, 3=Lock, 4=Logout */
+static int g_pwr_confirm = -1;    /* -1=menu, 0/1/4=awaiting confirmation */
 static int g_pwr_confirm_sel = 1; /* 0=Cancel, 1=Confirm action */
 
-static const char *const PWR_ICOS[PWR_COUNT]  = { "\uf023", "\U000f0f65", "\uf08b", "\uf021", "\uf011" };
-static const char *const PWR_NAMES[PWR_COUNT] = { "Lock", "Suspend", "Logout", "Reboot", "Poweroff" };
-static const char *const PWR_KEYS[PWR_COUNT]  = { "l", "s", "e", "r", "p" };
+static const char *const PWR_ICOS[PWR_COUNT]  = { "\uf011", "\uf021", "\U000f0f65", "\uf023", "\uf08b" };
+static const char *const PWR_NAMES[PWR_COUNT] = { "Poweroff", "Reboot", "Suspend", "Lock", "Logout" };
+static const char *const PWR_KEYS[PWR_COUNT]  = { "p", "r", "s", "l", "e" };
 static const char *const PWR_PROMPTS[PWR_COUNT] = {
+    "Poweroff system now?",
+    "Reboot system now?",
     "",
     "",
     "Exit compositor now?",
-    "Reboot system now?",
-    "Poweroff system now?",
 };
 
 static void pwr_on_open(void) {
     g_pwr_confirm = -1;
     g_pwr_confirm_sel = 1;
-    if (g_pwr_sel < 0 || g_pwr_sel >= PWR_COUNT) g_pwr_sel = 0;
+    if (g_pwr_sel < 0 || g_pwr_sel >= PWR_COUNT) g_pwr_sel = 3;
 }
 
 static void pwr_exec(int idx) {
@@ -32,11 +32,17 @@ static void pwr_exec(int idx) {
     switch (idx) {
     case 0:
         spawn_cmd(
-            "if command -v fioren-lock >/dev/null 2>&1 && ! pgrep -x fioren-lock >/dev/null 2>&1; then "
-            "setsid fioren-lock </dev/null >/dev/null 2>&1 & fi"
+            "if command -v doas >/dev/null 2>&1 && doas -n /sbin/poweroff 2>/dev/null; then :; "
+            "else exec underterm -e su -c /sbin/poweroff; fi"
         );
         break;
     case 1:
+        spawn_cmd(
+            "if command -v doas >/dev/null 2>&1 && doas -n /sbin/reboot 2>/dev/null; then :; "
+            "else exec underterm -e su -c /sbin/reboot; fi"
+        );
+        break;
+    case 2:
         spawn_cmd(
             "if command -v fioren-lock >/dev/null 2>&1 && ! pgrep -x fioren-lock >/dev/null 2>&1; then "
             "setsid fioren-lock </dev/null >/dev/null 2>&1 & sleep 0.5; fi; "
@@ -51,20 +57,14 @@ static void pwr_exec(int idx) {
             "else exec underterm -e su -c 'sync && echo mem > /sys/power/state'; fi"
         );
         break;
-    case 2:
-        spawn_cmd("progressivectl quit");
-        break;
     case 3:
         spawn_cmd(
-            "if command -v doas >/dev/null 2>&1 && doas -n /sbin/reboot 2>/dev/null; then :; "
-            "else exec underterm -e su -c /sbin/reboot; fi"
+            "if command -v fioren-lock >/dev/null 2>&1 && ! pgrep -x fioren-lock >/dev/null 2>&1; then "
+            "setsid fioren-lock </dev/null >/dev/null 2>&1 & fi"
         );
         break;
     case 4:
-        spawn_cmd(
-            "if command -v doas >/dev/null 2>&1 && doas -n /sbin/poweroff 2>/dev/null; then :; "
-            "else exec underterm -e su -c /sbin/poweroff; fi"
-        );
+        spawn_cmd("progressivectl quit");
         break;
     default:
         break;
@@ -74,7 +74,7 @@ static void pwr_exec(int idx) {
 static void pwr_activate(int idx) {
     if (idx < 0 || idx >= PWR_COUNT) return;
     g_pwr_sel = idx;
-    if (idx <= 1) {
+    if (idx == 2 || idx == 3) {
         pwr_exec(idx);
     } else {
         g_pwr_confirm = idx;
@@ -111,15 +111,15 @@ static void pwr_handle_keysym(xkb_keysym_t sym) {
         g_dirty = true;
     } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) {
         pwr_activate(g_pwr_sel);
-    } else if (sym == XKB_KEY_l || sym == XKB_KEY_L) {
-        pwr_activate(0);
-    } else if (sym == XKB_KEY_s || sym == XKB_KEY_S) {
-        pwr_activate(1);
-    } else if (sym == XKB_KEY_e || sym == XKB_KEY_E) {
-        pwr_activate(2);
-    } else if (sym == XKB_KEY_r || sym == XKB_KEY_R) {
-        pwr_activate(3);
     } else if (sym == XKB_KEY_p || sym == XKB_KEY_P) {
+        pwr_activate(0);
+    } else if (sym == XKB_KEY_r || sym == XKB_KEY_R) {
+        pwr_activate(1);
+    } else if (sym == XKB_KEY_s || sym == XKB_KEY_S) {
+        pwr_activate(2);
+    } else if (sym == XKB_KEY_l || sym == XKB_KEY_L) {
+        pwr_activate(3);
+    } else if (sym == XKB_KEY_e || sym == XKB_KEY_E) {
         pwr_activate(4);
     }
 }

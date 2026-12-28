@@ -1,8 +1,9 @@
 /*
  * fioren-lock — lightweight Wayland session lockscreen (ext-session-lock-v1)
- * Flat OLED editorial aesthetic with Progressive-inspired orbital rings,
- * smooth natural animations, top-capsule morphing music controller (Super+N
- * or hover), and bottom-left track indicator.
+ * Flat OLED editorial aesthetic with cached backdrop/text layers, smooth
+ * self-rotating Progressive-style orbital rings, natural animations,
+ * top-capsule morphing music controller (Super+N or hover), and bottom-left
+ * track indicator.
  */
 #define _GNU_SOURCE
 #include <cairo.h>
@@ -46,6 +47,8 @@
 #endif
 
 #define ORBIT_R_MAIN     416.0
+#define ORBIT_OMEGA        0.16   /* rad/s: calm full revolution ~39s */
+#define ORBIT_IDLE_DT      0.032  /* ~31 FPS idle orbit pacing (silky & ultra-light) */
 #define CAP_W_CLOSED     290.0
 #define CAP_H_CLOSED      34.0
 #define CAP_W_OPEN       396.0
@@ -79,8 +82,14 @@ typedef struct OutputLock {
     int w, h;
     bool configured;
     ShmBuf bufs[2];
-    cairo_surface_t *wp_surf;
-    int wp_w, wp_h;
+    /* Pre-baked caches: zero radial gradients & zero Pango layout work per frame! */
+    cairo_surface_t *bg_surf;
+    cairo_surface_t *static_surf;
+    cairo_surface_t *cap_surf;
+    int cache_w, cache_h;
+    bool static_dirty;
+    bool cap_dirty;
+    int full_damage;
 } OutputLock;
 
 /* Wayland globals */
@@ -144,7 +153,7 @@ static bool g_locked = false;
 static bool g_unlocking = false;
 static int g_exit_code = 0;
 
-/* Animation state (zero continuous polling when idle) */
+/* Animation state */
 static double g_start_ts = 0.0;
 static double g_unlock_ts = -100.0;
 static double g_shake_ts = -100.0;
@@ -157,13 +166,30 @@ static double g_focus_from = 0.0;
 static double g_focus_ts = -100.0;
 static bool g_focus_want = false;
 static double g_bullet_ts[MAX_SHOW_DOTS];
-static double g_orbit_phase = 0.15;
-static double g_orbit_from = 0.15;
-static double g_orbit_target = 0.15;
-static double g_orbit_ts = -100.0;
+static double g_orbit_nudge = 0.0;
+static double g_orbit_nudge_from = 0.0;
+static double g_orbit_nudge_target = 0.0;
+static double g_orbit_nudge_ts = -100.0;
 static double g_caret_t0 = 0.0;
+static double g_last_orbit_draw = -100.0;
 static int g_last_min = -1;
 static bool g_dirty = true;
+
+/* Cached Pango font descriptions / layouts inside password & media drawer */
+static void mark_all_static_dirty(void) {
+    OutputLock *ol;
+    wl_list_for_each(ol, &g_outputs, link) {
+        ol->static_dirty = true;
+        ol->full_damage = 2;
+    }
+}
+static void mark_all_cap_dirty(void) {
+    OutputLock *ol;
+    wl_list_for_each(ol, &g_outputs, link) {
+        ol->cap_dirty = true;
+        ol->full_damage = 2;
+    }
+}
 
 /* Utilities */
 static void wipe_mem(void *p, size_t n) {
@@ -286,37 +312,44 @@ static void load_wallpaper_path(void) {
 /* Media helpers */
 static void refresh_media(void) {
     g_media_poll_ts = now_sec();
+    char prev_line[192];
+    bool prev_play = g_media_playing;
+    snprintf(prev_line, sizeof(prev_line), "%s", g_media);
+
     g_media[0] = 0;
     g_media_artist[0] = 0;
     g_media_title[0] = 0;
     g_media_active = false;
     g_media_playing = false;
     FILE *mp = popen("playerctl metadata --format '{{status}}\t{{artist}}\t{{title}}' 2>/dev/null", "r");
-    if (!mp) return;
-    char line[384];
-    if (fgets(line, sizeof(line), mp)) {
-        size_t n = strlen(line);
-        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-        char *t1 = strchr(line, '\t');
-        if (t1) {
-            *t1++ = 0;
-            char *t2 = strchr(t1, '\t');
-            if (t2) *t2++ = 0;
-            if (!strcmp(line, "Playing") || !strcmp(line, "Paused")) {
-                g_media_active = true;
-                g_media_playing = !strcmp(line, "Playing");
-                if (t1[0]) snprintf(g_media_artist, sizeof(g_media_artist), "%.95s", t1);
-                if (t2 && t2[0]) snprintf(g_media_title, sizeof(g_media_title), "%.127s", t2);
-                if (g_media_artist[0] && g_media_title[0])
-                    snprintf(g_media, sizeof(g_media), "%s \u2014 %s", g_media_artist, g_media_title);
-                else if (g_media_title[0])
-                    snprintf(g_media, sizeof(g_media), "%s", g_media_title);
-                else if (g_media_artist[0])
-                    snprintf(g_media, sizeof(g_media), "%s", g_media_artist);
+    if (mp) {
+        char line[384];
+        if (fgets(line, sizeof(line), mp)) {
+            size_t n = strlen(line);
+            while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+            char *t1 = strchr(line, '\t');
+            if (t1) {
+                *t1++ = 0;
+                char *t2 = strchr(t1, '\t');
+                if (t2) *t2++ = 0;
+                if (!strcmp(line, "Playing") || !strcmp(line, "Paused")) {
+                    g_media_active = true;
+                    g_media_playing = !strcmp(line, "Playing");
+                    if (t1[0]) snprintf(g_media_artist, sizeof(g_media_artist), "%.95s", t1);
+                    if (t2 && t2[0]) snprintf(g_media_title, sizeof(g_media_title), "%.127s", t2);
+                    if (g_media_artist[0] && g_media_title[0])
+                        snprintf(g_media, sizeof(g_media), "%s \u2014 %s", g_media_artist, g_media_title);
+                    else if (g_media_title[0])
+                        snprintf(g_media, sizeof(g_media), "%s", g_media_title);
+                    else if (g_media_artist[0])
+                        snprintf(g_media, sizeof(g_media), "%s", g_media_artist);
+                }
             }
         }
+        pclose(mp);
     }
-    pclose(mp);
+    if (strcmp(prev_line, g_media) != 0 || prev_play != g_media_playing)
+        mark_all_static_dirty();
 }
 
 static void spawn_playerctl(const char *cmd) {
@@ -346,6 +379,9 @@ static void refresh_sys_info(bool force) {
     double now = now_sec();
     if (!force && now - g_sys_poll_ts < 5.0) return;
     g_sys_poll_ts = now;
+
+    int old_bat = g_bat_pct, old_tmp = g_temp_c;
+    bool old_ac = g_ac_online, old_wifi = g_wifi_on;
 
     g_bat_pct = -1;
     g_ac_online = false;
@@ -395,12 +431,15 @@ static void refresh_sys_info(bool force) {
         fclose(f);
     }
 
+    if (force || old_bat != g_bat_pct || old_tmp != g_temp_c ||
+        old_ac != g_ac_online || old_wifi != g_wifi_on)
+        mark_all_cap_dirty();
+
     if (force) refresh_media();
 }
 
 /* Smooth transition updaters */
 static void update_anims(double now) {
-    /* Top-capsule morph */
     double mt = g_media_want ? 1.0 : 0.0;
     if (g_media_anim_ts < 0.0) {
         g_media_anim = mt;
@@ -411,7 +450,6 @@ static void update_anims(double now) {
         else g_media_anim = g_media_anim_from + (mt - g_media_anim_from) * ease_out_cubic(dt / dur);
     }
 
-    /* Error palette transition */
     double et = g_wrong ? 1.0 : 0.0;
     if (g_err_ts < 0.0) {
         g_err_anim = et;
@@ -422,7 +460,6 @@ static void update_anims(double now) {
         else g_err_anim = g_err_from + (et - g_err_from) * ease_out_cubic(dt / dur);
     }
 
-    /* Focus glow transition */
     double ft = g_focus_want ? 1.0 : 0.0;
     if (g_focus_ts < 0.0) {
         g_focus_anim = ft;
@@ -433,22 +470,21 @@ static void update_anims(double now) {
         else g_focus_anim = g_focus_from + (ft - g_focus_from) * ease_out_cubic(dt / dur);
     }
 
-    /* Gentle interaction-driven orbital glide (0% CPU when resting) */
-    if (g_orbit_ts < 0.0) {
-        g_orbit_phase = g_orbit_target;
+    if (g_orbit_nudge_ts < 0.0) {
+        g_orbit_nudge = g_orbit_nudge_target;
     } else {
-        double dt = now - g_orbit_ts;
-        if (dt >= 0.65) { g_orbit_phase = g_orbit_target; g_orbit_ts = -100.0; }
-        else g_orbit_phase = g_orbit_from + (g_orbit_target - g_orbit_from) * ease_out_cubic(dt / 0.65);
+        double dt = now - g_orbit_nudge_ts;
+        if (dt >= 0.65) { g_orbit_nudge = g_orbit_nudge_target; g_orbit_nudge_ts = -100.0; }
+        else g_orbit_nudge = g_orbit_nudge_from + (g_orbit_nudge_target - g_orbit_nudge_from) * ease_out_cubic(dt / 0.65);
     }
 }
 
 static void nudge_orbit(double delta) {
     double now = now_sec();
     update_anims(now);
-    g_orbit_from = g_orbit_phase;
-    g_orbit_target += delta;
-    g_orbit_ts = now;
+    g_orbit_nudge_from = g_orbit_nudge;
+    g_orbit_nudge_target += delta;
+    g_orbit_nudge_ts = now;
 }
 
 static void set_media_want(bool want) {
@@ -459,7 +495,7 @@ static void set_media_want(bool want) {
     g_media_anim_from = g_media_anim;
     g_media_anim_ts = now;
     if (want) refresh_media();
-    nudge_orbit(want ? 0.14 : -0.06);
+    nudge_orbit(want ? 0.14 : -0.05);
     g_dirty = true;
 }
 
@@ -489,12 +525,13 @@ static void sync_focus_state(void) {
     g_dirty = true;
 }
 
-static bool anim_active(double now) {
+/* Fast vsync-driven animation vs calm ~31 FPS idle orbit rotation */
+static bool fast_anim_active(double now) {
     if (g_unlocking) return true;
     if (now - g_start_ts < 0.40) return true;
     if (g_shake_ts > 0.0 && now - g_shake_ts < 0.48) return true;
-    if (g_media_anim_ts >= 0.0 || g_err_ts >= 0.0 || g_focus_ts >= 0.0 || g_orbit_ts >= 0.0) return true;
-    if (g_pw_len > 0) return true; /* smooth caret breathing + bullet pop-in */
+    if (g_media_anim_ts >= 0.0 || g_err_ts >= 0.0 || g_focus_ts >= 0.0 || g_orbit_nudge_ts >= 0.0) return true;
+    if (g_pw_len > 0) return true;
     for (int i = 0; i < MAX_SHOW_DOTS; i++)
         if (g_bullet_ts[i] > 0.0 && now - g_bullet_ts[i] < 0.24) return true;
     return false;
@@ -525,7 +562,7 @@ static int media_hit_button(double vx, double vy, double vw) {
     return -1;
 }
 
-/* Wallpaper blur (3-pass separable box blur at half resolution) */
+/* Wallpaper blur (3-pass separable box blur, runs ONCE on lock start) */
 static void box_blur_h(const uint8_t *src, uint8_t *dst, int w, int h, int r) {
     double inv = 1.0 / (2 * r + 1);
     for (int y = 0; y < h; y++) {
@@ -572,52 +609,6 @@ static void box_blur_v(const uint8_t *src, uint8_t *dst, int w, int h, int r) {
             sr += pi[0] - po[0]; sg += pi[1] - po[1]; sb += pi[2] - po[2];
         }
     }
-}
-
-static cairo_surface_t *load_blurred_wp(const char *path, int dst_w, int dst_h) {
-    if (!path || !path[0] || dst_w <= 0 || dst_h <= 0) return NULL;
-    int iw = 0, ih = 0, ic = 0;
-    unsigned char *raw = stbi_load(path, &iw, &ih, &ic, 4);
-    if (!raw || iw <= 0 || ih <= 0) return NULL;
-
-    int bw = dst_w / 2, bh = dst_h / 2;
-    if (bw < 16) bw = 16;
-    if (bh < 16) bh = 16;
-    uint8_t *bufA = calloc((size_t)bw * bh * 4, 1);
-    uint8_t *bufB = calloc((size_t)bw * bh * 4, 1);
-    if (!bufA || !bufB) {
-        free(bufA); free(bufB); stbi_image_free(raw);
-        return NULL;
-    }
-
-    double src_ar = (double)iw / ih, dst_ar = (double)bw / bh;
-    double sx0 = 0, sy0 = 0, sw = iw, sh = ih;
-    if (src_ar > dst_ar) { sw = ih * dst_ar; sx0 = (iw - sw) * 0.5; }
-    else { sh = iw / dst_ar; sy0 = (ih - sh) * 0.5; }
-
-    for (int y = 0; y < bh; y++) {
-        int sy = (int)(sy0 + (y + 0.5) * sh / bh);
-        if (sy >= ih) sy = ih - 1;
-        for (int x = 0; x < bw; x++) {
-            int sx = (int)(sx0 + (x + 0.5) * sw / bw);
-            if (sx >= iw) sx = iw - 1;
-            const unsigned char *sp = raw + ((size_t)sy * iw + sx) * 4;
-            uint8_t *dp = bufA + ((size_t)y * bw + x) * 4;
-            dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = 255;
-        }
-    }
-    stbi_image_free(raw);
-
-    for (int pass = 0; pass < 3; pass++) {
-        box_blur_h(bufA, bufB, bw, bh, 5);
-        box_blur_v(bufB, bufA, bw, bh, 5);
-    }
-    free(bufB);
-
-    cairo_surface_t *s = cairo_image_surface_create_for_data(bufA, CAIRO_FORMAT_ARGB32, bw, bh, bw * 4);
-    static cairo_user_data_key_t k;
-    cairo_surface_set_user_data(s, &k, bufA, free);
-    return s;
 }
 
 /* Drawing primitives */
@@ -703,6 +694,166 @@ static void draw_diamond(cairo_t *cr, double cx, double cy, double r, Color fill
     cairo_restore(cr);
 }
 
+/* Pre-bake wallpaper blur + vignette once per output size (eliminates per-frame sqrt!) */
+static cairo_surface_t *build_bg_surface(const char *wp_path, int W, int H) {
+    cairo_surface_t *bg = cairo_image_surface_create(CAIRO_FORMAT_RGB24, W, H);
+    cairo_t *cr = cairo_create(bg);
+    set_c(cr, g_theme.bg);
+    cairo_paint(cr);
+
+    if (wp_path && wp_path[0]) {
+        int iw = 0, ih = 0, ic = 0;
+        unsigned char *raw = stbi_load(wp_path, &iw, &ih, &ic, 4);
+        if (raw && iw > 0 && ih > 0) {
+            int bw = W / 2, bh = H / 2;
+            if (bw < 16) bw = 16;
+            if (bh < 16) bh = 16;
+            uint8_t *bufA = calloc((size_t)bw * bh * 4, 1);
+            uint8_t *bufB = calloc((size_t)bw * bh * 4, 1);
+            if (bufA && bufB) {
+                double src_ar = (double)iw / ih, dst_ar = (double)bw / bh;
+                double sx0 = 0, sy0 = 0, sw = iw, sh = ih;
+                if (src_ar > dst_ar) { sw = ih * dst_ar; sx0 = (iw - sw) * 0.5; }
+                else { sh = iw / dst_ar; sy0 = (ih - sh) * 0.5; }
+                for (int y = 0; y < bh; y++) {
+                    int sy = (int)(sy0 + (y + 0.5) * sh / bh);
+                    if (sy >= ih) sy = ih - 1;
+                    for (int x = 0; x < bw; x++) {
+                        int sx = (int)(sx0 + (x + 0.5) * sw / bw);
+                        if (sx >= iw) sx = iw - 1;
+                        const unsigned char *sp = raw + ((size_t)sy * iw + sx) * 4;
+                        uint8_t *dp = bufA + ((size_t)y * bw + x) * 4;
+                        dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = 255;
+                    }
+                }
+                for (int pass = 0; pass < 3; pass++) {
+                    box_blur_h(bufA, bufB, bw, bh, 5);
+                    box_blur_v(bufB, bufA, bw, bh, 5);
+                }
+                cairo_surface_t *wp = cairo_image_surface_create_for_data(
+                    bufA, CAIRO_FORMAT_RGB24, bw, bh, bw * 4);
+                cairo_save(cr);
+                cairo_scale(cr, (double)W / bw, (double)H / bh);
+                cairo_set_source_surface(cr, wp, 0, 0);
+                cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+                cairo_paint_with_alpha(cr, 0.72);
+                cairo_restore(cr);
+                cairo_surface_destroy(wp);
+            }
+            free(bufA);
+            free(bufB);
+            stbi_image_free(raw);
+        }
+    }
+
+    cairo_pattern_t *vig = cairo_pattern_create_radial(
+        W * 0.5, H * 0.5, H * 0.14, W * 0.5, H * 0.5, W * 0.68);
+    cairo_pattern_add_color_stop_rgba(vig, 0.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.24);
+    cairo_pattern_add_color_stop_rgba(vig, 0.62, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.56);
+    cairo_pattern_add_color_stop_rgba(vig, 1.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.86);
+    cairo_set_source(cr, vig);
+    cairo_paint(cr);
+    cairo_pattern_destroy(vig);
+
+    cairo_destroy(cr);
+    cairo_surface_flush(bg);
+    return bg;
+}
+
+/* Pre-bake flat clock, date, divider lines, username, bottom track & hint */
+static void rebuild_static_surface(OutputLock *ol) {
+    int W = ol->w, H = ol->h;
+    if (ol->static_surf) cairo_surface_destroy(ol->static_surf);
+    ol->static_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+    cairo_t *cr = cairo_create(ol->static_surf);
+
+    double sc = lock_scale(W, H);
+    double vw = W / sc, vh = H / sc;
+    double cx = vw * 0.5, cy = vh * 0.5;
+    cairo_scale(cr, sc, sc);
+
+    time_t tt = time(NULL);
+    struct tm *tm = localtime(&tt);
+    g_last_min = tm ? tm->tm_min : -1;
+    char clock_s[16] = "00:00", date_s[64] = "";
+    if (tm) {
+        strftime(clock_s, sizeof(clock_s), "%I:%M", tm);
+        strftime(date_s, sizeof(date_s), "%A  \u00b7  %d %B %Y", tm);
+        for (char *p = date_s; *p; p++)
+            if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 32);
+    }
+
+    draw_text_c(cr, clock_s, g_theme.font_serif, PANGO_WEIGHT_NORMAL, PANGO_STYLE_ITALIC,
+                148.0, 2000, cx, cy - 114.0, with_a(g_theme.fg, 0.96));
+    draw_text_c(cr, date_s, g_theme.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                13.0, 3200, cx, cy - 22.0, with_a(g_theme.fg, 0.64));
+
+    set_c(cr, with_a(g_theme.fg, 0.16));
+    cairo_rectangle(cr, cx - 110.0, cy + 12.0, 94.0, 1.0);
+    cairo_rectangle(cr, cx + 16.0, cy + 12.0, 94.0, 1.0);
+    cairo_fill(cr);
+
+    draw_text_c(cr, g_user, g_theme.font_serif, PANGO_WEIGHT_NORMAL, PANGO_STYLE_ITALIC,
+                21.0, 800, cx, cy + 70.0, with_a(g_theme.fg, 0.88));
+
+    char med_line[256];
+    if (g_media[0])
+        snprintf(med_line, sizeof(med_line), "%s   %s", g_media_playing ? "\U000f0387" : "\U000f03e4", g_media);
+    else
+        snprintf(med_line, sizeof(med_line), "\U000f0387   No media playing");
+    draw_text_l_ellip(cr, med_line, g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                      11.0, 300, 34.0, vh - 30.0, vw * 0.48,
+                      with_a(g_theme.fg, g_media[0] ? 0.56 : 0.46));
+
+    draw_text_r(cr, "super+n media   \u00b7   enter unlock   \u00b7   esc clear", g_theme.font_main,
+                PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 10.8, 400,
+                vw - 34.0, vh - 30.0, with_a(g_theme.fg, 0.46));
+
+    cairo_destroy(cr);
+    cairo_surface_flush(ol->static_surf);
+    ol->static_dirty = false;
+}
+
+/* Pre-bake top capsule status row (zero Pango per frame when collapsed!) */
+static void rebuild_cap_surface(OutputLock *ol) {
+    double sc = lock_scale(ol->w, ol->h);
+    int cw = (int)ceil(CAP_W_CLOSED * sc) + 2;
+    int ch = (int)ceil(CAP_H_CLOSED * sc) + 2;
+    if (ol->cap_surf) cairo_surface_destroy(ol->cap_surf);
+    ol->cap_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cw, ch);
+    cairo_t *cr = cairo_create(ol->cap_surf);
+    cairo_scale(cr, sc, sc);
+
+    char bat_s[32], tmp_s[32];
+    if (g_bat_pct >= 0) snprintf(bat_s, sizeof(bat_s), "%s  %d%%", g_ac_online ? "\uf0e7" : "\uf241", g_bat_pct);
+    else snprintf(bat_s, sizeof(bat_s), "\uf0e7  AC");
+    if (g_temp_c >= 0) snprintf(tmp_s, sizeof(tmp_s), "%d\u00b0C", g_temp_c);
+    else snprintf(tmp_s, sizeof(tmp_s), "--\u00b0C");
+
+    double tcy = 17.0;
+    draw_text_c(cr, g_host, g_theme.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
+                11.8, 1200, 36.0, tcy, with_a(g_theme.fg, 0.90));
+    set_c(cr, with_a(g_theme.fg, 0.25));
+    cairo_rectangle(cr, 68.0, tcy - 6.0, 1.0, 12.0);
+    cairo_fill(cr);
+
+    draw_text_c(cr, g_wifi_on ? "\U000f0928" : "\U000f092f", g_theme.font_main,
+                PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 13.2, 0,
+                92.0, tcy, with_a(g_theme.fg, g_wifi_on ? 0.84 : 0.40));
+    draw_text_c(cr, tmp_s, g_theme.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                11.5, 0, 138.0, tcy, with_a(g_theme.fg, 0.74));
+    set_c(cr, with_a(g_theme.fg, 0.25));
+    cairo_rectangle(cr, 170.0, tcy - 6.0, 1.0, 12.0);
+    cairo_fill(cr);
+
+    draw_text_c(cr, bat_s, g_theme.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
+                11.8, 0, 216.0, tcy, with_a(g_theme.fg, 0.90));
+
+    cairo_destroy(cr);
+    cairo_surface_flush(ol->cap_surf);
+    ol->cap_dirty = false;
+}
+
 static void draw_orbit_rings(cairo_t *cr, double cx, double cy, double r_main,
                              double phase, double err_t, double a) {
     Color base = mix_col(g_theme.fg, g_theme.err, err_t);
@@ -731,7 +882,7 @@ static void draw_orbit_rings(cairo_t *cr, double cx, double cy, double r_main,
     set_c(cr, with_a(base, 0.08 * a));
     cairo_set_line_width(cr, 0.9);
     cairo_stroke(cr);
-    double ang2 = phase * 0.65 + 2.35;
+    double ang2 = -phase * 0.65 + 2.35;
     double sx2 = cos(ang2) * r_main * 1.12;
     double sy2 = sin(ang2) * r_main * 1.12;
     cairo_restore(cr);
@@ -748,7 +899,7 @@ static void draw_orbit_rings(cairo_t *cr, double cx, double cy, double r_main,
     set_c(cr, with_a(base, 0.72 * a));
     cairo_fill(cr);
 
-    /* Primary diamond satellite + soft halo + trailing arc */
+    /* Primary diamond satellite + halo + trailing arc */
     double ang1 = phase - 0.85;
     double sx1 = cx + cos(ang1) * r_main;
     double sy1 = cy + sin(ang1) * r_main;
@@ -822,6 +973,7 @@ static ShmBuf *acquire_buf(OutputLock *ol) {
     b->size = size;
     b->w = ol->w;
     b->h = ol->h;
+    ol->full_damage = 2;
     return b;
 }
 
@@ -830,21 +982,32 @@ static void on_frame_done(void *data, struct wl_callback *cb, uint32_t t) {
     OutputLock *ol = data;
     wl_callback_destroy(cb);
     if (ol->frame_cb == cb) ol->frame_cb = NULL;
-    if (anim_active(now_sec())) g_dirty = true;
+    if (fast_anim_active(now_sec())) g_dirty = true;
 }
 static const struct wl_callback_listener g_frame_cb_l = { .done = on_frame_done };
 
-static void render_output(OutputLock *ol, bool need_anim) {
+static void ensure_caches(OutputLock *ol) {
+    if (!ol->bg_surf || ol->cache_w != ol->w || ol->cache_h != ol->h) {
+        if (ol->bg_surf) cairo_surface_destroy(ol->bg_surf);
+        ol->bg_surf = build_bg_surface(g_wp_path, ol->w, ol->h);
+        ol->cache_w = ol->w;
+        ol->cache_h = ol->h;
+        ol->static_dirty = true;
+        ol->cap_dirty = true;
+        ol->full_damage = 2;
+    }
+    if (!ol->static_surf || ol->static_dirty)
+        rebuild_static_surface(ol);
+    if (!ol->cap_surf || ol->cap_dirty)
+        rebuild_cap_surface(ol);
+}
+
+static void render_output(OutputLock *ol, bool need_cb) {
     if (!ol->configured || !ol->lock_surface || ol->w <= 0 || ol->h <= 0) return;
     ShmBuf *b = acquire_buf(ol);
     if (!b) return;
 
-    if (!ol->wp_surf || ol->wp_w != ol->w || ol->wp_h != ol->h) {
-        if (ol->wp_surf) cairo_surface_destroy(ol->wp_surf);
-        ol->wp_surf = load_blurred_wp(g_wp_path, ol->w, ol->h);
-        ol->wp_w = ol->w;
-        ol->wp_h = ol->h;
-    }
+    ensure_caches(ol);
 
     double now = now_sec();
     update_anims(now);
@@ -852,10 +1015,11 @@ static void render_output(OutputLock *ol, bool need_anim) {
     double in_e = ease_out_cubic((now - g_start_ts) / 0.38);
     double out_e = g_unlocking ? ease_in_out_cubic((now - g_unlock_ts) / 0.26) : 0.0;
     double ui_a = in_e * (1.0 - out_e);
+    bool fading = (ui_a < 0.999);
     double ui_scale = (0.965 + 0.035 * in_e) * (1.0 + 0.030 * out_e);
     double ring_scale = (0.945 + 0.055 * in_e) * (1.0 + 0.045 * out_e);
+    double phase = 0.15 + (now - g_start_ts) * ORBIT_OMEGA + g_orbit_nudge;
 
-    /* Damped natural horizontal shake on wrong password */
     double shake_x = 0.0;
     if (g_shake_ts > 0.0) {
         double dt = now - g_shake_ts;
@@ -870,77 +1034,60 @@ static void render_output(OutputLock *ol, bool need_anim) {
     int W = ol->w, H = ol->h;
     double sc = lock_scale(W, H);
     double vw = W / sc, vh = H / sc;
+    double cx = vw * 0.5, cy = vh * 0.5;
 
-    /* Solid dark base + blurred wallpaper fading smoothly in/out */
-    set_c(cr, g_theme.bg);
-    cairo_paint(cr);
-    if (ol->wp_surf) {
-        cairo_save(cr);
-        cairo_scale(cr, (double)W / cairo_image_surface_get_width(ol->wp_surf),
-                        (double)H / cairo_image_surface_get_height(ol->wp_surf));
-        cairo_set_source_surface(cr, ol->wp_surf, 0, 0);
-        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
-        cairo_paint_with_alpha(cr, 0.72 * ui_a);
-        cairo_restore(cr);
+    /* Ultra-fast pre-baked backdrop blit (raw memcpy speed in steady state!) */
+    if (!fading) {
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        cairo_set_source_surface(cr, ol->bg_surf, 0, 0);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    } else {
+        set_c(cr, g_theme.bg);
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        cairo_set_source_surface(cr, ol->bg_surf, 0, 0);
+        cairo_paint_with_alpha(cr, ui_a);
     }
-
-    cairo_pattern_t *vig = cairo_pattern_create_radial(
-        W * 0.5, H * 0.5, H * 0.14, W * 0.5, H * 0.5, W * 0.68);
-    cairo_pattern_add_color_stop_rgba(vig, 0.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.24 * ui_a);
-    cairo_pattern_add_color_stop_rgba(vig, 0.62, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.56 * ui_a);
-    cairo_pattern_add_color_stop_rgba(vig, 1.0, g_theme.bg.r, g_theme.bg.g, g_theme.bg.b, 0.86 * ui_a);
-    cairo_set_source(cr, vig);
-    cairo_paint(cr);
-    cairo_pattern_destroy(vig);
 
     cairo_save(cr);
     cairo_scale(cr, sc, sc);
-    double cx = vw * 0.5;
-    double cy = vh * 0.5;
 
-    time_t tt = time(NULL);
-    struct tm *tm = localtime(&tt);
-    g_last_min = tm ? tm->tm_min : -1;
-    char clock_s[16] = "00:00", date_s[64] = "";
-    if (tm) {
-        strftime(clock_s, sizeof(clock_s), "%I:%M", tm);
-        strftime(date_s, sizeof(date_s), "%A  \u00b7  %d %B %Y", tm);
-        for (char *p = date_s; *p; p++)
-            if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 32);
+    /* Smooth continuously rotating orbit ring centered at (cx, cy) (strictly behind text) */
+    draw_orbit_rings(cr, cx, cy, ORBIT_R_MAIN * ring_scale, phase, g_err_anim, ui_a);
+    cairo_restore(cr);
+
+    /* Cached static text layer (clock, date, divider lines, username, bottom hints) */
+    if (!fading) {
+        cairo_set_source_surface(cr, ol->static_surf, 0, 0);
+        cairo_paint(cr);
+    } else {
+        cairo_save(cr);
+        cairo_translate(cr, W * 0.5, H * 0.5);
+        cairo_scale(cr, ui_scale, ui_scale);
+        cairo_translate(cr, -W * 0.5, -H * 0.5);
+        cairo_set_source_surface(cr, ol->static_surf, 0, 0);
+        cairo_paint_with_alpha(cr, ui_a);
+        cairo_restore(cr);
     }
 
-    /* Orbit ring centered precisely at (cx, cy) */
-    draw_orbit_rings(cr, cx, cy, ORBIT_R_MAIN * ring_scale, g_orbit_phase, g_err_anim, ui_a);
-
-    /* Centerpiece stack (flat shadowless clock, balanced symmetrically inside orbit) */
     cairo_save(cr);
-    cairo_translate(cr, cx, cy);
-    cairo_scale(cr, ui_scale, ui_scale);
-    cairo_translate(cr, -cx, -cy);
+    cairo_scale(cr, sc, sc);
 
-    double clock_cy = cy - 114.0;
-    double date_y   = cy - 22.0;
-    double div_y    = cy + 12.0;
-    double user_y   = cy + 70.0;
-    double box_y    = cy + 102.0;
+    /* Dynamic center divider diamond & password capsule */
+    cairo_save(cr);
+    if (fading) {
+        cairo_translate(cr, cx, cy);
+        cairo_scale(cr, ui_scale, ui_scale);
+        cairo_translate(cr, -cx, -cy);
+    }
+    draw_diamond(cr, cx, cy + 12.5, 4.2, with_a(mix_col(g_theme.accent, g_theme.err, g_err_anim), 0.88 * ui_a));
 
-    draw_text_c(cr, clock_s, g_theme.font_serif, PANGO_WEIGHT_NORMAL, PANGO_STYLE_ITALIC,
-                148.0, 2000, cx, clock_cy, with_a(g_theme.fg, 0.96 * ui_a));
-    draw_text_c(cr, date_s, g_theme.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                13.0, 3200, cx, date_y, with_a(g_theme.fg, 0.64 * ui_a));
-
-    set_c(cr, with_a(g_theme.fg, 0.16 * ui_a));
-    cairo_rectangle(cr, cx - 110.0, div_y, 94.0, 1.0);
-    cairo_rectangle(cr, cx + 16.0, div_y, 94.0, 1.0);
-    cairo_fill(cr);
-    draw_diamond(cr, cx, div_y + 0.5, 4.2, with_a(mix_col(g_theme.accent, g_theme.err, g_err_anim), 0.88 * ui_a));
-
-    draw_text_c(cr, g_user, g_theme.font_serif, PANGO_WEIGHT_NORMAL, PANGO_STYLE_ITALIC,
-                21.0, 800, cx, user_y, with_a(g_theme.fg, 0.88 * ui_a));
-
-    /* Password capsule with smooth focus/error glow and spring bullet pop-in */
     double box_w = 340.0, box_h = 52.0;
     double box_x = cx - box_w * 0.5 + shake_x;
+    double box_y = cy + 102.0;
+
     double glow_a = fmax(0.10 * g_focus_anim, 0.18 * g_err_anim);
     if (glow_a > 0.005) {
         Color gc = mix_col(g_theme.accent, g_theme.err, g_err_anim);
@@ -986,7 +1133,6 @@ static void render_output(OutputLock *ol, bool need_anim) {
             double p = spring_pop(now - g_bullet_ts[i]);
             draw_diamond(cr, sx + i * gap, bcy, 4.4 * p, with_a(g_theme.fg, 0.94 * ui_a));
         }
-        /* Smooth breathing caret */
         double ca = 0.22 + 0.66 * (0.5 + 0.5 * cos((now - g_caret_t0) * 5.6));
         set_c(cr, with_a(g_theme.accent, ca * ui_a));
         cairo_rectangle(cr, sx + show * gap - 6.0, bcy - 9.0, 1.4, 18.0);
@@ -1013,14 +1159,8 @@ static void render_output(OutputLock *ol, bool need_anim) {
     }
     cairo_restore(cr);
 
-    /* Top floating status capsule — C2 downward morphing Music Controller (Super+N or hover) */
+    /* Top floating status capsule (blits cached row + morphing media drawer) */
     {
-        char bat_s[32], tmp_s[32];
-        if (g_bat_pct >= 0) snprintf(bat_s, sizeof(bat_s), "%s  %d%%", g_ac_online ? "\uf0e7" : "\uf241", g_bat_pct);
-        else snprintf(bat_s, sizeof(bat_s), "\uf0e7  AC");
-        if (g_temp_c >= 0) snprintf(tmp_s, sizeof(tmp_s), "%d\u00b0C", g_temp_c);
-        else snprintf(tmp_s, sizeof(tmp_s), "--\u00b0C");
-
         double cap_x, cap_y, cap_w, cap_h;
         cap_rect(cx, &cap_x, &cap_y, &cap_w, &cap_h);
         double ma = g_media_anim;
@@ -1033,26 +1173,15 @@ static void render_output(OutputLock *ol, bool need_anim) {
         cairo_stroke(cr);
 
         double row_x = cx - CAP_W_CLOSED * 0.5;
-        double tcy = cap_y + 17.0;
-        draw_text_c(cr, g_host, g_theme.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                    11.8, 1200, row_x + 36.0, tcy, with_a(g_theme.fg, 0.90 * ui_a));
-        set_c(cr, with_a(g_theme.fg, 0.25 * ui_a));
-        cairo_rectangle(cr, row_x + 68.0, tcy - 6.0, 1.0, 12.0);
-        cairo_fill(cr);
+        cairo_save(cr);
+        cairo_translate(cr, row_x, cap_y);
+        cairo_scale(cr, 1.0 / sc, 1.0 / sc);
+        cairo_set_source_surface(cr, ol->cap_surf, 0, 0);
+        cairo_paint_with_alpha(cr, ui_a);
+        cairo_restore(cr);
 
-        draw_text_c(cr, g_wifi_on ? "\U000f0928" : "\U000f092f", g_theme.font_main,
-                    PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 13.2, 0,
-                    row_x + 92.0, tcy, with_a(g_theme.fg, (g_wifi_on ? 0.84 : 0.40) * ui_a));
-        draw_text_c(cr, tmp_s, g_theme.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                    11.5, 0, row_x + 138.0, tcy, with_a(g_theme.fg, 0.74 * ui_a));
-        set_c(cr, with_a(g_theme.fg, 0.25 * ui_a));
-        cairo_rectangle(cr, row_x + 170.0, tcy - 6.0, 1.0, 12.0);
-        cairo_fill(cr);
-
-        draw_text_c(cr, bat_s, g_theme.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
-                    11.8, 0, row_x + 216.0, tcy, with_a(g_theme.fg, 0.90 * ui_a));
         draw_text_c(cr, "\uf023", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                    11.5, 0, row_x + 266.0, tcy,
+                    11.5, 0, row_x + 266.0, cap_y + 17.0,
                     with_a(mix_col(g_theme.accent, g_theme.err, g_err_anim), 0.92 * ui_a));
 
         if (ma > 0.02) {
@@ -1136,21 +1265,6 @@ static void render_output(OutputLock *ol, bool need_anim) {
         }
     }
 
-    /* Bottom-left subtle playing track line (ellipsized safely) */
-    char med_line[256];
-    if (g_media[0])
-        snprintf(med_line, sizeof(med_line), "%s   %s", g_media_playing ? "\U000f0387" : "\U000f03e4", g_media);
-    else
-        snprintf(med_line, sizeof(med_line), "\U000f0387   No media playing");
-    draw_text_l_ellip(cr, med_line, g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                      11.0, 300, 34.0, vh - 30.0, vw * 0.48,
-                      with_a(g_theme.fg, (g_media[0] ? 0.56 : 0.46) * ui_a));
-
-    /* Bottom-right hints */
-    draw_text_r(cr, "super+n media   \u00b7   enter unlock   \u00b7   esc clear", g_theme.font_main,
-                PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 10.8, 400,
-                vw - 34.0, vh - 30.0, with_a(g_theme.fg, 0.46 * ui_a));
-
     cairo_restore(cr);
     cairo_surface_flush(cs);
     cairo_destroy(cr);
@@ -1158,20 +1272,43 @@ static void render_output(OutputLock *ol, bool need_anim) {
 
     b->busy = true;
     wl_surface_attach(ol->surface, b->buf, 0, 0);
-    wl_surface_damage_buffer(ol->surface, 0, 0, ol->w, ol->h);
-    if (need_anim && !ol->frame_cb) {
+    if (ol->full_damage > 0 || fading || g_media_anim > 0.01) {
+        wl_surface_damage_buffer(ol->surface, 0, 0, ol->w, ol->h);
+        if (ol->full_damage > 0) ol->full_damage--;
+    } else {
+        /* Damage only the orbit + password center box during steady-state rotation */
+        int rx = (int)((cx - ORBIT_R_MAIN * 1.16) * sc) - 16;
+        int ry = (int)((cy - ORBIT_R_MAIN * 1.04) * sc) - 16;
+        int rw = (int)(ORBIT_R_MAIN * 2.32 * sc) + 32;
+        int rh = (int)(ORBIT_R_MAIN * 2.08 * sc) + 32;
+        if (rx < 0) rx = 0;
+        if (ry < 0) ry = 0;
+        if (rx + rw > ol->w) rw = ol->w - rx;
+        if (ry + rh > ol->h) rh = ol->h - ry;
+        wl_surface_damage_buffer(ol->surface, rx, ry, rw, rh);
+        /* Also damage top lock icon when error animation transitions */
+        if (g_err_anim > 0.01 || g_err_ts >= 0.0) {
+            int cx0 = (int)((cx - CAP_W_OPEN * 0.5) * sc) - 8;
+            int cy0 = (int)(CAP_Y * sc) - 4;
+            wl_surface_damage_buffer(ol->surface, cx0, cy0,
+                                     (int)(CAP_W_OPEN * sc) + 16, (int)(CAP_H_CLOSED * sc) + 12);
+        }
+    }
+
+    if (need_cb && !ol->frame_cb) {
         ol->frame_cb = wl_surface_frame(ol->surface);
         wl_callback_add_listener(ol->frame_cb, &g_frame_cb_l, ol);
     }
     wl_surface_commit(ol->surface);
+    g_last_orbit_draw = now;
 }
 
 static void render_all(void) {
-    bool need_anim = anim_active(now_sec());
+    bool need_cb = fast_anim_active(now_sec());
     OutputLock *ol;
     wl_list_for_each(ol, &g_outputs, link) {
         if (!ol->configured || !ol->surface) continue;
-        render_output(ol, need_anim);
+        render_output(ol, need_cb);
     }
     wl_display_flush(g_dpy);
 }
@@ -1340,7 +1477,7 @@ static const struct wl_keyboard_listener g_kb_l = {
     .repeat_info = kb_repeat_info,
 };
 
-/* Wayland pointer listener (hover/click top-capsule music controller) */
+/* Wayland pointer listener */
 static void update_pointer_hover(void) {
     if (g_unlocking || !g_ptr_inside || g_last_w <= 0 || g_last_h <= 0) {
         if (g_media_hover || g_media_btn_hover != -1) {
@@ -1465,6 +1602,7 @@ static void ls_configure(void *data, struct ext_session_lock_surface_v1 *ls,
         g_last_h = ol->h;
     }
     ol->configured = true;
+    ol->full_damage = 2;
     g_dirty = true;
 }
 static const struct ext_session_lock_surface_v1_listener g_ls_l = {
@@ -1482,7 +1620,9 @@ static void output_lock_destroy(OutputLock *ol) {
     if (ol->frame_cb) wl_callback_destroy(ol->frame_cb);
     buf_destroy(&ol->bufs[0]);
     buf_destroy(&ol->bufs[1]);
-    if (ol->wp_surf) cairo_surface_destroy(ol->wp_surf);
+    if (ol->bg_surf) cairo_surface_destroy(ol->bg_surf);
+    if (ol->static_surf) cairo_surface_destroy(ol->static_surf);
+    if (ol->cap_surf) cairo_surface_destroy(ol->cap_surf);
     if (ol->lock_surface) ext_session_lock_surface_v1_destroy(ol->lock_surface);
     if (ol->surface) wl_surface_destroy(ol->surface);
     if (ol->output) wl_output_destroy(ol->output);
@@ -1573,10 +1713,10 @@ int main(void) {
 
     g_start_ts = now_sec();
     g_caret_t0 = g_start_ts;
-    g_orbit_from = -0.18;
-    g_orbit_phase = -0.18;
-    g_orbit_target = 0.15;
-    g_orbit_ts = g_start_ts;
+    g_orbit_nudge_from = -0.22;
+    g_orbit_nudge = -0.22;
+    g_orbit_nudge_target = 0.0;
+    g_orbit_nudge_ts = g_start_ts;
 
     g_lock = ext_session_lock_manager_v1_lock(g_lock_mgr);
     ext_session_lock_v1_add_listener(g_lock, &g_lock_l, NULL);
@@ -1595,9 +1735,8 @@ int main(void) {
             g_running = false;
             break;
         }
-        if (g_wrong && now - g_wrong_ts >= 2.6) {
+        if (g_wrong && now - g_wrong_ts >= 2.6)
             set_err_state(false);
-        }
         if (g_media_recheck_ts > 0.0 && now >= g_media_recheck_ts) {
             g_media_recheck_ts = -100.0;
             refresh_media();
@@ -1610,23 +1749,45 @@ int main(void) {
         struct tm *tm = localtime(&tt);
         if (tm && tm->tm_min != g_last_min) {
             refresh_sys_info(false);
+            mark_all_static_dirty();
             g_dirty = true;
         }
-        if (anim_active(now)) g_dirty = true;
-        if (g_dirty) {
+
+        bool any_cb = false;
+        wl_list_for_each(ol, &g_outputs, link)
+            if (ol->frame_cb) any_cb = true;
+
+        bool fast = fast_anim_active(now);
+        if (!fast && now - g_last_orbit_draw >= ORBIT_IDLE_DT)
+            g_dirty = true;
+
+        if (g_dirty && (!fast || !any_cb)) {
             g_dirty = false;
             render_all();
+            any_cb = false;
+            wl_list_for_each(ol, &g_outputs, link)
+                if (ol->frame_cb) any_cb = true;
         }
 
-        int poll_ms = 5000;
-        if (anim_active(now)) {
-            poll_ms = 12;
-        } else if (g_wrong) {
-            double rem = 2.6 - (now - g_wrong_ts);
-            poll_ms = rem > 0.01 ? (int)(rem * 1000.0) + 10 : 20;
-        } else if (tm) {
-            poll_ms = (60 - tm->tm_sec) * 1000;
-            if (poll_ms < 500) poll_ms = 500;
+        /* Clean event/vsync sleep — NEVER busy-polls! */
+        int poll_ms = 500;
+        if (fast && any_cb) {
+            poll_ms = 250; /* compositor frame callback wakes us at exact vsync */
+        } else if (fast) {
+            poll_ms = 16;
+        } else {
+            double rem_orb = ORBIT_IDLE_DT - (now - g_last_orbit_draw);
+            poll_ms = rem_orb > 0.002 ? (int)(rem_orb * 1000.0) + 1 : 2;
+        }
+        if (g_unlocking) {
+            int rem = (int)((0.26 - (now - g_unlock_ts)) * 1000.0) + 2;
+            if (rem < 1) rem = 1;
+            if (rem < poll_ms) poll_ms = rem;
+        }
+        if (g_wrong) {
+            int rem = (int)((2.6 - (now - g_wrong_ts)) * 1000.0) + 10;
+            if (rem < 10) rem = 10;
+            if (rem < poll_ms) poll_ms = rem;
         }
         if (g_media_recheck_ts > 0.0) {
             int rem = (int)((g_media_recheck_ts - now) * 1000.0) + 10;
