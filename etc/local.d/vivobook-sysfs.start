@@ -120,3 +120,9 @@ fi
 [ -x /usr/local/bin/fioren-hwctl ] && /usr/local/bin/fioren-hwctl -q touch restore || true
 [ -x /usr/local/bin/battery-limit ] && /usr/local/bin/battery-limit restore || true
 [ -x /usr/local/bin/power-state-sync ] && /usr/local/bin/power-state-sync || true
+
+# Lower amd-pstate scaling_min_freq from lowest_nonlinear_freq (~1.1 GHz) to cpuinfo_min_freq (~413 MHz).
+for c in /sys/devices/system/cpu/cpu*/cpufreq; do
+    [ -r "$c/cpuinfo_min_freq" ] && [ -w "$c/scaling_min_freq" ] || continue
+    cat "$c/cpuinfo_min_freq" > "$c/scaling_min_freq" 2>/dev/null || true
+done
