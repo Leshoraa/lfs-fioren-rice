@@ -46,8 +46,8 @@ class Appearance:
     scenefx_shadow = True
     scenefx_shadow_color = "0x00000080"
     scenefx_shadow_color_focus = "0x000000b0"
-    scenefx_shadow_blur_sigma = 12
-    scenefx_shadow_blur_sigma_focus = 18
+    scenefx_shadow_blur_sigma = 20
+    scenefx_shadow_blur_sigma_focus = 30
     scenefx_corner_radius = 0
 
 
