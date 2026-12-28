@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -1059,25 +1060,185 @@ static const struct wl_registry_listener g_reg_listener = {
     .global_remove = reg_remove,
 };
 
+static bool find_wf_recorder(char *out, size_t cap) {
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char cand[512];
+        snprintf(cand, sizeof(cand), "%s/.nix-profile/bin/wf-recorder", home);
+        if (access(cand, X_OK) == 0) { snprintf(out, cap, "%s", cand); return true; }
+    }
+    const char *path = getenv("PATH");
+    if (path && path[0]) {
+        char buf[4096];
+        snprintf(buf, sizeof(buf), "%s", path);
+        char *save = NULL;
+        for (char *d = strtok_r(buf, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
+            char cand[1024];
+            snprintf(cand, sizeof(cand), "%s/wf-recorder", d);
+            if (strlen(cand) < cap && access(cand, X_OK) == 0) { snprintf(out, cap, "%s", cand); return true; }
+        }
+    }
+    return false;
+}
+
+static bool find_vaapi_dri_dir(char *out, size_t cap) {
+    const char *env = getenv("LIBVA_DRIVERS_PATH");
+    if (env && env[0]) {
+        char cand[512];
+        snprintf(cand, sizeof(cand), "%s/radeonsi_drv_video.so", env);
+        if (access(cand, R_OK) == 0) { snprintf(out, cap, "%s", env); return true; }
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char dir[512], cand[560];
+        snprintf(dir, sizeof(dir), "%s/.nix-profile/lib/dri", home);
+        snprintf(cand, sizeof(cand), "%s/radeonsi_drv_video.so", dir);
+        if (access(cand, R_OK) == 0) { snprintf(out, cap, "%s", dir); return true; }
+    }
+    if (access("/usr/lib/dri/radeonsi_drv_video.so", R_OK) == 0) {
+        snprintf(out, cap, "/usr/lib/dri");
+        return true;
+    }
+    glob_t g = {0};
+    bool ok = false;
+    if (glob("/nix/store/*mesa*/lib/dri/radeonsi_drv_video.so", 0, NULL, &g) == 0 && g.gl_pathc > 0) {
+        snprintf(out, cap, "%s", g.gl_pathv[0]);
+        char *sl = strrchr(out, '/');
+        if (sl) { *sl = '\0'; ok = true; }
+    }
+    globfree(&g);
+    return ok;
+}
+
+/* Preferred zero-copy DMA-BUF + Vega VCN VA-API path via wf-recorder; returns -1 to fall back to SHM. */
+static int run_record_vaapi(const char *out_path, int fps, int crf, bool want_audio, bool send_notifs) {
+    if (access("/dev/dri/renderD128", R_OK | W_OK) != 0) return -1;
+    char wf_bin[512], dri_dir[512];
+    if (!find_wf_recorder(wf_bin, sizeof(wf_bin))) return -1;
+    if (!find_vaapi_dri_dir(dri_dir, sizeof(dri_dir))) return -1;
+
+    int target_fps = fps > 0 ? fps : 60;
+    int qp = (crf >= 10 && crf <= 35) ? (crf + 2) : 20;
+    if (qp < 16) qp = 16;
+    if (qp > 32) qp = 32;
+
+    char fps_s[16], qp_s[24];
+    snprintf(fps_s, sizeof(fps_s), "%d", target_fps);
+    snprintf(qp_s, sizeof(qp_s), "qp=%d", qp);
+
+    struct timespec rt_ts;
+    clock_gettime(CLOCK_REALTIME, &rt_ts);
+    int64_t start_wall_ms = (int64_t)rt_ts.tv_sec * 1000LL + rt_ts.tv_nsec / 1000000LL;
+    int64_t t_wall_start = mono_us();
+
+    pid_t child = fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        setenv("LIBVA_DRIVERS_PATH", dri_dir, 1);
+        setenv("LIBVA_DRIVER_NAME", "radeonsi", 1);
+
+        const char *argv[24];
+        int i = 0;
+        argv[i++] = wf_bin;
+        argv[i++] = "-y";
+        argv[i++] = "-d";
+        argv[i++] = "/dev/dri/renderD128";
+        argv[i++] = "-c";
+        argv[i++] = "h264_vaapi";
+        argv[i++] = "-F";
+        argv[i++] = "scale_vaapi=format=nv12:out_color_matrix=bt709:out_range=tv";
+        argv[i++] = "-p";
+        argv[i++] = qp_s;
+        argv[i++] = "-r";
+        argv[i++] = fps_s;
+        argv[i++] = "-D";
+        if (want_audio) {
+            argv[i++] = "-a";
+            argv[i++] = "--audio-backend=pipewire";
+            argv[i++] = "-C";
+            argv[i++] = "aac";
+        }
+        argv[i++] = "-f";
+        argv[i++] = out_path;
+        argv[i++] = NULL;
+        execv(wf_bin, (char *const *)argv);
+        _exit(127);
+    }
+
+    int st = 0;
+    for (int i = 0; i < 8; i++) {
+        usleep(30000);
+        if (g_stop) break;
+        pid_t wr = waitpid(child, &st, WNOHANG);
+        if (wr == child) {
+            unlink(out_path);
+            return -1;
+        }
+    }
+
+    write_state_file(getpid(), start_wall_ms, out_path);
+    signal_fioren_bar();
+    if (send_notifs && !g_stop) {
+        char body[128];
+        snprintf(body, sizeof(body), "%d fps · HW VA-API · Press Super+R to stop", target_fps);
+        notify_user(false, 2200, "Recording started", body);
+    }
+
+    bool child_exited = false;
+    while (!g_stop) {
+        pid_t wr = waitpid(child, &st, WNOHANG);
+        if (wr == child) { child_exited = true; break; }
+        if (wr < 0 && errno != EINTR) break;
+        usleep(25000);
+    }
+
+    if (!child_exited) {
+        kill(child, SIGINT);
+        for (int i = 0; i < 160; i++) {
+            pid_t wr = waitpid(child, &st, WNOHANG);
+            if (wr == child) { child_exited = true; break; }
+            usleep(25000);
+        }
+        if (!child_exited) {
+            kill(child, SIGKILL);
+            waitpid(child, &st, 0);
+        }
+    }
+
+    remove_state_file();
+    signal_fioren_bar();
+
+    double elapsed = (double)(mono_us() - t_wall_start) / 1e6;
+    struct stat fst;
+    if (stat(out_path, &fst) == 0 && fst.st_size > 0) {
+        const char *base = strrchr(out_path, '/');
+        base = base ? base + 1 : out_path;
+        char dbuf[24], sbuf[24], body[256];
+        fmt_dur(elapsed, dbuf, sizeof(dbuf));
+        fmt_bytes((uint64_t)fst.st_size, sbuf, sizeof(sbuf));
+        snprintf(body, sizeof(body), "%.180s · %s · %s", base, dbuf, sbuf);
+        if (send_notifs) notify_user(false, 4000, "Recording saved", body);
+        return 0;
+    }
+    unlink(out_path);
+    if (send_notifs) notify_user(true, 4000, "Recording failed", "No video frames were captured");
+    return 1;
+}
+
 static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bool send_notifs) {
     install_signals();
     av_log_set_level(AV_LOG_ERROR);
 
-    Rec r;
-    memset(&r, 0, sizeof(r));
-    r.target_fps = fps > 0 ? fps : 60;
-    r.crf = (crf >= 10 && crf <= 35) ? crf : 18;
-    r.want_audio = want_audio;
-    r.cap_idx = -1;
-    r.wl_start_us = -1;
-    r.last_cap_pts_us = -1;
-    r.last_enc_pts_us = -1;
-    pthread_mutex_init(&r.handoff_mtx, NULL);
-    pthread_cond_init(&r.handoff_cv, NULL);
-    pthread_mutex_init(&r.a_mtx, NULL);
-
+    char out_path[512];
     if (opt_out && opt_out[0]) {
-        snprintf(r.out_path, sizeof(r.out_path), "%s", opt_out);
+        snprintf(out_path, sizeof(out_path), "%s", opt_out);
     } else {
         const char *home = getenv("HOME");
         const char *vdir = getenv("XDG_VIDEOS_DIR");
@@ -1094,8 +1255,27 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
         struct tm *tm = localtime(&now);
         char stamp[32];
         strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", tm);
-        snprintf(r.out_path, sizeof(r.out_path), "%s/rec_%s.mp4", dir, stamp);
+        snprintf(out_path, sizeof(out_path), "%s/rec_%s.mp4", dir, stamp);
     }
+
+    if (getenv("FIOREN_REC_SHM") == NULL) {
+        int vr = run_record_vaapi(out_path, fps, crf, want_audio, send_notifs);
+        if (vr >= 0) return vr;
+    }
+
+    Rec r;
+    memset(&r, 0, sizeof(r));
+    snprintf(r.out_path, sizeof(r.out_path), "%s", out_path);
+    r.target_fps = fps > 0 ? fps : 60;
+    r.crf = (crf >= 10 && crf <= 35) ? crf : 18;
+    r.want_audio = want_audio;
+    r.cap_idx = -1;
+    r.wl_start_us = -1;
+    r.last_cap_pts_us = -1;
+    r.last_enc_pts_us = -1;
+    pthread_mutex_init(&r.handoff_mtx, NULL);
+    pthread_cond_init(&r.handoff_cv, NULL);
+    pthread_mutex_init(&r.a_mtx, NULL);
 
     r.dpy = wl_display_connect(NULL);
     if (!r.dpy) {
@@ -1198,7 +1378,7 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
         char dbuf[24], sbuf[24], body[256];
         fmt_dur(elapsed, dbuf, sizeof(dbuf));
         fmt_bytes((uint64_t)fst.st_size, sbuf, sizeof(sbuf));
-        snprintf(body, sizeof(body), "%s · %s · %s", base, dbuf, sbuf);
+        snprintf(body, sizeof(body), "%.180s · %s · %s", base, dbuf, sbuf);
         if (send_notifs) notify_user(false, 4000, "Recording saved", body);
         return 0;
     } else {
