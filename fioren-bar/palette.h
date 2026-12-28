@@ -627,6 +627,7 @@ static void pal_commit(PalRGB bg, PalRGB fg, PalRGB c1, PalRGB accent, PalRGB se
     g_cfg.color12 = pal_to_color(accent);
     g_cfg.secondary = pal_to_color(sec);
     cfg_sync_palette();
+    g_pal_gen++;
     pal_export_files(bg, fg, accent, ansi);
     snprintf(g_pal_ipc_cmd, sizeof(g_pal_ipc_cmd),
              "colors 0x%02x%02x%02xff 0x%02x%02x%02xff 0x%02x%02x%02x99 0x%02x%02x%02x80 "

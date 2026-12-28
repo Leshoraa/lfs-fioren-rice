@@ -346,10 +346,16 @@ static void wp_move_sel(int delta) {
 }
 
 static void wp_save_state(const char *path) {
-    FILE *f = fopen(WP_STATE_FILE, "w");
-    if (f) {
-        fprintf(f, "%s\n", path);
-        fclose(f);
+    char buf[520];
+    int len = snprintf(buf, sizeof(buf), "%s\n", path);
+    if (len <= 0 || len >= (int)sizeof(buf)) return;
+    int fd = open(WP_STATE_FILE, O_WRONLY | O_CREAT, 0664);
+    if (fd >= 0) {
+        ssize_t w = write(fd, buf, (size_t)len);
+        if (w == len && ftruncate(fd, (off_t)len) != 0) {
+            fprintf(stderr, "fioren-bar: cannot truncate %s: %s\n", WP_STATE_FILE, strerror(errno));
+        }
+        close(fd);
     } else {
         fprintf(stderr, "fioren-bar: cannot save %s: %s\n", WP_STATE_FILE, strerror(errno));
     }

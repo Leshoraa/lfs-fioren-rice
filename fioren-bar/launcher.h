@@ -59,14 +59,21 @@ static int g_ln_nfilt = 0;
 static cairo_surface_t *g_ln_wp_surf = NULL;
 static double g_ln_wp_scale = 0.0;
 static char g_ln_wp_loaded_path[384] = "";
+static char g_ln_wp_last_valid[384] = "";
 static const char *g_ln_wp_override = NULL;
 static pthread_mutex_t g_ln_wp_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_ln_wp_req_gen = 1;
+static uint64_t g_ln_wp_surf_gen = 1;
 static uint32_t *g_ln_wp_pending_px = NULL;
 static int g_ln_wp_pending_w = 0;
 static int g_ln_wp_pending_h = 0;
 static double g_ln_wp_pending_sc = 0.0;
+static uint64_t g_ln_wp_pending_gen = 0;
 static char g_ln_wp_pending_path[384] = "";
 static bool g_ln_wp_loading = false;
+static uint64_t g_ln_wp_loading_gen = 0;
+static int g_ln_wp_loading_w = 0;
+static int g_ln_wp_loading_h = 0;
 static char g_ln_wp_loading_path[384] = "";
 
 static struct wl_keyboard *g_kbd = NULL;
@@ -103,13 +110,26 @@ static void ln_free_entries(void) {
     g_ln_cache_sig = 0;
 }
 
-static void ln_free_wp(void) {
+static void ln_drop_wp_surf(void) {
     if (g_ln_wp_surf) {
         cairo_surface_destroy(g_ln_wp_surf);
         g_ln_wp_surf = NULL;
-        g_ln_wp_scale = 0.0;
-        g_ln_wp_loaded_path[0] = 0;
     }
+    g_ln_wp_scale = 0.0;
+    g_ln_wp_loaded_path[0] = 0;
+    g_ln_wp_surf_gen++;
+    panel_cache_free();
+}
+
+static void ln_free_wp(void) {
+    pthread_mutex_lock(&g_ln_wp_lock);
+    g_ln_wp_req_gen++;
+    free(g_ln_wp_pending_px);
+    g_ln_wp_pending_px = NULL;
+    g_ln_wp_pending_path[0] = 0;
+    g_ln_wp_pending_gen = 0;
+    pthread_mutex_unlock(&g_ln_wp_lock);
+    ln_drop_wp_surf();
 }
 
 static bool ln_has_name_lc(const char *lc) {
@@ -493,12 +513,14 @@ static void ln_find_wallpaper_path(char *out, size_t cap) {
         snprintf(out, cap, "%s", g_cfg.ln_wallpaper);
         return;
     }
-    if (g_ipc_wp_path[0]) {
+    if (g_ipc_wp_path[0] && access(g_ipc_wp_path, R_OK) == 0) {
+        snprintf(g_ln_wp_last_valid, sizeof(g_ln_wp_last_valid), "%s", g_ipc_wp_path);
         snprintf(out, cap, "%s", g_ipc_wp_path);
         return;
     }
     char saved[384];
     if (read_small_file("/etc/fioren-wallpaper", saved, sizeof(saved)) && saved[0] && access(saved, R_OK) == 0) {
+        snprintf(g_ln_wp_last_valid, sizeof(g_ln_wp_last_valid), "%s", saved);
         snprintf(out, cap, "%s", saved);
         return;
     }
@@ -506,33 +528,43 @@ static void ln_find_wallpaper_path(char *out, size_t cap) {
     if (f) {
         char line[512];
         while (fgets(line, sizeof(line), f)) {
-            char *p = strstr(line, "rootimage");
-            if (!p) continue;
-            char *eq = strchr(p, '=');
-            if (!eq) continue;
-            char *q = strchr(eq, '"');
-            if (!q) q = strchr(eq, '\'');
-            if (!q) continue;
-            char quote = *q++;
-            char *e = strchr(q, quote);
-            if (!e || e == q) continue;
-            size_t len = (size_t)(e - q);
-            if (len >= cap) len = cap - 1;
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, "rootimage", 9) != 0) continue;
+            p += 9;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p != '=') continue;
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p != '"' && *p != '\'') continue;
+            char quote = *p++;
+            char *e = strchr(p, quote);
+            if (!e || e == p) continue;
+            size_t len = (size_t)(e - p);
             char raw[384];
             if (len >= sizeof(raw)) len = sizeof(raw) - 1;
-            memcpy(raw, q, len);
+            memcpy(raw, p, len);
             raw[len] = 0;
+            char resolved[384];
             if (raw[0] == '~' && raw[1] == '/') {
                 const char *home = getenv("HOME");
-                if (home) snprintf(out, cap, "%s/%s", home, raw + 2);
-                else snprintf(out, cap, "%s", raw);
+                if (home) snprintf(resolved, sizeof(resolved), "%s/%s", home, raw + 2);
+                else snprintf(resolved, sizeof(resolved), "%s", raw);
             } else {
-                snprintf(out, cap, "%s", raw);
+                snprintf(resolved, sizeof(resolved), "%s", raw);
             }
-            fclose(f);
-            return;
+            if (access(resolved, R_OK) == 0) {
+                snprintf(g_ln_wp_last_valid, sizeof(g_ln_wp_last_valid), "%s", resolved);
+                snprintf(out, cap, "%s", resolved);
+                fclose(f);
+                return;
+            }
         }
         fclose(f);
+    }
+    if (g_ln_wp_last_valid[0] && access(g_ln_wp_last_valid, R_OK) == 0) {
+        snprintf(out, cap, "%s", g_ln_wp_last_valid);
+        return;
     }
     snprintf(out, cap, "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg");
 }
@@ -541,6 +573,7 @@ typedef struct {
     char path[384];
     int dw, dh;
     double sc;
+    uint64_t gen;
 } LnWpJob;
 
 static uint64_t ln_wp_fnv1a(const char *s) {
@@ -654,21 +687,31 @@ static void *ln_wp_loader_main(void *arg) {
     uint32_t *out = ln_wp_decode_resize(job->path, job->dw, job->dh);
     pthread_mutex_lock(&g_ln_wp_lock);
     if (out) {
-        free(g_ln_wp_pending_px);
-        g_ln_wp_pending_px = out;
-        g_ln_wp_pending_w = job->dw;
-        g_ln_wp_pending_h = job->dh;
-        g_ln_wp_pending_sc = job->sc;
-        snprintf(g_ln_wp_pending_path, sizeof(g_ln_wp_pending_path), "%s", job->path);
+        if (job->gen == g_ln_wp_req_gen) {
+            free(g_ln_wp_pending_px);
+            g_ln_wp_pending_px = out;
+            g_ln_wp_pending_w = job->dw;
+            g_ln_wp_pending_h = job->dh;
+            g_ln_wp_pending_sc = job->sc;
+            g_ln_wp_pending_gen = job->gen;
+            snprintf(g_ln_wp_pending_path, sizeof(g_ln_wp_pending_path), "%s", job->path);
+        } else {
+            free(out);
+        }
     }
-    g_ln_wp_loading = false;
+    if (g_ln_wp_loading_gen == job->gen) {
+        g_ln_wp_loading = false;
+        g_ln_wp_loading_path[0] = 0;
+        g_ln_wp_loading_w = 0;
+        g_ln_wp_loading_h = 0;
+    }
     pthread_mutex_unlock(&g_ln_wp_lock);
     free(job);
     return NULL;
 }
 
 static void ln_wp_upload_px(const uint32_t *src, int dw, int dh, double sc, const char *path) {
-    ln_free_wp();
+    ln_drop_wp_surf();
     cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
     unsigned char *dst = cairo_image_surface_get_data(surf);
     int stride = cairo_image_surface_get_stride(surf);
@@ -677,6 +720,7 @@ static void ln_wp_upload_px(const uint32_t *src, int dw, int dh, double sc, cons
     cairo_surface_mark_dirty(surf);
     g_ln_wp_surf = surf;
     g_ln_wp_scale = sc;
+    g_ln_wp_surf_gen++;
     snprintf(g_ln_wp_loaded_path, sizeof(g_ln_wp_loaded_path), "%s", path);
 }
 
@@ -684,21 +728,30 @@ static void ln_wp_poll_ready(void) {
     uint32_t *px = NULL;
     int dw = 0, dh = 0;
     double sc = 0.0;
+    uint64_t gen = 0, cur_gen = 0;
     char path[384] = "";
     pthread_mutex_lock(&g_ln_wp_lock);
+    cur_gen = g_ln_wp_req_gen;
     if (g_ln_wp_pending_px) {
         px = g_ln_wp_pending_px;
         dw = g_ln_wp_pending_w;
         dh = g_ln_wp_pending_h;
         sc = g_ln_wp_pending_sc;
+        gen = g_ln_wp_pending_gen;
         snprintf(path, sizeof(path), "%s", g_ln_wp_pending_path);
         g_ln_wp_pending_px = NULL;
+        g_ln_wp_pending_path[0] = 0;
+        g_ln_wp_pending_gen = 0;
     }
     pthread_mutex_unlock(&g_ln_wp_lock);
     if (px) {
-        ln_wp_upload_px(px, dw, dh, sc, path);
+        char cur[384];
+        ln_find_wallpaper_path(cur, sizeof(cur));
+        if (gen == cur_gen && strcmp(path, cur) == 0) {
+            ln_wp_upload_px(px, dw, dh, sc, path);
+            g_dirty = true;
+        }
         free(px);
-        g_dirty = true;
     }
 }
 
@@ -716,6 +769,13 @@ static void ln_ensure_wp(double sc) {
     /* Fast path: disk thumbnail cache (< 0.2 ms) or sync render for offline asset generator. */
     uint32_t *cached = ln_wp_load_cache(path, dw, dh);
     if (cached) {
+        pthread_mutex_lock(&g_ln_wp_lock);
+        g_ln_wp_req_gen++;
+        free(g_ln_wp_pending_px);
+        g_ln_wp_pending_px = NULL;
+        g_ln_wp_pending_path[0] = 0;
+        g_ln_wp_pending_gen = 0;
+        pthread_mutex_unlock(&g_ln_wp_lock);
         ln_wp_upload_px(cached, dw, dh, sc, path);
         free(cached);
         return;
@@ -723,6 +783,13 @@ static void ln_ensure_wp(double sc) {
     if (g_ln_wp_override && g_ln_wp_override[0]) {
         uint32_t *px = ln_wp_decode_resize(path, dw, dh);
         if (px) {
+            pthread_mutex_lock(&g_ln_wp_lock);
+            g_ln_wp_req_gen++;
+            free(g_ln_wp_pending_px);
+            g_ln_wp_pending_px = NULL;
+            g_ln_wp_pending_path[0] = 0;
+            g_ln_wp_pending_gen = 0;
+            pthread_mutex_unlock(&g_ln_wp_lock);
             ln_wp_upload_px(px, dw, dh, sc, path);
             free(px);
         }
@@ -730,15 +797,27 @@ static void ln_ensure_wp(double sc) {
     }
 
     /* Cold cache miss: decode on background thread so Super+D opens instantly. */
-    ln_free_wp();
+    ln_drop_wp_surf();
     pthread_mutex_lock(&g_ln_wp_lock);
-    bool skip = g_ln_wp_loading && strcmp(g_ln_wp_loading_path, path) == 0;
+    bool skip = g_ln_wp_loading &&
+                g_ln_wp_loading_gen == g_ln_wp_req_gen &&
+                g_ln_wp_loading_w == dw && g_ln_wp_loading_h == dh &&
+                strcmp(g_ln_wp_loading_path, path) == 0;
     if (!skip) {
+        g_ln_wp_req_gen++;
+        free(g_ln_wp_pending_px);
+        g_ln_wp_pending_px = NULL;
+        g_ln_wp_pending_path[0] = 0;
+        g_ln_wp_pending_gen = 0;
         LnWpJob *job = malloc(sizeof(*job));
         if (job) {
             snprintf(job->path, sizeof(job->path), "%s", path);
             job->dw = dw; job->dh = dh; job->sc = sc;
+            job->gen = g_ln_wp_req_gen;
             g_ln_wp_loading = true;
+            g_ln_wp_loading_gen = job->gen;
+            g_ln_wp_loading_w = dw;
+            g_ln_wp_loading_h = dh;
             snprintf(g_ln_wp_loading_path, sizeof(g_ln_wp_loading_path), "%s", path);
             pthread_t th;
             pthread_attr_t attr;
@@ -746,6 +825,7 @@ static void ln_ensure_wp(double sc) {
             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
             if (pthread_create(&th, &attr, ln_wp_loader_main, job) != 0) {
                 g_ln_wp_loading = false;
+                g_ln_wp_loading_path[0] = 0;
                 free(job);
             }
             pthread_attr_destroy(&attr);

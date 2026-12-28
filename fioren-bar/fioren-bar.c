@@ -194,6 +194,8 @@ static char g_pal_ipc_cmd[256] = "";
 static bool g_wp_restored_once = false;
 
 static Palette g_pal;
+static uint64_t g_pal_gen = 1;
+static void panel_cache_free(void);
 
 /* Wayland state */
 static struct wl_display *g_dpy = NULL;
@@ -444,6 +446,7 @@ static bool pal_sources_changed(void);
 static void load_palette(void) {
     cfg_load_all();
     pal_refresh();
+    g_pal_gen++;
 }
 
 static void spawn_cmd(const char *cmd) {
@@ -2299,7 +2302,8 @@ static int visible_tag_count(void) {
 static cairo_surface_t *g_panel_cache = NULL;
 static int g_panel_cache_mode = -1;
 static double g_panel_cache_w = 0.0, g_panel_cache_h = 0.0, g_panel_cache_sc = 0.0;
-static void *g_panel_cache_wp = NULL;
+static uint64_t g_panel_cache_wp_gen = 0;
+static uint64_t g_panel_cache_pal_gen = 0;
 static double g_render_sc = 1.0;
 
 static void panel_cache_free(void) {
@@ -2309,7 +2313,8 @@ static void panel_cache_free(void) {
     }
     g_panel_cache_mode = -1;
     g_panel_cache_w = g_panel_cache_h = g_panel_cache_sc = 0.0;
-    g_panel_cache_wp = NULL;
+    g_panel_cache_wp_gen = 0;
+    g_panel_cache_pal_gen = 0;
 }
 
 static void draw_panel_body_dispatch(cairo_t *cr, double x, double y, double w, double h, double a) {
@@ -2759,10 +2764,11 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             bool use_cache = (g_ln_animating && !g_ln_query[0] && !g_ln_sel_anim && ba > 0.01);
             if (use_cache) {
                 double csc = g_render_sc > 0.25 ? g_render_sc : 1.0;
-                void *wp_ptr = (g_ln_mode < 2) ? (void *)g_ln_wp_surf : NULL;
+                uint64_t wp_gen = (g_ln_mode < 2) ? g_ln_wp_surf_gen : 0;
                 if (!g_panel_cache || g_panel_cache_mode != g_ln_mode ||
                     fabs(g_panel_cache_w - lw_full) > 0.5 || fabs(g_panel_cache_h - panel_h) > 0.5 ||
-                    fabs(g_panel_cache_sc - csc) > 0.001 || g_panel_cache_wp != wp_ptr) {
+                    fabs(g_panel_cache_sc - csc) > 0.001 ||
+                    g_panel_cache_wp_gen != wp_gen || g_panel_cache_pal_gen != g_pal_gen) {
                     panel_cache_free();
                     int cw = (int)ceil(lw_full * csc);
                     int ch = (int)ceil(panel_h * csc);
@@ -2779,7 +2785,8 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
                         g_panel_cache_w = lw_full;
                         g_panel_cache_h = panel_h;
                         g_panel_cache_sc = csc;
-                        g_panel_cache_wp = wp_ptr;
+                        g_panel_cache_wp_gen = wp_gen;
+                        g_panel_cache_pal_gen = g_pal_gen;
                     }
                 }
                 if (g_panel_cache) {
@@ -3511,7 +3518,14 @@ int main(void) {
                 zwlr_layer_surface_v1_set_exclusive_zone(g_layer, new_excl);
             }
             if (old_fps != g_cfg.cava_fps && g_cava_fd >= 0) cava_stop();
-            if (strcmp(old_wp, g_cfg.ln_wallpaper) != 0 || strcmp(old_src_wp, g_pal_watch.wp_path) != 0) ln_free_wp();
+            if (strcmp(old_wp, g_cfg.ln_wallpaper) != 0 || strcmp(old_src_wp, g_pal_watch.wp_path) != 0) {
+                ln_free_wp();
+                if (g_ln_open && g_ln_mode < 2) {
+                    double sc = g_cfg.force_scale > 0.25 ? g_cfg.force_scale
+                              : (g_frac_scale > 0.0 ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
+                    ln_ensure_wp(sc);
+                }
+            }
             nt_apply_config_geom();
             g_dirty = true;
         }
