@@ -16,6 +16,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
+#include <linux/capability.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__SSE2__)
@@ -1060,13 +1062,16 @@ static const struct wl_registry_listener g_reg_listener = {
     .global_remove = reg_remove,
 };
 
-static bool find_wf_recorder(char *out, size_t cap) {
+static bool find_bin(const char *name, char *out, size_t cap) {
     const char *home = getenv("HOME");
     if (home && home[0]) {
         char cand[512];
-        snprintf(cand, sizeof(cand), "%s/.nix-profile/bin/wf-recorder", home);
+        snprintf(cand, sizeof(cand), "%s/.nix-profile/bin/%s", home, name);
         if (access(cand, X_OK) == 0) { snprintf(out, cap, "%s", cand); return true; }
     }
+    char ulb[256];
+    snprintf(ulb, sizeof(ulb), "/usr/local/bin/%s", name);
+    if (access(ulb, X_OK) == 0) { snprintf(out, cap, "%s", ulb); return true; }
     const char *path = getenv("PATH");
     if (path && path[0]) {
         char buf[4096];
@@ -1074,8 +1079,36 @@ static bool find_wf_recorder(char *out, size_t cap) {
         char *save = NULL;
         for (char *d = strtok_r(buf, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
             char cand[1024];
-            snprintf(cand, sizeof(cand), "%s/wf-recorder", d);
+            snprintf(cand, sizeof(cand), "%s/%s", d, name);
             if (strlen(cand) < cap && access(cand, X_OK) == 0) { snprintf(out, cap, "%s", cand); return true; }
+        }
+    }
+    return false;
+}
+
+static bool find_wf_recorder(char *out, size_t cap) {
+    return find_bin("wf-recorder", out, cap);
+}
+
+static bool file_has_cap_sys_admin(const char *path) {
+    if (geteuid() == 0) return true;
+    struct vfs_ns_cap_data cap;
+    memset(&cap, 0, sizeof(cap));
+    ssize_t n = getxattr(path, "security.capability", &cap, sizeof(cap));
+    if (n < (ssize_t)sizeof(struct vfs_cap_data)) return false;
+    uint32_t rev = cap.magic_etc & VFS_CAP_REVISION_MASK;
+    if (rev != VFS_CAP_REVISION_2 && rev != VFS_CAP_REVISION_3) return false;
+    uint32_t perm = cap.data[CAP_TO_INDEX(CAP_SYS_ADMIN)].permitted;
+    return (perm & CAP_TO_MASK(CAP_SYS_ADMIN)) != 0;
+}
+
+static bool find_gsr_kms_ready(char *out, size_t cap) {
+    /* Prefer /usr/local/bin/gsr-kms-server because /nix/store is read-only and cannot hold setcap. */
+    const char *cands[2] = { "/usr/local/bin/gsr-kms-server", "/usr/bin/gsr-kms-server" };
+    for (int i = 0; i < 2; i++) {
+        if (access(cands[i], X_OK) == 0 && file_has_cap_sys_admin(cands[i])) {
+            snprintf(out, cap, "%s", cands[i]);
+            return true;
         }
     }
     return false;
@@ -1108,6 +1141,131 @@ static bool find_vaapi_dri_dir(char *out, size_t cap) {
     }
     globfree(&g);
     return ok;
+}
+
+/* Preferred KMS/DRM direct-scanout path via gpu-screen-recorder; returns -1 to fall back to wf-recorder/SHM. */
+static int run_record_gsr(const char *out_path, int fps, bool want_audio, bool send_notifs) {
+    if (access("/dev/dri/card1", F_OK) != 0 && access("/dev/dri/card0", F_OK) != 0) return -1;
+    char gsr_bin[512], kms_bin[512], dri_dir[512];
+    if (!find_bin("gpu-screen-recorder", gsr_bin, sizeof(gsr_bin))) return -1;
+    if (!find_gsr_kms_ready(kms_bin, sizeof(kms_bin))) return -1;
+    bool have_dri = find_vaapi_dri_dir(dri_dir, sizeof(dri_dir));
+
+    int target_fps = fps > 0 ? fps : 60;
+    char fps_s[16];
+    snprintf(fps_s, sizeof(fps_s), "%d", target_fps);
+
+    struct timespec rt_ts;
+    clock_gettime(CLOCK_REALTIME, &rt_ts);
+    int64_t start_wall_ms = (int64_t)rt_ts.tv_sec * 1000LL + rt_ts.tv_nsec / 1000000LL;
+    int64_t t_wall_start = mono_us();
+
+    pid_t child = fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        /* Prepend kms_bin's directory (/usr/local/bin) so GSR picks up the setcap'd gsr-kms-server. */
+        const char *old_path = getenv("PATH");
+        char kms_dir[512];
+        snprintf(kms_dir, sizeof(kms_dir), "%s", kms_bin);
+        char *sl = strrchr(kms_dir, '/');
+        if (sl) *sl = '\0';
+        char new_path[4096];
+        snprintf(new_path, sizeof(new_path), "%s:%s", kms_dir, old_path ? old_path : "/usr/bin:/bin");
+        setenv("PATH", new_path, 1);
+        if (have_dri) {
+            setenv("LIBVA_DRIVERS_PATH", dri_dir, 1);
+            setenv("LIBVA_DRIVER_NAME", "radeonsi", 1);
+        }
+
+        const char *argv[24];
+        int i = 0;
+        argv[i++] = gsr_bin;
+        argv[i++] = "-w";
+        argv[i++] = "screen";
+        argv[i++] = "-f";
+        argv[i++] = fps_s;
+        argv[i++] = "-k";
+        argv[i++] = "h264";
+        argv[i++] = "-q";
+        argv[i++] = "very_high";
+        if (want_audio) {
+            argv[i++] = "-a";
+            argv[i++] = "default_output";
+            argv[i++] = "-ac";
+            argv[i++] = "aac";
+        }
+        argv[i++] = "-o";
+        argv[i++] = out_path;
+        argv[i++] = NULL;
+        execv(gsr_bin, (char *const *)argv);
+        _exit(127);
+    }
+
+    int st = 0;
+    for (int i = 0; i < 8; i++) {
+        usleep(30000);
+        if (g_stop) break;
+        pid_t wr = waitpid(child, &st, WNOHANG);
+        if (wr == child) {
+            unlink(out_path);
+            return -1;
+        }
+    }
+
+    write_state_file(getpid(), start_wall_ms, out_path);
+    signal_fioren_bar();
+    if (send_notifs && !g_stop) {
+        char body[128];
+        snprintf(body, sizeof(body), "%d fps · GPU Screen Recorder · Press Super+R to stop", target_fps);
+        notify_user(false, 2200, "Recording started", body);
+    }
+
+    bool child_exited = false;
+    while (!g_stop) {
+        pid_t wr = waitpid(child, &st, WNOHANG);
+        if (wr == child) { child_exited = true; break; }
+        if (wr < 0 && errno != EINTR) break;
+        usleep(25000);
+    }
+
+    if (!child_exited) {
+        kill(child, SIGINT);
+        for (int i = 0; i < 160; i++) {
+            pid_t wr = waitpid(child, &st, WNOHANG);
+            if (wr == child) { child_exited = true; break; }
+            usleep(25000);
+        }
+        if (!child_exited) {
+            kill(child, SIGKILL);
+            waitpid(child, &st, 0);
+        }
+    }
+
+    remove_state_file();
+    signal_fioren_bar();
+
+    double elapsed = (double)(mono_us() - t_wall_start) / 1e6;
+    struct stat fst;
+    if (stat(out_path, &fst) == 0 && fst.st_size > 0) {
+        const char *base = strrchr(out_path, '/');
+        base = base ? base + 1 : out_path;
+        char dbuf[24], sbuf[24], body[256];
+        fmt_dur(elapsed, dbuf, sizeof(dbuf));
+        fmt_bytes((uint64_t)fst.st_size, sbuf, sizeof(sbuf));
+        snprintf(body, sizeof(body), "%.180s · %s · %s", base, dbuf, sbuf);
+        if (send_notifs) notify_user(false, 4000, "Recording saved", body);
+        return 0;
+    }
+    unlink(out_path);
+    if (send_notifs) notify_user(true, 4000, "Recording failed", "No video frames were captured");
+    return 1;
 }
 
 /* Preferred zero-copy DMA-BUF + Vega VCN VA-API path via wf-recorder; returns -1 to fall back to SHM. */
@@ -1259,6 +1417,11 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
     }
 
     if (getenv("FIOREN_REC_SHM") == NULL) {
+        const char *backend = getenv("FIOREN_REC_BACKEND");
+        if (!backend || strcmp(backend, "wf") != 0) {
+            int gr = run_record_gsr(out_path, fps, want_audio, send_notifs);
+            if (gr >= 0) return gr;
+        }
         int vr = run_record_vaapi(out_path, fps, crf, want_audio, send_notifs);
         if (vr >= 0) return vr;
     }
