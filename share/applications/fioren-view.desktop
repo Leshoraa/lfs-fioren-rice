@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Fioren View
+GenericName=Media Viewer
+Comment=Lightweight pure-C Wayland image & video viewer
+Exec=fioren-view %f
+Icon=image-x-generic
+Terminal=false
+NoDisplay=true
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/gif;video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;
+Categories=Graphics;AudioVideo;Viewer;Player;

@@ -102,6 +102,7 @@ PG_WORK="$TARGET/tmp/progressive-build"
 UT_WORK="$TARGET/tmp/underterm-build"
 BAR_WORK="$TARGET/tmp/fioren-bar-build"
 FM_WORK="$TARGET/tmp/fioren-fm-build"
+VIEW_WORK="$TARGET/tmp/fioren-view-build"
 REC_WORK="$TARGET/tmp/fioren-rec-build"
 DOAS_WORK="$TARGET/tmp/opendoas-build"
 NIX_WORK="$TARGET/tmp/nix-install"
@@ -139,7 +140,7 @@ cleanup() {
         fi
         rm -f "$RES_BAK"
     fi
-    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK" "$FLAKE_WORK" "$HWCTL_WORK" "$LOCK_WORK"
+    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$VIEW_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK" "$FLAKE_WORK" "$HWCTL_WORK" "$LOCK_WORK"
     if [ "$HOST_MODE" -eq 1 ]; then
         for d in dev/pts dev sys proc; do
             mountpoint -q "$TARGET/$d" && umount "$TARGET/$d"
@@ -233,7 +234,7 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/etc/pipewire/client.conf.d" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" "$TARGET/usr/local/libexec" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-lock" "$TARGET/etc/init.d"
+    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-lock" "$TARGET/etc/init.d"
 
 install -m 644 "$REPO/etc/asound.conf"                  "$TARGET/etc/asound.conf"
 install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local.conf"
@@ -305,6 +306,7 @@ install -m 755 "$REPO/bin/wifi-tui"          "$TARGET/usr/local/sbin/wifi-tui"
 install -m 755 "$REPO/bin/fioren-suspend"    "$TARGET/usr/local/sbin/fioren-suspend"
 install -m 644 "$REPO/share/applications/wifi-tui.desktop" "$TARGET/usr/share/applications/wifi-tui.desktop"
 install -m 644 "$REPO/share/applications/fioren-fm.desktop" "$TARGET/usr/share/applications/fioren-fm.desktop"
+install -m 644 "$REPO/share/applications/fioren-view.desktop" "$TARGET/usr/share/applications/fioren-view.desktop"
 
 echo "[2b/8] Building & installing fioren-hwctl & fioren-numpad (pure C)"
 cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,Makefile} "$TARGET/usr/src/fioren-hwctl/"
@@ -552,6 +554,25 @@ else
         '
     else
         echo "[6e/8] Skipping fioren-rec build"
+    fi
+
+    echo "[6f/8] Building & installing fioren-view"
+    if run_in_target /bin/sh -c 'for p in wayland-client pangocairo cairo gobject-2.0 xkbcommon libpng16 libjpeg libwebp libpipewire-0.3; do pkg-config --exists "$p" 2>/dev/null || exit 1; done'; then
+        rm -rf "$VIEW_WORK"
+        mkdir -p "$VIEW_WORK/fioren-view" "$VIEW_WORK/fioren-bar"
+        cp -a "$REPO/fioren-view"/{fioren-view.c,view_render.h,Makefile} "$VIEW_WORK/fioren-view/"
+        cp -a "$REPO/fioren-bar/stb_image.h" "$VIEW_WORK/fioren-bar/"
+        cp -a "$REPO/fioren-view"/{fioren-view.c,view_render.h,Makefile} "$TARGET/usr/src/fioren-view/"
+        run_in_target /bin/bash -c '
+        set -euo pipefail
+        cd /tmp/fioren-view-build/fioren-view
+        make clean && make
+        install -m 755 fioren-view /usr/bin/fioren-view
+        strip --strip-unneeded /usr/bin/fioren-view 2>/dev/null || true
+        ldd /usr/bin/fioren-view | grep "not found" || echo "VIEW_LDD_OK"
+        '
+    else
+        echo "WARN: libwebp/libpipewire/Wayland dev packages missing; skipping fioren-view build"
     fi
 fi
 

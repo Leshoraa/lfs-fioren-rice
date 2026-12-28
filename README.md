@@ -1,6 +1,6 @@
 # lfs-fioren-rice
 
-System-wide Wayland desktop stack for **Linux From Scratch 13.0 (OpenRC)** running **Progressive** (no XWayland), **underterm**, **fioren-bar**, **fioren-fm**, **fioren-lock**, and **fioren-rec**. Works both natively on LFS+BLFS and out of the box on a fresh **pure LFS** (or any other x86_64 Linux device) via automatic `flake.nix` fallback.
+System-wide Wayland desktop stack for **Linux From Scratch 13.0 (OpenRC)** running **Progressive** (no XWayland), **underterm**, **fioren-bar**, **fioren-fm**, **fioren-view**, **fioren-lock**, and **fioren-rec**. Works both natively on LFS+BLFS and out of the box on a fresh **pure LFS** (or any other x86_64 Linux device) via automatic `flake.nix` fallback.
 
 ![fioren-bar showcase collage](assets/00-collage.png)
 
@@ -11,7 +11,8 @@ System-wide Wayland desktop stack for **Linux From Scratch 13.0 (OpenRC)** runni
 | `progressive` | `progressive/` | Patched `nszmak35/progressive` (`85ff702`): no XWayland, live PIPC/1 palette updates, sharp corners (`scenefx_corner_radius = 0`), native `scale = 1.0`, fill-focus and layer-shell keyboard focus fixes |
 | `underterm` | built via `install.sh` / `flake.nix` | Wayland-only `tarilka0gg/underterm` (`5e32030`) with live `$UNDERTERM_COLORS` `inotify` reload and 1.2× crisp sizing |
 | `fioren-bar` | `fioren-bar/` | Pure C top bar + C2 morph launcher (`Super+D`), wallpaper carousel (`Super+Alt+W`), clipboard gallery (`Super+V`), Control Center (`Super+N`), power menu (`Alt+P`), OSD/notifications (`notify.h`), 60 FPS double-buffered SHM + SIMD panel cache, PipeWire-matched cubic dB volume curve, live recording timer, dynamic palette extraction (`palette.h`) with live VSCodium sync, and automatic Wayland + sandbox handling for Electron/Chromium apps |
-| `fioren-fm` | `fioren-fm/` | Native C Wayland file manager with icon/thumb/detail/compact views, ZIP/TAR ops, image compression, and drag-and-drop |
+| `fioren-fm` | `fioren-fm/` | Native C Wayland file manager with row-aware keyboard nav, `ui_scale` scaling, icon/thumb/detail/compact views, ZIP/TAR ops, image compression, drag-and-drop, and direct `fioren-view` launch for images/videos |
+| `fioren-view` | `fioren-view/` | Pure C Wayland image & video viewer (`libpng16`/`libjpeg`/`libwebp`/`stb_image` lossless decode + `ffmpeg`/`ffprobe` BT.709/BT.601 fixed-point YUV420P video pipe + PipeWire audio, diamond timeline/volume sliders, frame step, speed control, Properties/Media Info drawer) |
 | `fioren-lock` | `fioren-lock/` | Pure C Wayland session lockscreen (`ext-session-lock-v1` + `cairo`/`pangocairo` + `libcrypt` setuid-root `fioren-lock-auth`), pre-baked backdrop/text layer caches, smooth self-rotating Progressive-style orbital rings, flat shadowless serif clock, spring/damped animations, bottom-left track indicator, all keys blocked except `Super+N` / hover top-capsule morphing music controller (with Pango ellipsis) |
 | `fioren-rec` | `fioren-rec/` | Native C Wayland screen recorder (`wlr-screencopy-v1` + `libx264` 60 FPS CRF 18 BT.709 MP4 `+faststart` + PipeWire AAC desktop audio), toggled via `Super+R` |
 | `fioren-hwctl` / `fioren-numpad` | `fioren-hwctl/` | Zero-dep pure-C ASUS Vivobook hardware CLI (`kbd`, `touch`, `numpad`) and `poll()`-driven NumberPad 2.0 daemon (`hidraw` `HIDIOCSFEATURE` primary, `i2c-dev` fallback, `/dev/uinput` virtual keyboard) |
@@ -143,6 +144,7 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 ![Control Center](assets/06-control.png)
 ![Power Menu](assets/07-power.png)
 ![fioren-lock Session Lockscreen](assets/08-lock.png)
+![fioren-view Image & Video Viewer](assets/09-view.png)
 
 ## Notes & Troubleshooting
 
@@ -153,7 +155,7 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 
 ## Credits
 
-- **Fioren (`Leshoraa`)** — `lfs-fioren-rice`, `fioren-bar`, `fioren-fm`, `fioren-lock`, `fioren-rec`, `progressive` patcher, and LFS installer.
+- **Fioren (`Leshoraa`)** — `lfs-fioren-rice`, `fioren-bar`, `fioren-fm`, `fioren-view`, `fioren-lock`, `fioren-rec`, `progressive` patcher, and LFS installer.
 - **nszmak35** — [`progressive`](https://github.com/nszmak35/progressive) (`85ff702`).
 - **tarilka0gg** — [`underterm`](https://github.com/tarilka0gg/underterm) (`5e32030`).
 - **Drew DeVault / wayland-protocols** — Wayland protocol XML specs.

@@ -870,6 +870,11 @@ static void fs_spawn_shell_detached(const char *cmd, const char *cwd) {
 }
 
 static void fs_open_default(const char *path) {
+    if (fs_is_image(path) || fs_is_video(path)) {
+        char *argv[] = { "fioren-view", (char *)path, NULL };
+        fs_spawn_detached(argv, NULL);
+        return;
+    }
     char *argv[] = { "xdg-open", (char *)path, NULL };
     fs_spawn_detached(argv, NULL);
 }
