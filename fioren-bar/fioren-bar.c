@@ -90,6 +90,7 @@ typedef enum {
     HIT_CC_NT_CLEAR_APP,
     HIT_CC_NT_GROUP,
     HIT_CC_NT_COLLAPSE,
+    HIT_CC_NT_BODY_TOGGLE,
     HIT_CC_NT_DEL,
     HIT_PWR_CARD,
     HIT_PWR_CANCEL,
@@ -2059,6 +2060,9 @@ static void pal_refresh(void);
 static void draw_control_body(cairo_t *cr, double x, double y, double w, double h, double a);
 static void cc_apply_slider_x(int which, double ptr_x);
 static void cc_expand_group(int gidx);
+static void cc_collapse_group(void);
+static void cc_reset_notif_anims(void);
+static void cc_toggle_body_expand(uint32_t id);
 static bool cc_is_notif_col(double x);
 static void nt_hist_remove_id(uint32_t id);
 static void nt_hist_clear_app(const char *app);
@@ -3183,17 +3187,15 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
         } else if (h->kind == HIT_CC_MEDIA_NEXT) {
             spawn_cmd("playerctl next");
         } else if (h->kind == HIT_CC_NT_CLEAR) {
-            g_cc_expanded_app[0] = 0;
-            g_cc_scroll = 0;
+            cc_reset_notif_anims();
             nt_hist_clear_all();
         } else if (h->kind == HIT_CC_NT_CLEAR_APP) {
             if (g_cc_expanded_app[0]) nt_hist_clear_app(g_cc_expanded_app);
-            g_cc_expanded_app[0] = 0;
-            g_cc_scroll = 0;
+            cc_collapse_group();
         } else if (h->kind == HIT_CC_NT_COLLAPSE) {
-            g_cc_expanded_app[0] = 0;
-            g_cc_scroll = 0;
-            g_dirty = true;
+            cc_collapse_group();
+        } else if (h->kind == HIT_CC_NT_BODY_TOGGLE) {
+            cc_toggle_body_expand((uint32_t)h->arg);
         } else if (h->kind == HIT_CC_NT_GROUP) {
             cc_expand_group(h->arg);
         } else if (h->kind == HIT_CC_NT_DEL) {
