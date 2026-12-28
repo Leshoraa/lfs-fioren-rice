@@ -27,7 +27,7 @@ command -v nix >/dev/null 2>&1 || { echo "ERROR: nix not found in PATH" >&2; exi
 
 PKGS="nixpkgs#pipewire nixpkgs#wireplumber nixpkgs#grim nixpkgs#slurp nixpkgs#wl-clipboard nixpkgs#git nixpkgs#gh nixpkgs#btop"
 if [ "$CORE_ONLY" -eq 0 ]; then
-    PKGS="$PKGS nixpkgs#firefox nixpkgs#vscodium nixpkgs#antigravity-ide"
+    PKGS="$PKGS nixpkgs#mesa nixpkgs#firefox nixpkgs#vscodium nixpkgs#antigravity-ide"
 fi
 
 echo "Installing Nix packages: $PKGS"
@@ -50,20 +50,57 @@ if [ ! -e "$HOME/.config/Antigravity IDE/User/settings.json" ]; then
     printf '{\n    "window.zoomLevel": 1\n}\n' > "$HOME/.config/Antigravity IDE/User/settings.json"
 fi
 
+mkdir -p "$HOME/.local/share/applications"
 for app in codium antigravity-ide; do
-    if [ -x "$HOME/.nix-profile/bin/$app" ] && [ ! -e "$HOME/.local/bin/$app" ]; then
+    if [ -x "$HOME/.nix-profile/bin/$app" ]; then
         cat > "$HOME/.local/bin/$app" <<EOF
 #!/bin/sh
 unset ELECTRON_RUN_AS_NODE ELECTRON_NO_ATTACH_CONSOLE VSCODE_IPC_HOOK_CLI
 export NIXOS_OZONE_WL=1
 export ELECTRON_OZONE_PLATFORM_HINT=auto
+NIX_P="\$HOME/.nix-profile"
+if [ -d "\$NIX_P/lib/dri" ]; then
+    export LIBGL_DRIVERS_PATH="\$NIX_P/lib/dri"
+    export LIBVA_DRIVERS_PATH="\$NIX_P/lib/dri"
+    export LIBVA_DRIVER_NAME="\${LIBVA_DRIVER_NAME:-radeonsi}"
+fi
+[ -d "\$NIX_P/lib/gbm" ] && export GBM_BACKENDS_PATH="\$NIX_P/lib/gbm"
+[ -d "\$NIX_P/share/glvnd/egl_vendor.d" ] && export __EGL_VENDOR_LIBRARY_DIRS="\$NIX_P/share/glvnd/egl_vendor.d"
+[ -r "\$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json" ] && export VK_ICD_FILENAMES="\$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json"
 SANDBOX_FLAG=""
 [ -e /proc/self/ns/user ] || SANDBOX_FLAG="--no-sandbox"
-exec "\$HOME/.nix-profile/bin/$app" --ozone-platform-hint=auto \$SANDBOX_FLAG "\$@"
+exec "\$NIX_P/bin/$app" --ozone-platform-hint=auto --enable-gpu-rasterization --enable-webgl \$SANDBOX_FLAG "\$@"
 EOF
         chmod 755 "$HOME/.local/bin/$app"
+        if [ -f "$HOME/.nix-profile/share/applications/$app.desktop" ]; then
+            sed "s|^Exec=$app|Exec=$HOME/.local/bin/$app|g" \
+                "$HOME/.nix-profile/share/applications/$app.desktop" \
+                > "$HOME/.local/share/applications/$app.desktop"
+        fi
     fi
 done
+if [ -x "$HOME/.nix-profile/bin/firefox" ]; then
+    cat > "$HOME/.local/bin/firefox" <<'EOF'
+#!/bin/sh
+export MOZ_ENABLE_WAYLAND=1
+NIX_P="$HOME/.nix-profile"
+if [ -d "$NIX_P/lib/dri" ]; then
+    export LIBGL_DRIVERS_PATH="$NIX_P/lib/dri"
+    export LIBVA_DRIVERS_PATH="$NIX_P/lib/dri"
+    export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-radeonsi}"
+fi
+[ -d "$NIX_P/lib/gbm" ] && export GBM_BACKENDS_PATH="$NIX_P/lib/gbm"
+[ -d "$NIX_P/share/glvnd/egl_vendor.d" ] && export __EGL_VENDOR_LIBRARY_DIRS="$NIX_P/share/glvnd/egl_vendor.d"
+[ -r "$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json" ] && export VK_ICD_FILENAMES="$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json"
+exec "$NIX_P/bin/firefox" "$@"
+EOF
+    chmod 755 "$HOME/.local/bin/firefox"
+    if [ -f "$HOME/.nix-profile/share/applications/firefox.desktop" ]; then
+        sed "s|^Exec=firefox|Exec=$HOME/.local/bin/firefox|g" \
+            "$HOME/.nix-profile/share/applications/firefox.desktop" \
+            > "$HOME/.local/share/applications/firefox.desktop"
+    fi
+fi
 
 mkdir -p "$HOME/.config/glib-2.0/settings"
 if [ ! -e "$HOME/.config/glib-2.0/settings/keyfile" ]; then

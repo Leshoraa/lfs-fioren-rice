@@ -53,6 +53,13 @@ repls = [
     ('["MODKEY", "d", "spawn", "mew-run"]', '["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"]'),
     ('    zoom_step = 1.15', '    zoom_step = 1.09'),
     ('    scenefx_corner_radius = 12', '    scenefx_corner_radius = 0'),
+    ('    rootimage_animations = True           #', '    rootimage_animations = False          #'),
+    ('    scenefx_shadow_blur_sigma = 20', '    scenefx_shadow_blur_sigma = 12'),
+    ('    scenefx_shadow_blur_sigma_focus = 30', '    scenefx_shadow_blur_sigma_focus = 18'),
+    ('    blur = True', '    blur = False'),
+    ('    blur_num_passes = 3', '    blur_num_passes = 2'),
+    ('    orbit_glow = True', '    orbit_glow = False'),
+    ('    starfield = True                #', '    starfield = False               #'),
     ('["NONE", "Print", "spawn", "fioren-shot area"]', '["NONE", "Print", "spawn", "fioren-shot full"]'),
 ]
 
@@ -67,6 +74,7 @@ for pat in (
     r'^[ \t]*\["MODKEY\|SHIFT",[ \t]*"s",[ \t]*"togglemode",[ \t]*None\],.*\n',
     r'^[ \t]*\["MODKEY\|CTRL",[ \t]*"s",[ \t]*"flydown",[ \t]*None\],.*\n',
     r'^[ \t]*\["MODKEY",[ \t]*"c",[ \t]*"cameracenter",[ \t]*None\],.*\n',
+    r'^[ \t]*\["MODKEY",[ \t]*"b",[ \t]*"spawn",[ \t]*"firefox"\],.*\n',
 ):
     s2, n = re.subn(pat, "", s, flags=re.MULTILINE)
     if n:
@@ -78,7 +86,7 @@ if anchor in s:
     ins_at = anchor
     for key, line in [
         ('["MODKEY", "e", "spawn", "fioren-fm"]', '    ["MODKEY", "e", "spawn", "fioren-fm"],\n'),
-        ('    ["MODKEY", "b", "spawn", "firefox"],\n', '    ["MODKEY", "b", "spawn", "firefox"],\n'),
+        ('    ["MODKEY", "b", "spawn",', '    ["MODKEY", "b", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/firefox\\" ]; then exec \\"$HOME/.local/bin/firefox\\"; fi; exec firefox\'"],\n'),
         ('["MODKEY", "c", "spawn",', '    ["MODKEY", "c", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/codium\\" ]; then exec \\"$HOME/.local/bin/codium\\"; fi; f=\\"\\"; [ -e /proc/self/ns/user ] || f=\\"--no-sandbox\\"; exec codium --ozone-platform-hint=auto $f\'"],\n'),
         ("RTMIN+1", '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'),
         ("RTMIN+2", '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'),

@@ -228,7 +228,7 @@ echo "[2/8] Installing /etc configs & /usr/local helpers"
 install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d" "$TARGET/etc/modprobe.d" \
     "$TARGET/etc/udev/rules.d" "$TARGET/etc/fioren-bar" "$TARGET/etc/progressive" \
     "$TARGET/etc/underterm" "$TARGET/etc/fioren-fm" "$TARGET/etc/gtk-3.0" "$TARGET/etc/gtk-4.0" \
-    "$TARGET/etc/fonts" "$TARGET/etc/fioren-templates" \
+    "$TARGET/etc/fonts" "$TARGET/etc/fioren-templates" "$TARGET/etc/sysctl.d" \
     "$TARGET/etc/wireplumber/wireplumber.conf.d" \
     "$TARGET/etc/pipewire/pipewire.conf.d" \
     "$TARGET/etc/pipewire/client.conf.d" \
@@ -264,6 +264,8 @@ install -m 644 "$REPO/etc/udev/rules.d/91-kbd-backlight.rules" "$TARGET/etc/udev
 install -m 644 "$REPO/etc/udev/rules.d/92-bluetooth-rfkill.rules" "$TARGET/etc/udev/rules.d/92-bluetooth-rfkill.rules"
 install -m 644 "$REPO/etc/udev/rules.d/99-battery-charge-threshold.rules" "$TARGET/etc/udev/rules.d/99-battery-charge-threshold.rules"
 install -m 644 "$REPO/etc/udev/rules.d/99-fix-touchscreen-pm.rules" "$TARGET/etc/udev/rules.d/99-fix-touchscreen-pm.rules"
+install -m 644 "$REPO/etc/udev/rules.d/98-usb-powersave.rules" "$TARGET/etc/udev/rules.d/98-usb-powersave.rules"
+install -m 644 "$REPO/etc/sysctl.d/99-fioren-tuning.conf" "$TARGET/etc/sysctl.d/99-fioren-tuning.conf"
 install -m 755 "$REPO/etc/init.d/fioren-numpad"           "$TARGET/etc/init.d/fioren-numpad"
 install -m 644 "$REPO/progressive/config.py"            "$TARGET/etc/progressive/config.py"
 

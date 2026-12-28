@@ -286,8 +286,8 @@ def main():
             "static double wp_t0;                    /* start of the running fade; 0 = none */\n\n"
             "static void ipc_event_rootimage(void);",
             "static double wp_t0;                    /* start of the running fade; 0 = none */\n\n"
-            "#define WP_CACHE_MAX_SLOTS 12\n"
-            "#define WP_CACHE_MAX_BYTES (200UL * 1024UL * 1024UL)\n\n"
+            "#define WP_CACHE_MAX_SLOTS 4\n"
+            "#define WP_CACHE_MAX_BYTES (64UL * 1024UL * 1024UL)\n\n"
             "typedef struct {\n"
             "\tchar path[PATH_MAX];\n"
             "\ttime_t mtime;\n"
@@ -1893,7 +1893,7 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["MODKEY", "t", "spawn", "underterm"],\n'
             '    ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],\n'
             '    ["MODKEY", "e", "spawn", "fioren-fm"],\n'
-            '    ["MODKEY", "b", "spawn", "firefox"],\n'
+            '    ["MODKEY", "b", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/firefox\\" ]; then exec \\"$HOME/.local/bin/firefox\\"; fi; exec firefox\'"],\n'
             '    ["MODKEY", "c", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/codium\\" ]; then exec \\"$HOME/.local/bin/codium\\"; fi; f=\\"\\"; [ -e /proc/self/ns/user ] || f=\\"--no-sandbox\\"; exec codium --ozone-platform-hint=auto $f\'"],\n'
             '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'
             '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'

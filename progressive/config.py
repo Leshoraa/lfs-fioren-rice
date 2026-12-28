@@ -36,7 +36,7 @@ class Appearance:
                                           # broken image is not applied. It fades in on reload as well.
     rootimage_zoom = 1.35                 # wallpaper magnification at zoom_max relative to zoom_min (1.0 = never zooms)
     rootimage_pan = 0.3                   # share of the camera movement the wallpaper follows (0 = fixed)
-    rootimage_animations = True           # True: the wallpaper moves with the camera (zoom, parallax);
+    rootimage_animations = False          # True: the wallpaper moves with the camera (zoom, parallax);
                                           # False: it is a static picture (no zoom, no shift, and no
                                           # animation of it during a 2D <-> 3D switch)
     rootimage_stars_visible = False       # True: the background stars are drawn over the wallpaper;
@@ -46,8 +46,8 @@ class Appearance:
     scenefx_shadow = True
     scenefx_shadow_color = "0x00000080"
     scenefx_shadow_color_focus = "0x000000b0"
-    scenefx_shadow_blur_sigma = 20
-    scenefx_shadow_blur_sigma_focus = 30
+    scenefx_shadow_blur_sigma = 12
+    scenefx_shadow_blur_sigma_focus = 18
     scenefx_corner_radius = 0
 
 
@@ -57,10 +57,10 @@ tags = 9
 
 
 class Blur:
-    blur = True
+    blur = False
     blur_xray = False
     blur_radius = 5
-    blur_num_passes = 3
+    blur_num_passes = 2
     blur_noise = 0.02
     blur_brightness = 0.9
     blur_contrast = 0.9
@@ -163,7 +163,7 @@ class Orbital:
     orbit_color = "0x9db4ffff"
     orbit_opacity = 0.5
     orbit_thickness = 1.0           # pixels
-    orbit_glow = True
+    orbit_glow = False
     orbit_glow_width = 5.0
     orbit_glow_opacity = 0.12
 
@@ -187,7 +187,7 @@ class Orbital:
     star_glow = True                # stars get a warm glow
     star_glow_color = "0xffc866a0"
     star_glow_sigma = 60
-    starfield = True                # parallax stars in the background; they fade in/out on reload (animation_duration_color)
+    starfield = False               # parallax stars in the background; they fade in/out on reload (animation_duration_color)
     star_count = 140
     star_color = "0xffffffff"       # colour of the background stars (fades to a new value on reload too)
     star_parallax = 1.0
@@ -250,7 +250,7 @@ keys = [
     ["MODKEY", "t", "spawn", "underterm"],
     ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],
     ["MODKEY", "e", "spawn", "fioren-fm"],
-    ["MODKEY", "b", "spawn", "firefox"],
+    ["MODKEY", "b", "spawn", "sh -c 'if [ -x \"$HOME/.local/bin/firefox\" ]; then exec \"$HOME/.local/bin/firefox\"; fi; exec firefox'"],
     ["MODKEY", "c", "spawn", "sh -c 'if [ -x \"$HOME/.local/bin/codium\" ]; then exec \"$HOME/.local/bin/codium\"; fi; f=\"\"; [ -e /proc/self/ns/user ] || f=\"--no-sandbox\"; exec codium --ozone-platform-hint=auto $f'"],
     ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],
     ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],
