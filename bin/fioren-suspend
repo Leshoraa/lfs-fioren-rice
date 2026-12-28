@@ -12,8 +12,14 @@ for f in /sys/class/leds/*kbd_backlight/brightness; do
 done
 sync
 echo mem > /sys/power/state
-sleep 0.4
+# Wait for s2idle EC/WMI resume to finish, then bounce 0 -> saved level so
+# asus-nb-wmi emits a real DEVS call even if the kernel cached the old value.
+sleep 1.0
 if [ -n "$KBD_LED" ] && [ -n "$KBD_VAL" ] && [ -w "$KBD_LED" ]; then
+    if [ "$KBD_VAL" != "0" ]; then
+        printf '0\n' > "$KBD_LED" 2>/dev/null || true
+        sleep 0.1
+    fi
     printf '%s\n' "$KBD_VAL" > "$KBD_LED" 2>/dev/null || true
 elif [ -x /usr/local/bin/fioren-hwctl ]; then
     /usr/local/bin/fioren-hwctl -q kbd restore || true

@@ -351,7 +351,7 @@ static bool extract_video_thumb_cache(const char *src, const char *cache_jpg, co
             "-threads", "1", "-ss", (char *)seek_ss, "-i", (char *)src,
             "-an", "-sn", "-dn", "-frames:v", "1",
             "-vf", "scale=200:200:force_original_aspect_ratio=decrease",
-            "-q:v", "5", "-y", tmp, NULL
+            "-q:v", "5", "-f", "image2", "-y", tmp, NULL
         };
         execv(ff, av);
         _exit(127);
