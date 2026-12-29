@@ -47,8 +47,8 @@ setopt HIST_EXPIRE_DUPS_FIRST HIST_IGNORE_DUPS HIST_IGNORE_ALL_DUPS
 setopt HIST_FIND_NO_DUPS HIST_IGNORE_SPACE HIST_SAVE_NO_DUPS
 setopt HIST_REDUCE_BLANKS HIST_VERIFY
 
-# Ergonomics
-setopt AUTO_CD INTERACTIVE_COMMENTS NO_BEEP EXTENDED_GLOB
+# Ergonomics (leave EXTENDED_GLOB off so '#' in Nix flake refs like nixpkgs#pkg works unquoted)
+setopt AUTO_CD INTERACTIVE_COMMENTS NO_BEEP
 
 # Cached completion (rebuilds dump once per 24h for instant startup)
 autoload -Uz compinit
