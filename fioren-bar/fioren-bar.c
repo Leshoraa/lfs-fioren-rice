@@ -58,6 +58,8 @@ typedef enum {
     HIT_SOUND,
     HIT_MIC,
     HIT_MEDIA,
+    HIT_MEDIA_SEEK,
+    HIT_MEDIA_CARD,
     HIT_NET,
     HIT_BAT,
     HIT_BL,
@@ -149,6 +151,10 @@ typedef struct {
     char status[24];
     char artist[96];
     char title[128];
+    char full_artist[128];
+    char full_title[192];
+    char art_url[512];
+    int64_t length_us;
 } MediaState;
 
 typedef struct {
@@ -249,6 +255,8 @@ static AnimScalar g_snd_anim = {0};
 static AnimScalar g_net_anim = {0};
 static AnimScalar g_bat_anim = {0};
 static AnimScalar g_rec_anim = {0};
+static AnimScalar g_media_card_anim = {0};
+static AnimScalar g_media_seek_anim = {0};
 
 static double anim_now_sec(void) {
     struct timespec ts;
@@ -302,7 +310,8 @@ static Color lerp_color(Color a, Color b, double t) {
 }
 
 static bool ui_anims_active(void) {
-    if (g_snd_anim.anim || g_net_anim.anim || g_bat_anim.anim || g_rec_anim.anim) return true;
+    if (g_snd_anim.anim || g_net_anim.anim || g_bat_anim.anim || g_rec_anim.anim ||
+        g_media_card_anim.anim || g_media_seek_anim.anim) return true;
     for (int i = 0; i < MAX_TAGS; i++)
         if (g_ws_act[i].anim || g_ws_hov[i].anim) return true;
     return false;
@@ -314,6 +323,8 @@ static bool ui_anims_tick(void) {
     ch |= anim_tick(&g_net_anim);
     ch |= anim_tick(&g_bat_anim);
     ch |= anim_tick(&g_rec_anim);
+    ch |= anim_tick(&g_media_card_anim);
+    ch |= anim_tick(&g_media_seek_anim);
     for (int i = 0; i < MAX_TAGS; i++) {
         ch |= anim_tick(&g_ws_act[i]);
         ch |= anim_tick(&g_ws_hov[i]);
@@ -382,6 +393,24 @@ static int g_num_tags = 5;
 static SoundState g_sound = { .muted = false, .vol = -1, .mic_present = false, .mic_muted = false, .mic_vol = -1 };
 static MediaState g_media;
 static bool g_media_hover = false;
+static double g_media_hover_leave_ts = 0.0;
+static bool g_media_card_want = false;
+static bool g_media_seek_hover = false;
+static bool g_media_seek_dragging = false;
+static double g_media_seek_x = 0.0;
+static double g_media_seek_w = 100.0;
+static double g_media_seek_hov_x = 0.0;
+static double g_media_pos_sec = 0.0;
+static double g_media_pos_ts = 0.0;
+#define MEDIA_CARD_W 432.0
+#define MEDIA_CARD_H 104.0
+#define MEDIA_ART_TMP "/tmp/fioren-bar-art.img"
+static cairo_surface_t *g_media_art_surf = NULL;
+static char g_media_art_loaded_url[512] = "";
+static time_t g_media_art_mtime = 0;
+static pid_t g_media_art_pid = -1;
+static char g_media_art_fetch_url[512] = "";
+static char g_media_art_failed_url[512] = "";
 static int g_cava_bars[CAVA_BARS];
 static bool g_cava_live = false;
 static bool g_cava_show = false; /* true when live stream active or manual-pause flat bars */
@@ -1729,7 +1758,8 @@ static void pctl_connect(void) {
         close(pfd[0]);
         close(pfd[1]);
         execlp("playerctl", "playerctl", "-a", "metadata",
-               "--format", "{{status}}\t{{artist}}\t{{title}}", "-F", (char *)NULL);
+               "--format", "{{status}}\t{{artist}}\t{{title}}\t{{mpris:artUrl}}\t{{mpris:length}}",
+               "-F", (char *)NULL);
         _exit(127);
     }
     close(pfd[1]);
@@ -1745,36 +1775,43 @@ static void pctl_connect(void) {
 }
 
 static void pctl_handle_line(const char *line) {
-    char status[24] = "", artist[96] = "", title[128] = "";
-    const char *t1 = strchr(line, '\t');
-    if (!t1) {
-        snprintf(status, sizeof(status), "%.23s", line);
-    } else {
-        size_t l1 = (size_t)(t1 - line);
-        if (l1 >= sizeof(status)) l1 = sizeof(status) - 1;
-        memcpy(status, line, l1);
-        status[l1] = 0;
-        const char *t2 = strchr(t1 + 1, '\t');
-        if (!t2) {
-            snprintf(artist, sizeof(artist), "%.95s", t1 + 1);
-        } else {
-            size_t l2 = (size_t)(t2 - (t1 + 1));
-            if (l2 >= sizeof(artist)) l2 = sizeof(artist) - 1;
-            memcpy(artist, t1 + 1, l2);
-            artist[l2] = 0;
-            snprintf(title, sizeof(title), "%.127s", t2 + 1);
-        }
+    char status[24] = "", artist[128] = "", title[192] = "", art_url[512] = "";
+    int64_t len_us = 0;
+    const char *cols[5] = {0};
+    char copy[1024];
+    snprintf(copy, sizeof(copy), "%s", line);
+    cols[0] = copy;
+    int ci = 1;
+    for (char *p = copy; *p && ci < 5; p++) {
+        if (*p == '\t') { *p = 0; cols[ci++] = p + 1; }
     }
+    snprintf(status, sizeof(status), "%.23s", cols[0]);
+    if (ci >= 2) snprintf(artist, sizeof(artist), "%.127s", cols[1]);
+    if (ci >= 3) snprintf(title, sizeof(title), "%.191s", cols[2]);
+    if (ci >= 4) snprintf(art_url, sizeof(art_url), "%.511s", cols[3]);
+    if (ci >= 5 && cols[4][0]) len_us = strtoll(cols[4], NULL, 10);
+
     char short_art[96], short_ttl[128];
     truncate_utf8_cp(artist, short_art, sizeof(short_art), 22, 19);
     truncate_utf8_cp(title, short_ttl, sizeof(short_ttl), 14, 11);
 
     if (strcmp(g_media.status, status) != 0 ||
         strcmp(g_media.artist, short_art) != 0 ||
-        strcmp(g_media.title, short_ttl) != 0) {
+        strcmp(g_media.title, short_ttl) != 0 ||
+        strcmp(g_media.full_artist, artist) != 0 ||
+        strcmp(g_media.full_title, title) != 0 ||
+        strcmp(g_media.art_url, art_url) != 0 ||
+        g_media.length_us != len_us) {
         snprintf(g_media.status, sizeof(g_media.status), "%s", status);
         snprintf(g_media.artist, sizeof(g_media.artist), "%s", short_art);
         snprintf(g_media.title, sizeof(g_media.title), "%s", short_ttl);
+        snprintf(g_media.full_artist, sizeof(g_media.full_artist), "%s", artist);
+        snprintf(g_media.full_title, sizeof(g_media.full_title), "%s", title);
+        if (strcmp(g_media.art_url, art_url) != 0) {
+            snprintf(g_media.art_url, sizeof(g_media.art_url), "%s", art_url);
+            g_media_art_failed_url[0] = 0;
+        }
+        g_media.length_us = len_us;
         g_dirty = true;
     }
     media_recompute_active();
@@ -2124,6 +2161,7 @@ static void wf_on_hover(HitBox *h);
 static int wf_fill_pollfds(struct pollfd *pfds, int maxn, int out_slot[2]);
 static void wf_job_read(int slot);
 static void wf_job_stop(int slot);
+static void media_draw_art(cairo_t *cr, double x, double y, double sz, double r, double a);
 static void clip_panel_size(double *out_w, double *out_h);
 #define PANEL_SCALE 1.18
 static double ln_mode_w(int mode) {
@@ -2146,6 +2184,368 @@ static double ln_mode_h(int mode) {
 #include "palette.h"
 #include "wallpaper.h"
 #include "clipboard.h"
+
+static void media_art_free(void) {
+    if (g_media_art_surf) {
+        cairo_surface_destroy(g_media_art_surf);
+        g_media_art_surf = NULL;
+    }
+    g_media_art_loaded_url[0] = 0;
+    g_media_art_mtime = 0;
+    if (g_media_art_pid > 0) {
+        int st = 0;
+        if (waitpid(g_media_art_pid, &st, WNOHANG) == 0) {
+            kill(g_media_art_pid, SIGTERM);
+            waitpid(g_media_art_pid, &st, WNOHANG);
+        }
+        g_media_art_pid = -1;
+    }
+    g_media_art_fetch_url[0] = 0;
+}
+
+static int media_hex_val(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void media_url_decode(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; in[i] && o + 1 < cap; i++) {
+        if (in[i] == '%' && media_hex_val(in[i + 1]) >= 0 && media_hex_val(in[i + 2]) >= 0) {
+            out[o++] = (char)((media_hex_val(in[i + 1]) << 4) | media_hex_val(in[i + 2]));
+            i += 2;
+        } else {
+            out[o++] = in[i];
+        }
+    }
+    out[o] = 0;
+}
+
+static cairo_surface_t *media_decode_square_art(const char *path) {
+    int iw = 0, ih = 0, comp = 0;
+    unsigned char *src = stbi_load(path, &iw, &ih, &comp, 4);
+    if (!src || iw <= 0 || ih <= 0) {
+        if (src) stbi_image_free(src);
+        return NULL;
+    }
+    const int dst_sz = 160;
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dst_sz, dst_sz);
+    unsigned char *dst = cairo_image_surface_get_data(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+
+    /* Center-crop cover scale so 16:9 YouTube thumbnails fill square frames cleanly. */
+    int side = iw < ih ? iw : ih;
+    int sx0 = (iw - side) / 2;
+    int sy0 = (ih - side) / 2;
+    for (int y = 0; y < dst_sz; y++) {
+        int sy = sy0 + (y * side) / dst_sz;
+        uint32_t *row = (uint32_t *)(dst + y * stride);
+        for (int x = 0; x < dst_sz; x++) {
+            int sx = sx0 + (x * side) / dst_sz;
+            unsigned char *p = src + (sy * iw + sx) * 4;
+            uint32_t a = p[3];
+            uint32_t r = (p[0] * a + 127) / 255;
+            uint32_t g = (p[1] * a + 127) / 255;
+            uint32_t b = (p[2] * a + 127) / 255;
+            row[x] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+    cairo_surface_mark_dirty(surf);
+    stbi_image_free(src);
+    return surf;
+}
+
+static void media_art_ensure(void) {
+    if (g_media_art_pid > 0) {
+        int st = 0;
+        if (waitpid(g_media_art_pid, &st, WNOHANG) == g_media_art_pid) {
+            g_media_art_pid = -1;
+            if (WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+                !strcmp(g_media_art_fetch_url, g_media.art_url)) {
+                cairo_surface_t *ns = media_decode_square_art(MEDIA_ART_TMP);
+                if (ns) {
+                    if (g_media_art_surf) cairo_surface_destroy(g_media_art_surf);
+                    g_media_art_surf = ns;
+                    snprintf(g_media_art_loaded_url, sizeof(g_media_art_loaded_url), "%s", g_media_art_fetch_url);
+                    g_dirty = true;
+                } else {
+                    snprintf(g_media_art_failed_url, sizeof(g_media_art_failed_url), "%s", g_media_art_fetch_url);
+                }
+            } else {
+                snprintf(g_media_art_failed_url, sizeof(g_media_art_failed_url), "%s", g_media_art_fetch_url);
+            }
+            g_media_art_fetch_url[0] = 0;
+        }
+    }
+
+    if (!g_media.active || !g_media.art_url[0]) {
+        if (g_media_art_surf) {
+            cairo_surface_destroy(g_media_art_surf);
+            g_media_art_surf = NULL;
+            g_media_art_loaded_url[0] = 0;
+            g_media_art_mtime = 0;
+        }
+        return;
+    }
+
+    if (!strncmp(g_media.art_url, "file://", 7)) {
+        char path[512];
+        media_url_decode(g_media.art_url + 7, path, sizeof(path));
+        struct stat st;
+        if (stat(path, &st) != 0) {
+            if (g_media_art_surf) {
+                cairo_surface_destroy(g_media_art_surf);
+                g_media_art_surf = NULL;
+                g_media_art_loaded_url[0] = 0;
+            }
+            return;
+        }
+        if (!strcmp(g_media_art_loaded_url, g_media.art_url) && g_media_art_mtime == st.st_mtime)
+            return;
+        cairo_surface_t *ns = media_decode_square_art(path);
+        if (g_media_art_surf) cairo_surface_destroy(g_media_art_surf);
+        g_media_art_surf = ns;
+        snprintf(g_media_art_loaded_url, sizeof(g_media_art_loaded_url), "%s", g_media.art_url);
+        g_media_art_mtime = st.st_mtime;
+        return;
+    }
+
+    if (!strncmp(g_media.art_url, "http://", 7) || !strncmp(g_media.art_url, "https://", 8)) {
+        if (!strcmp(g_media_art_loaded_url, g_media.art_url)) return;
+        if (!strcmp(g_media_art_failed_url, g_media.art_url)) return;
+        if (g_media_art_pid > 0) return;
+        snprintf(g_media_art_fetch_url, sizeof(g_media_art_fetch_url), "%s", g_media.art_url);
+        pid_t pid = fork();
+        if (pid == 0) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); close(dn); }
+            char *const argv[] = {
+                "python3", "-c",
+                "import sys,urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])",
+                g_media_art_fetch_url, MEDIA_ART_TMP, NULL
+            };
+            execvp("python3", argv);
+            _exit(1);
+        }
+        if (pid > 0) g_media_art_pid = pid;
+        else g_media_art_fetch_url[0] = 0;
+        return;
+    }
+
+    if (g_media_art_surf) {
+        cairo_surface_destroy(g_media_art_surf);
+        g_media_art_surf = NULL;
+        g_media_art_loaded_url[0] = 0;
+    }
+}
+
+static void media_draw_art(cairo_t *cr, double x, double y, double sz, double r, double a) {
+    media_art_ensure();
+    if (g_media_art_surf) {
+        int sw = cairo_image_surface_get_width(g_media_art_surf);
+        int sh = cairo_image_surface_get_height(g_media_art_surf);
+        cairo_save(cr);
+        rounded_rect(cr, x, y, sz, sz, r);
+        cairo_clip(cr);
+        cairo_translate(cr, x, y);
+        cairo_scale(cr, sz / (double)sw, sz / (double)sh);
+        cairo_set_source_surface(cr, g_media_art_surf, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+        cairo_paint_with_alpha(cr, a);
+        cairo_restore(cr);
+
+        rounded_rect(cr, x, y, sz, sz, r);
+        set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
+        cairo_set_line_width(cr, 0.75);
+        cairo_stroke(cr);
+    } else {
+        rounded_rect(cr, x, y, sz, sz, r);
+        set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
+        cairo_set_line_width(cr, 0.75);
+        cairo_stroke(cr);
+        draw_ln_text_c(cr, "\U000f0387", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                       sz * 0.30, x + sz * 0.5, y + sz * 0.5,
+                       with_alpha(g_media.active ? g_pal.color12 : g_pal.fg, (g_media.active ? 1.0 : 0.52) * a));
+    }
+}
+
+static void media_fmt_time(double sec, char *out, size_t cap) {
+    if (sec < 0.0) sec = 0.0;
+    int s = (int)(sec + 0.5);
+    int m = s / 60;
+    s %= 60;
+    snprintf(out, cap, "%d:%02d", m, s);
+}
+
+static void media_seek_apply(double ptr_x, bool commit) {
+    if (g_media.length_us <= 0 || g_media_seek_w <= 1.0) return;
+    double frac = (ptr_x - g_media_seek_x) / g_media_seek_w;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    double total_s = (double)g_media.length_us / 1000000.0;
+    g_media_pos_sec = frac * total_s;
+    g_media_pos_ts = anim_now_sec();
+    g_dirty = true;
+    if (commit) {
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "playerctl position %.2f", g_media_pos_sec);
+        spawn_cmd(cmd);
+    }
+}
+
+static void media_card_tick(void) {
+    double now = anim_now_sec();
+    bool dock_busy = g_cfg.dock_mode && (nt_dock_has_active_content() || nt_dock_has_ghost());
+    bool want = g_media.active && !bar_panel_open() && !dock_busy &&
+                (g_media_hover || g_media_seek_dragging ||
+                 (g_media_hover_leave_ts > 0.0 && (now - g_media_hover_leave_ts) < 0.18));
+    if (want != g_media_card_want) {
+        g_media_card_want = want;
+        anim_set_target_dur(&g_media_card_anim, want ? 1.0 : 0.0, want ? 0.20 : 0.18);
+        g_dirty = true;
+    }
+    if (!g_media_seek_dragging && g_media_card_anim.cur > 0.05 && g_media.active &&
+        g_media.length_us > 0 && (now - g_media_pos_ts) >= 1.0) {
+        g_media_pos_ts = now;
+        FILE *fp = popen("playerctl position 2>/dev/null", "r");
+        if (fp) {
+            char buf[64];
+            if (fgets(buf, sizeof(buf), fp))
+                g_media_pos_sec = atof(buf);
+            pclose(fp);
+            g_dirty = true;
+        }
+    }
+    if (g_media_art_pid > 0) media_art_ensure();
+}
+
+static void draw_media_hover_card(cairo_t *cr, double x, double y, double w, double h, double a) {
+    if (a <= 0.01) return;
+
+    set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
+    cairo_rectangle(cr, x + 14.0, y + 0.5, w - 28.0, 0.85);
+    cairo_fill(cr);
+
+    double pad = 14.0;
+    double art_sz = 76.0;
+    double ax = x + pad, ay = y + (h - art_sz) * 0.5;
+    media_draw_art(cr, ax, ay, art_sz, 2.0, a);
+
+    double cx_next = x + w - pad - 14.0;
+    double cx_play = cx_next - 35.0;
+    double cx_prev = cx_play - 35.0;
+    double tx = ax + art_sz + 14.0;
+    double max_tw = (cx_prev - 20.0) - tx;
+    double ctrl_cy = y + 36.0;
+
+    if (max_tw > 20.0) {
+        const char *m_art = g_media.full_artist[0] ? g_media.full_artist
+                          : (g_media.artist[0] ? g_media.artist : "Unknown");
+        const char *m_ttl = g_media.full_title[0] ? g_media.full_title
+                          : (g_media.title[0] ? g_media.title : "");
+
+        PangoLayout *la = make_layout_styled(cr, m_art, g_cfg.font_serif,
+                                             PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 15.8, NULL, NULL);
+        pango_layout_set_single_paragraph_mode(la, TRUE);
+        pango_layout_set_width(la, (int)(max_tw * PANGO_SCALE));
+        pango_layout_set_ellipsize(la, PANGO_ELLIPSIZE_END);
+        draw_layout_left_vcenter(cr, la, tx, y + 27.0, with_alpha(g_pal.fg, a));
+        g_object_unref(la);
+
+        PangoLayout *lt = make_layout_styled(cr, m_ttl, g_cfg.font_main,
+                                             PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL, 10.6, NULL, NULL);
+        pango_layout_set_single_paragraph_mode(lt, TRUE);
+        pango_layout_set_width(lt, (int)(max_tw * PANGO_SCALE));
+        pango_layout_set_ellipsize(lt, PANGO_ELLIPSIZE_END);
+        draw_layout_left_vcenter(cr, lt, tx, y + 47.0, with_alpha(g_pal.fg, 0.72 * a));
+        g_object_unref(lt);
+    }
+
+    /* Full-width seekable rail with hover thicken and ketupat diamond handle. */
+    double rx = tx;
+    double rw = (x + w - pad) - rx;
+    double rail_y = y + 71.0;
+    g_media_seek_x = rx;
+    g_media_seek_w = rw > 10.0 ? rw : 10.0;
+
+    if (g_media.length_us > 0 && rw > 24.0) {
+        double total_s = (double)g_media.length_us / 1000000.0;
+        double frac = total_s > 0.0 ? g_media_pos_sec / total_s : 0.0;
+        if (frac < 0.0) frac = 0.0;
+        if (frac > 1.0) frac = 1.0;
+
+        double sp = g_media_seek_anim.cur;
+        double track_h = 1.8 + 1.2 * sp;
+        rounded_rect(cr, rx, rail_y - track_h * 0.5, rw, track_h, track_h * 0.5);
+        set_color(cr, with_alpha(g_pal.fg, (0.16 + 0.08 * sp) * a));
+        cairo_fill(cr);
+
+        if (frac > 0.002) {
+            rounded_rect(cr, rx, rail_y - track_h * 0.5, rw * frac, track_h, track_h * 0.5);
+            set_color(cr, with_alpha(g_pal.color12, a));
+            cairo_fill(cr);
+        }
+
+        double kx = rx + rw * frac;
+        double d_half = 2.6 + 1.6 * sp;
+        cairo_save(cr);
+        cairo_translate(cr, kx, rail_y);
+        cairo_rotate(cr, M_PI * 0.25);
+        rounded_rect(cr, -d_half, -d_half, d_half * 2.0, d_half * 2.0, 0.8);
+        set_color(cr, with_alpha(g_pal.color12, a));
+        cairo_fill_preserve(cr);
+        set_color(cr, with_alpha(g_pal.color0, (0.72 + 0.22 * sp) * a));
+        cairo_set_line_width(cr, 0.85);
+        cairo_stroke(cr);
+        cairo_restore(cr);
+
+        if (sp > 0.08 && !g_media_seek_dragging) {
+            double hfrac = (g_media_seek_hov_x - rx) / rw;
+            if (hfrac < 0.0) hfrac = 0.0;
+            if (hfrac > 1.0) hfrac = 1.0;
+            char hbuf[16];
+            media_fmt_time(hfrac * total_s, hbuf, sizeof(hbuf));
+            double hx = rx + rw * hfrac;
+            if (hx < rx + 14.0) hx = rx + 14.0;
+            if (hx > rx + rw - 14.0) hx = rx + rw - 14.0;
+            draw_ln_text_c(cr, hbuf, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
+                           8.0, hx, rail_y - 11.0, with_alpha(g_pal.fg, 0.85 * sp * a));
+        }
+
+        char pbuf[16], tbuf[16];
+        media_fmt_time(g_media_pos_sec, pbuf, sizeof(pbuf));
+        media_fmt_time(total_s, tbuf, sizeof(tbuf));
+        draw_ln_text_l(cr, pbuf, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                       8.4, rx, y + 86.0, with_alpha(g_pal.fg, 0.56 * a));
+        draw_ln_text_r(cr, tbuf, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                       8.4, x + w - pad, y + 86.0, with_alpha(g_pal.fg, 0.56 * a));
+
+        if (g_nhits < MAX_HITS)
+            g_hits[g_nhits++] = (HitBox){ rx - 4.0, rail_y - 11.0, rw + 8.0, 22.0, HIT_MEDIA_SEEK, 0 };
+    } else {
+        draw_ln_text_l(cr, g_media.playing ? "Playing" : "Paused",
+                       g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                       8.8, rx, y + 80.0, with_alpha(g_pal.fg, 0.54 * a));
+    }
+
+    if (g_nhits < MAX_HITS) g_hits[g_nhits++] = (HitBox){ cx_prev - 16.0, ctrl_cy - 18.0, 32.0, 36.0, HIT_CC_MEDIA_PREV, 0 };
+    if (g_nhits < MAX_HITS) g_hits[g_nhits++] = (HitBox){ cx_play - 18.0, ctrl_cy - 18.0, 36.0, 36.0, HIT_CC_MEDIA_TOGGLE, 0 };
+    if (g_nhits < MAX_HITS) g_hits[g_nhits++] = (HitBox){ cx_next - 16.0, ctrl_cy - 18.0, 32.0, 36.0, HIT_CC_MEDIA_NEXT, 0 };
+    if (g_nhits < MAX_HITS) g_hits[g_nhits++] = (HitBox){ x, y, w, h, HIT_MEDIA_CARD, 0 };
+
+    draw_ln_text_c(cr, "\uf048", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                   11.2, cx_prev, ctrl_cy, with_alpha(g_pal.fg, 0.86 * a));
+    cairo_new_path(cr);
+    cairo_arc(cr, cx_play, ctrl_cy, 15.0, 0, 2.0 * M_PI);
+    set_color(cr, with_alpha(g_pal.color12, a));
+    cairo_fill(cr);
+    draw_ln_text_c(cr, g_media.playing ? "\uf04c" : "\uf04b", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
+                   10.2, g_media.playing ? cx_play : cx_play + 1.0, ctrl_cy, with_alpha(g_pal.color0, a));
+    draw_ln_text_c(cr, "\uf051", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                   11.2, cx_next, ctrl_cy, with_alpha(g_pal.fg, 0.86 * a));
+}
 
 static const char *net_icon(void) {
     static const char *wifi_icons[5] = {
@@ -2656,7 +3056,7 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
             bar_h = (double)g_cfg.bar_height + panel_cur_ext;
             rad = g_cfg.radius + (10.0 - g_cfg.radius) * lt;
         }
-    } else if (g_cfg.dock_mode) {
+    } else if (g_cfg.dock_mode && (nt_dock_has_active_content() || nt_dock_has_ghost() || nt_dock_geom_animating())) {
         int dw = compact_w, dh = 0;
         nt_dock_measure_rows(cr, compact_w, &dw, &dh, &dock_osd_h, dock_card_h);
         nt_dock_sync_geom(compact_w, dw, dh, !do_paint, &bar_w, &bar_h, &dock_a);
@@ -2668,6 +3068,12 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
             rad = g_cfg.radius + (8.0 - g_cfg.radius) * dp;
             dock_crit = nt_has_critical_toast();
         }
+    } else if (g_media_card_anim.cur > 0.005) {
+        double mp = g_media_card_anim.cur;
+        double target_mc_w = fmax((double)compact_w, MEDIA_CARD_W);
+        bar_w = (double)compact_w + (target_mc_w - (double)compact_w) * mp;
+        bar_h = (double)g_cfg.bar_height + MEDIA_CARD_H * mp;
+        rad = g_cfg.radius + (8.0 - g_cfg.radius) * mp;
     }
 
     if (!do_paint) {
@@ -2998,6 +3404,13 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
                 nt_dock_draw(cr, g_cfg.border_w * 0.5, g_cfg.bar_height, bar_w - g_cfg.border_w,
                              dock_a, dock_osd_h, dock_card_h);
                 cairo_restore(cr);
+            } else if (g_media_card_anim.cur > 0.005) {
+                cairo_save(cr);
+                rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
+                cairo_clip(cr);
+                draw_media_hover_card(cr, g_cfg.border_w * 0.5, g_cfg.bar_height,
+                                      bar_w - g_cfg.border_w, MEDIA_CARD_H, g_media_card_anim.cur);
+                cairo_restore(cr);
             }
         }
         /* Stroke outer border last so bottom drain bars never clip the frame. */
@@ -3034,7 +3447,7 @@ static bool bar_needs_continuous_redraw(void) {
     return g_ln_animating || g_ln_w_anim.anim || g_ln_h_anim.anim ||
            g_ln_content_a.anim || g_ln_sel_anim || g_wp_scroll.anim ||
            ui_anims_active() || nt_dock_needs_frame() || cc_split_needs_frame() ||
-           wf_needs_frame();
+           wf_needs_frame() || g_media_card_want || g_media_card_anim.cur > 0.005;
 }
 
 static void on_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
@@ -3134,7 +3547,7 @@ static void render(void) {
     cairo_surface_destroy(surf);
 
     int excl_h = (int)lround(g_cfg.bar_height * ui_sc);
-    bool want_overlay = (g_ln_open || g_ln_prog > 0.001 ||
+    bool want_overlay = (g_ln_open || g_ln_prog > 0.001 || g_media_card_anim.cur > 0.005 ||
                          (g_cfg.dock_mode && (bar_h > g_cfg.bar_height + 0.1 ||
                                               nt_dock_has_active_content() ||
                                               nt_dock_has_ghost() ||
@@ -3183,7 +3596,13 @@ static void update_hover(void) {
     HitBox *h = (g_ptr_x >= 0 && g_ptr_y >= 0) ? find_hit(g_ptr_x, g_ptr_y) : NULL;
     int new_ws = (h && h->kind == HIT_WS) ? h->arg - 1 : -1;
     bool new_snd = (h && (h->kind == HIT_SOUND || h->kind == HIT_MIC));
-    bool new_med = (h && h->kind == HIT_MEDIA);
+    bool new_seek = (!g_ln_open && (g_media_seek_dragging || (h && h->kind == HIT_MEDIA_SEEK)));
+    bool new_med = (h && (h->kind == HIT_MEDIA ||
+                          (!g_ln_open && (h->kind == HIT_MEDIA_CARD ||
+                                          h->kind == HIT_MEDIA_SEEK ||
+                                          h->kind == HIT_CC_MEDIA_PREV ||
+                                          h->kind == HIT_CC_MEDIA_TOGGLE ||
+                                          h->kind == HIT_CC_MEDIA_NEXT))));
     bool new_net = (h && h->kind == HIT_NET);
     bool new_bat = (h && (h->kind == HIT_BAT || h->kind == HIT_BL || h->kind == HIT_PROFILE));
     if (new_ws != g_ws_hover) {
@@ -3211,8 +3630,18 @@ static void update_hover(void) {
                             new_bat ? g_cfg.drawer_anim_open : g_cfg.drawer_anim_close);
         g_dirty = true;
     }
+    if (new_seek != g_media_seek_hover) {
+        g_media_seek_hover = new_seek;
+        anim_set_target_dur(&g_media_seek_anim, new_seek ? 1.0 : 0.0, new_seek ? 0.14 : 0.16);
+        g_dirty = true;
+    }
+    if (new_seek) {
+        g_media_seek_hov_x = g_ptr_x;
+        g_dirty = true;
+    }
     if (new_med != g_media_hover) {
         g_media_hover = new_med;
+        g_media_hover_leave_ts = new_med ? 0.0 : anim_now_sec();
         g_dirty = true;
     }
     if (g_ln_open && h && h->kind == HIT_LN_ROW && h->arg != g_ln_sel) {
@@ -3263,6 +3692,10 @@ static void ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, wl_fix
     y /= ui_sc;
     g_ptr_x = x;
     g_ptr_y = y;
+    if (g_media_seek_dragging) {
+        media_seek_apply(x, false);
+        return;
+    }
     if (g_ln_open && g_ln_mode == 4 && g_cc_drag_slider >= 0) {
         cc_apply_slider_x(g_cc_drag_slider, x);
         return;
@@ -3274,7 +3707,14 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
                        uint32_t button, uint32_t state) {
     (void)data; (void)ptr; (void)serial; (void)time;
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) {
-        if (button == BTN_LEFT) g_cc_drag_slider = -1;
+        if (button == BTN_LEFT) {
+            g_cc_drag_slider = -1;
+            if (g_media_seek_dragging) {
+                g_media_seek_dragging = false;
+                media_seek_apply(g_ptr_x, true);
+                update_hover();
+            }
+        }
         return;
     }
     if (nt_ptr_is_toast()) {
@@ -3297,6 +3737,9 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             toggle_mic_mute();
         } else if (h->kind == HIT_MEDIA) {
             toggle_media_playpause();
+        } else if (h->kind == HIT_MEDIA_SEEK) {
+            g_media_seek_dragging = true;
+            media_seek_apply(g_ptr_x, false);
         } else if (h->kind == HIT_NET) {
             ln_toggle_wifi();
         } else if (h->kind == HIT_PROFILE) {
@@ -3883,6 +4326,7 @@ int main(void) {
         }
 
         wf_tick();
+        media_card_tick();
         nt_tick_and_render();
         if (g_dirty) render();
         if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) break;
@@ -3962,6 +4406,7 @@ int main(void) {
 
     wf_job_stop(0);
     wf_job_stop(1);
+    media_art_free();
     nt_stop();
     alsa_close();
     cava_stop();

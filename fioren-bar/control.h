@@ -1343,13 +1343,7 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
     cairo_stroke(cr);
 
     double art_sz = 44.0;
-    rounded_rect(cr, nx + 9.0, my + 9.0, art_sz, art_sz, 2.0);
-    set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
-    cairo_set_line_width(cr, 0.75);
-    cairo_stroke(cr);
-    draw_ln_text_c(cr, "\U000f0387", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   13.5, nx + 9.0 + art_sz * 0.5, my + mh * 0.5,
-                   with_alpha(g_media.active ? g_pal.color12 : g_pal.fg, (g_media.active ? 1.0 : 0.52) * a));
+    media_draw_art(cr, nx + 9.0, my + 9.0, art_sz, 2.0, a);
 
     double cx_next = nx + nw - 23.0;
     double cx_play = cx_next - 33.0;

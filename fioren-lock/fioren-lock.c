@@ -55,7 +55,8 @@
 #define BAR_MARGIN_TOP   4.0                /* lround(3.0 * 1.2) — matches fioren-bar layer margin */
 #define BAR_MARGIN_LR    10.0               /* lround(8.0 * 1.2) — matches fioren-bar layer margin */
 #define BAR_H            30.0               /* lround(25.0 * 1.2) — matches fioren-bar height */
-#define BAR_RADIUS       (6.0 * FB_SCALE)   /* 7.2 px — matches fioren-bar */
+#define BAR_RADIUS       (4.0 * FB_SCALE)   /* matches fioren-bar 4.0 card radius */
+#define ART_RADIUS       (2.0 * FB_SCALE)   /* matches fioren-bar 2.0 inner/art radius */
 #define BAR_BORDER_W     (1.2 * FB_SCALE)   /* 1.44 px — matches fioren-bar */
 #define MEDIA_W_CLOSED   308.0
 #define MEDIA_W_OPEN     396.0
@@ -123,6 +124,14 @@ static char g_wp_path[512] = "";
 static char g_media[192] = "";
 static char g_media_artist[96] = "";
 static char g_media_title[128] = "";
+static char g_media_art_url[512] = "";
+static char g_media_art_loaded_url[512] = "";
+static char g_media_art_fetch_url[512] = "";
+static char g_media_art_failed_url[512] = "";
+static time_t g_media_art_mtime = 0;
+static cairo_surface_t *g_media_art_surf = NULL;
+static pid_t g_media_art_pid = -1;
+#define LOCK_ART_TMP "/tmp/fioren-lock-art.img"
 static bool g_media_active = false;
 static bool g_media_playing = false;
 
@@ -325,20 +334,180 @@ static void load_wallpaper_path(void) {
 }
 
 /* Media helpers */
+static void mark_all_static_dirty(void);
+
+static int lock_hex_val(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void lock_url_decode(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; in[i] && o + 1 < cap; i++) {
+        if (in[i] == '%' && lock_hex_val(in[i + 1]) >= 0 && lock_hex_val(in[i + 2]) >= 0) {
+            out[o++] = (char)((lock_hex_val(in[i + 1]) << 4) | lock_hex_val(in[i + 2]));
+            i += 2;
+        } else {
+            out[o++] = in[i];
+        }
+    }
+    out[o] = 0;
+}
+
+static void lock_art_free(void) {
+    if (g_media_art_surf) {
+        cairo_surface_destroy(g_media_art_surf);
+        g_media_art_surf = NULL;
+    }
+    g_media_art_loaded_url[0] = 0;
+    g_media_art_mtime = 0;
+    if (g_media_art_pid > 0) {
+        int st = 0;
+        if (waitpid(g_media_art_pid, &st, WNOHANG) == 0) {
+            kill(g_media_art_pid, SIGTERM);
+            waitpid(g_media_art_pid, &st, WNOHANG);
+        }
+        g_media_art_pid = -1;
+    }
+    g_media_art_fetch_url[0] = 0;
+}
+
+static cairo_surface_t *lock_decode_square_art(const char *path) {
+    int iw = 0, ih = 0, comp = 0;
+    unsigned char *src = stbi_load(path, &iw, &ih, &comp, 4);
+    if (!src || iw <= 0 || ih <= 0) {
+        if (src) stbi_image_free(src);
+        return NULL;
+    }
+    const int dst_sz = 128;
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dst_sz, dst_sz);
+    unsigned char *dst = cairo_image_surface_get_data(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+
+    /* Center-crop cover scale so 16:9 thumbnails fill the square frame cleanly. */
+    int side = iw < ih ? iw : ih;
+    int sx0 = (iw - side) / 2;
+    int sy0 = (ih - side) / 2;
+    for (int y = 0; y < dst_sz; y++) {
+        int sy = sy0 + (y * side) / dst_sz;
+        uint32_t *row = (uint32_t *)(dst + y * stride);
+        for (int x = 0; x < dst_sz; x++) {
+            int sx = sx0 + (x * side) / dst_sz;
+            unsigned char *p = src + (sy * iw + sx) * 4;
+            uint32_t a = p[3];
+            uint32_t r = (p[0] * a + 127) / 255;
+            uint32_t g = (p[1] * a + 127) / 255;
+            uint32_t b = (p[2] * a + 127) / 255;
+            row[x] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+    cairo_surface_mark_dirty(surf);
+    stbi_image_free(src);
+    return surf;
+}
+
+static void lock_art_ensure(void) {
+    if (g_media_art_pid > 0) {
+        int st = 0;
+        if (waitpid(g_media_art_pid, &st, WNOHANG) == g_media_art_pid) {
+            g_media_art_pid = -1;
+            if (WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+                !strcmp(g_media_art_fetch_url, g_media_art_url)) {
+                cairo_surface_t *ns = lock_decode_square_art(LOCK_ART_TMP);
+                if (ns) {
+                    if (g_media_art_surf) cairo_surface_destroy(g_media_art_surf);
+                    g_media_art_surf = ns;
+                    snprintf(g_media_art_loaded_url, sizeof(g_media_art_loaded_url), "%s", g_media_art_fetch_url);
+                    mark_all_static_dirty();
+                } else {
+                    snprintf(g_media_art_failed_url, sizeof(g_media_art_failed_url), "%s", g_media_art_fetch_url);
+                }
+            } else {
+                snprintf(g_media_art_failed_url, sizeof(g_media_art_failed_url), "%s", g_media_art_fetch_url);
+            }
+            g_media_art_fetch_url[0] = 0;
+        }
+    }
+
+    if (!g_media_active || !g_media_art_url[0]) {
+        if (g_media_art_surf) {
+            cairo_surface_destroy(g_media_art_surf);
+            g_media_art_surf = NULL;
+            g_media_art_loaded_url[0] = 0;
+            g_media_art_mtime = 0;
+        }
+        return;
+    }
+
+    if (!strncmp(g_media_art_url, "file://", 7)) {
+        char path[512];
+        lock_url_decode(g_media_art_url + 7, path, sizeof(path));
+        struct stat st;
+        if (stat(path, &st) != 0) {
+            if (g_media_art_surf) {
+                cairo_surface_destroy(g_media_art_surf);
+                g_media_art_surf = NULL;
+                g_media_art_loaded_url[0] = 0;
+            }
+            return;
+        }
+        if (!strcmp(g_media_art_loaded_url, g_media_art_url) && g_media_art_mtime == st.st_mtime)
+            return;
+        cairo_surface_t *ns = lock_decode_square_art(path);
+        if (g_media_art_surf) cairo_surface_destroy(g_media_art_surf);
+        g_media_art_surf = ns;
+        snprintf(g_media_art_loaded_url, sizeof(g_media_art_loaded_url), "%s", g_media_art_url);
+        g_media_art_mtime = st.st_mtime;
+        return;
+    }
+
+    if (!strncmp(g_media_art_url, "http://", 7) || !strncmp(g_media_art_url, "https://", 8)) {
+        if (!strcmp(g_media_art_loaded_url, g_media_art_url)) return;
+        if (!strcmp(g_media_art_failed_url, g_media_art_url)) return;
+        if (g_media_art_pid > 0) return;
+        snprintf(g_media_art_fetch_url, sizeof(g_media_art_fetch_url), "%s", g_media_art_url);
+        pid_t pid = fork();
+        if (pid == 0) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); close(dn); }
+            char *const argv[] = {
+                "python3", "-c",
+                "import sys,urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])",
+                g_media_art_fetch_url, LOCK_ART_TMP, NULL
+            };
+            execvp("python3", argv);
+            _exit(1);
+        }
+        if (pid > 0) g_media_art_pid = pid;
+        else g_media_art_fetch_url[0] = 0;
+        return;
+    }
+
+    if (g_media_art_surf) {
+        cairo_surface_destroy(g_media_art_surf);
+        g_media_art_surf = NULL;
+        g_media_art_loaded_url[0] = 0;
+    }
+}
+
 static void refresh_media(void) {
     g_media_poll_ts = now_sec();
-    char prev_line[192];
+    char prev_line[192], prev_art[512];
     bool prev_play = g_media_playing;
     snprintf(prev_line, sizeof(prev_line), "%s", g_media);
+    snprintf(prev_art, sizeof(prev_art), "%s", g_media_art_url);
 
     g_media[0] = 0;
     g_media_artist[0] = 0;
     g_media_title[0] = 0;
+    g_media_art_url[0] = 0;
     g_media_active = false;
     g_media_playing = false;
-    FILE *mp = popen("playerctl metadata --format '{{status}}\t{{artist}}\t{{title}}' 2>/dev/null", "r");
+    FILE *mp = popen("playerctl metadata --format '{{status}}\t{{artist}}\t{{title}}\t{{mpris:artUrl}}' 2>/dev/null", "r");
     if (mp) {
-        char line[384];
+        char line[1024];
         if (fgets(line, sizeof(line), mp)) {
             size_t n = strlen(line);
             while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
@@ -346,12 +515,20 @@ static void refresh_media(void) {
             if (t1) {
                 *t1++ = 0;
                 char *t2 = strchr(t1, '\t');
-                if (t2) *t2++ = 0;
+                char *t3 = NULL;
+                if (t2) {
+                    *t2++ = 0;
+                    t3 = strchr(t2, '\t');
+                    if (t3) *t3++ = 0;
+                }
                 if (!strcmp(line, "Playing") || !strcmp(line, "Paused")) {
                     g_media_active = true;
                     g_media_playing = !strcmp(line, "Playing");
                     if (t1[0]) snprintf(g_media_artist, sizeof(g_media_artist), "%.95s", t1);
                     if (t2 && t2[0]) snprintf(g_media_title, sizeof(g_media_title), "%.127s", t2);
+                    if (t3 && t3[0]) snprintf(g_media_art_url, sizeof(g_media_art_url), "%.511s", t3);
+                    if (strcmp(prev_art, g_media_art_url) != 0)
+                        g_media_art_failed_url[0] = 0;
                     if (g_media_artist[0] && g_media_title[0])
                         snprintf(g_media, sizeof(g_media), "%s \u2014 %s", g_media_artist, g_media_title);
                     else if (g_media_title[0])
@@ -363,7 +540,9 @@ static void refresh_media(void) {
         }
         pclose(mp);
     }
-    if (strcmp(prev_line, g_media) != 0 || prev_play != g_media_playing)
+    lock_art_ensure();
+    if (strcmp(prev_line, g_media) != 0 || strcmp(prev_art, g_media_art_url) != 0 ||
+        prev_play != g_media_playing)
         mark_all_static_dirty();
 }
 
@@ -1345,7 +1524,7 @@ static void render_output(OutputLock *ol, bool need_cb) {
         double ma = g_media_anim;
         double ins = BAR_BORDER_W * 0.5;
         double hcy = my + BAR_H * 0.5;
-        double rad = BAR_RADIUS + (10.0 * FB_SCALE - BAR_RADIUS) * ma;
+        double rad = BAR_RADIUS;
 
         rounded_rect(cr, mx + ins, my + ins, mw - BAR_BORDER_W, mh - BAR_BORDER_W, rad);
         set_c(cr, with_a(g_theme.bg, ui_a));
@@ -1383,18 +1562,38 @@ static void render_output(OutputLock *ol, bool need_cb) {
                 double body_y = my + BAR_H + 1.0;
                 double body_h = mh - BAR_H - 1.0;
                 double mbcy = body_y + body_h * 0.5;
-                double bs = 40.0;
+                double bs = 50.0;
                 double ix = mx + 14.0;
                 double iy = mbcy - bs * 0.5;
 
-                rounded_rect(cr, ix, iy, bs, bs, 6.0);
-                set_c(cr, with_a(g_theme.border, body_a));
-                cairo_set_line_width(cr, 1.0);
-                cairo_stroke(cr);
-                draw_text_c(cr, "\U000f0387", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                            14.5, 0, ix + bs * 0.5, mbcy,
-                            with_a(g_media_active ? g_theme.accent : g_theme.fg,
-                                   (g_media_active ? 0.94 : 0.48) * body_a));
+                lock_art_ensure();
+                if (g_media_art_surf) {
+                    int sw = cairo_image_surface_get_width(g_media_art_surf);
+                    int sh = cairo_image_surface_get_height(g_media_art_surf);
+                    cairo_save(cr);
+                    rounded_rect(cr, ix, iy, bs, bs, ART_RADIUS);
+                    cairo_clip(cr);
+                    cairo_translate(cr, ix, iy);
+                    cairo_scale(cr, bs / (double)sw, bs / (double)sh);
+                    cairo_set_source_surface(cr, g_media_art_surf, 0, 0);
+                    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+                    cairo_paint_with_alpha(cr, body_a);
+                    cairo_restore(cr);
+
+                    rounded_rect(cr, ix, iy, bs, bs, ART_RADIUS);
+                    set_c(cr, with_a(g_theme.border, body_a));
+                    cairo_set_line_width(cr, 0.9);
+                    cairo_stroke(cr);
+                } else {
+                    rounded_rect(cr, ix, iy, bs, bs, ART_RADIUS);
+                    set_c(cr, with_a(g_theme.border, body_a));
+                    cairo_set_line_width(cr, 0.9);
+                    cairo_stroke(cr);
+                    draw_text_c(cr, "\U000f0387", g_theme.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                                15.5, 0, ix + bs * 0.5, mbcy,
+                                with_a(g_media_active ? g_theme.accent : g_theme.fg,
+                                       (g_media_active ? 0.94 : 0.48) * body_a));
+                }
 
                 double px_next = mx + mw - 26.0;
                 double px_play = mx + mw - 58.0;
@@ -2044,6 +2243,7 @@ int main(void) {
     }
 
     clear_pw();
+    lock_art_free();
     if (g_exit_code == 0 && g_lock && g_locked) {
         ext_session_lock_v1_unlock_and_destroy(g_lock);
         g_lock = NULL;

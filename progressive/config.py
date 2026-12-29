@@ -43,7 +43,7 @@ class Appearance:
                                           # False: the wallpaper hides them (needs starfield = True)
     scenefx_opacity_inactive = 1.0
     scenefx_opacity_active = 1.0
-    scenefx_shadow = True
+    scenefx_shadow = False
     scenefx_shadow_color = "0x00000080"
     scenefx_shadow_color_focus = "0x000000b0"
     scenefx_shadow_blur_sigma = 20
@@ -151,8 +151,8 @@ class Input:
 class Orbital:
     # ---- planetary systems ------------------------------------------------
     orbit_gap = 36                  # free space between bodies on an orbit
-    orbit_speed = 14.0              # satellite rotation, degrees/second (negative reverses)
-    star_kepler = 1.0               # stars: outer orbits are slower by (R1/Rk)^kepler
+    orbit_speed = 6.0              # satellite rotation, degrees/second (negative reverses)
+    star_kepler = 1.5               # stars: outer orbits are slower by (R1/Rk)^kepler
     inclination = 0.0               # tilt of the orbit planes in degrees (visible in 3D)
     orbit_settle_rate = 5.0         # how fast radii and spacing ease after a change
     window_width = 1080             # size requested for new windows
@@ -163,7 +163,7 @@ class Orbital:
     orbit_color = "0x9db4ffff"
     orbit_opacity = 0.5
     orbit_thickness = 1.0           # pixels
-    orbit_glow = True
+    orbit_glow = False
     orbit_glow_width = 5.0
     orbit_glow_opacity = 0.12
 
@@ -184,7 +184,7 @@ class Orbital:
     impact_effects = True           # shockwave ring and pulse on collisions
     impact_color = "0xdbe6ffff"
     pulse_strength = 0.045
-    star_glow = True                # stars get a warm glow
+    star_glow = False                # stars get a warm glow
     star_glow_color = "0xffc866a0"
     star_glow_sigma = 60
     starfield = False               # parallax stars in the background; they fade in/out on reload (animation_duration_color)
@@ -194,7 +194,7 @@ class Orbital:
 
     # ---- camera -----------------------------------------------------------
     start_mode = "space"            # "space" (2D) or "orbital" (3D)
-    zoom_min = 0.08
+    zoom_min = 0.015
     zoom_max = 3.0
     zoom_step = 1.09
     camera_distance = 1400.0        # eye distance, controls perspective strength
@@ -244,6 +244,8 @@ keys = [
     ["MODKEY|SHIFT", "k", "planetstack", "-1"],     # previous one
 
     ["MODKEY|ALT", "m", "togglemode", None],
+    ["MODKEY|ALT", "c", "orbitcenter", None],
+    ["MODKEY|ALT", "l", "togglestar", None],
     ["MODKEY|ALT", "d", "toggleattach", None],
     ["MODKEY|ALT", "Return", "makecenter", None],
     ["MODKEY", "Return", "cameracenter", None],
