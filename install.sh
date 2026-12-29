@@ -109,6 +109,7 @@ DOAS_WORK="$TARGET/tmp/opendoas-build"
 NIX_WORK="$TARGET/tmp/nix-install"
 FLAKE_WORK="$TARGET/tmp/fioren-flake"
 HWCTL_WORK="$TARGET/tmp/fioren-hwctl-build"
+WIFICTL_WORK="$TARGET/tmp/fioren-wifictl-build"
 LOCK_WORK="$TARGET/tmp/fioren-lock-build"
 RES_BAK=""
 DID_MOUNT=0
@@ -235,7 +236,7 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/etc/pipewire/client.conf.d" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" "$TARGET/usr/local/libexec" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/etc/init.d"
+    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-wifictl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/etc/init.d"
 
 install -m 644 "$REPO/etc/asound.conf"                  "$TARGET/etc/asound.conf"
 install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local.conf"
@@ -328,6 +329,25 @@ if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/
     '
 else
     echo "WARN: cc/make missing in target; skipping fioren-hwctl/fioren-numpad build"
+fi
+
+echo "[2c/8] Building & installing fioren-wifictl (pure C)"
+cp -a "$REPO/fioren-wifictl"/{fioren-wifictl.c,Makefile} "$TARGET/usr/src/fioren-wifictl/"
+chown -R root:root "$TARGET/usr/src/fioren-wifictl"
+if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1'; then
+    rm -rf "$WIFICTL_WORK"
+    mkdir -p "$WIFICTL_WORK"
+    cp -a "$REPO/fioren-wifictl"/{fioren-wifictl.c,Makefile} "$WIFICTL_WORK/"
+    run_in_target /bin/bash -c '
+    set -euo pipefail
+    cd /tmp/fioren-wifictl-build
+    make clean && make
+    make PREFIX=/usr/local install
+    strip --strip-unneeded /usr/local/sbin/fioren-wifictl 2>/dev/null || true
+    ldd /usr/local/sbin/fioren-wifictl | grep "not found" && exit 1 || echo "WIFICTL_LDD_OK"
+    '
+else
+    echo "WARN: cc/make missing in target; skipping fioren-wifictl build"
 fi
 
 echo "[2c/8] Building & installing fioren-lock & fioren-lock-auth (pure C)"

@@ -97,6 +97,20 @@ typedef enum {
     HIT_PWR_CONFIRM,
     HIT_TOAST,
     HIT_REC,
+    HIT_WF_BACK,
+    HIT_WF_REFRESH,
+    HIT_WF_RADIO,
+    HIT_WF_ROW,
+    HIT_WF_SAVED_ROW,
+    HIT_WF_ACT,
+    HIT_WF_FIELD,
+    HIT_WF_EYE,
+    HIT_WF_ADV,
+    HIT_WF_OPT,
+    HIT_WF_TOGGLE,
+    HIT_WF_PORTAL_OPEN,
+    HIT_WF_PORTAL_CHECK,
+    HIT_WF_ERR_ACT,
 } HitKind;
 
 typedef struct {
@@ -208,12 +222,14 @@ static struct wl_shm *g_shm = NULL;
 static struct wl_seat *g_seat = NULL;
 static struct wl_pointer *g_ptr = NULL;
 static struct zwlr_layer_shell_v1 *g_layer_shell = NULL;
+static uint32_t g_layer_shell_ver = 0;
 static struct wp_viewporter *g_viewporter = NULL;
 static struct wp_viewport *g_viewport = NULL;
 static struct wp_fractional_scale_manager_v1 *g_frac_mgr = NULL;
 static struct wp_fractional_scale_v1 *g_frac_obj = NULL;
 static struct wl_surface *g_surface = NULL;
 static struct zwlr_layer_surface_v1 *g_layer = NULL;
+static bool g_layer_overlay = false;
 static bool g_configured = false;
 static int g_cur_w = 0, g_cur_h = 0;
 static int g_excl_h = 0;
@@ -1402,6 +1418,7 @@ static void set_backlight_pct(int pct) {
     if (!g_bl.present) return;
     if (pct < 1) pct = 1;
     if (pct > 100) pct = 100;
+    if (pct == g_bl.pct) return;
     long mx = g_bl.max_raw;
     if (mx <= 0) return;
     long nv = (long)llround((double)mx * (double)pct / 100.0);
@@ -2088,9 +2105,23 @@ static void nt_hist_clear_app(const char *app);
 static void nt_hist_clear_all(void);
 #define PWR_PANEL_W 496.0
 #define PWR_PANEL_H 116.0
+#define WIFI_PANEL_W 648.0
+#define WIFI_PANEL_H 342.0
 static void draw_power_body(cairo_t *cr, double x, double y, double w, double h, double a);
 static void pwr_activate(int idx);
 static void pwr_exec(int idx);
+static void draw_wifi_body(cairo_t *cr, double x, double y, double w, double h, double a);
+static void wf_on_open(void);
+static void wf_tick(void);
+#include <xkbcommon/xkbcommon.h>
+static void wf_handle_keysym(xkb_keysym_t sym, const char *utf8);
+static bool wf_handle_click(HitBox *h);
+static void wf_scroll_by(int steps);
+static void wf_toggle_radio(void);
+static bool wf_portal_needed(void);
+static int wf_fill_pollfds(struct pollfd *pfds, int maxn, int out_slot[2]);
+static void wf_job_read(int slot);
+static void wf_job_stop(int slot);
 static void clip_panel_size(double *out_w, double *out_h);
 #define PANEL_SCALE 1.18
 static double ln_mode_w(int mode) {
@@ -2099,7 +2130,7 @@ static double ln_mode_w(int mode) {
         clip_panel_size(&w, &h);
         return w * PANEL_SCALE;
     }
-    return ((mode == 5) ? PWR_PANEL_W : ((mode == 4) ? CC_PANEL_W : ((mode == 2) ? WP_PANEL_W : g_cfg.ln_width))) * PANEL_SCALE;
+    return ((mode == 6) ? WIFI_PANEL_W : ((mode == 5) ? PWR_PANEL_W : ((mode == 4) ? CC_PANEL_W : ((mode == 2) ? WP_PANEL_W : g_cfg.ln_width)))) * PANEL_SCALE;
 }
 static double ln_mode_h(int mode) {
     if (mode == 3) {
@@ -2107,7 +2138,7 @@ static double ln_mode_h(int mode) {
         clip_panel_size(&w, &h);
         return h * PANEL_SCALE;
     }
-    return ((mode == 5) ? PWR_PANEL_H : ((mode == 4) ? CC_PANEL_H : ((mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h))) * PANEL_SCALE;
+    return ((mode == 6) ? WIFI_PANEL_H : ((mode == 5) ? PWR_PANEL_H : ((mode == 4) ? CC_PANEL_H : ((mode == 2) ? WP_PANEL_H : g_cfg.ln_body_h)))) * PANEL_SCALE;
 }
 #include "launcher.h"
 #include "palette.h"
@@ -2352,7 +2383,9 @@ static void panel_cache_free(void) {
 }
 
 static void draw_panel_body_dispatch(cairo_t *cr, double x, double y, double w, double h, double a) {
-    if (g_ln_mode == 5)
+    if (g_ln_mode == 6)
+        draw_wifi_body(cr, x, y, w, h, a);
+    else if (g_ln_mode == 5)
         draw_power_body(cr, x, y, w, h, a);
     else if (g_ln_mode == 4)
         draw_control_body(cr, x, y, w, h, a);
@@ -2778,6 +2811,11 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
         if (g_nhits < 64)
             g_hits[g_nhits++] = (HitBox){ x - 4.0, 0, net_mod_w + 8.0, hdr_h, HIT_NET, 0 };
         draw_layout_left_vcenter(cr, l_net, x, cy, g_pal.fg);
+        if (wf_portal_needed()) {
+            cairo_arc(cr, x + net_w + 0.5, cy - 5.0, 2.3, 0, M_PI * 2.0);
+            set_color(cr, g_pal.color12);
+            cairo_fill(cr);
+        }
         if (l_net_d && net_e > 0.001) {
             cairo_save(cr);
             cairo_rectangle(cr, x + net_w, 0, net_drawer_full * net_e, hdr_h);
@@ -3093,6 +3131,16 @@ static void render(void) {
     cairo_surface_destroy(surf);
 
     int excl_h = (int)lround(g_cfg.bar_height * ui_sc);
+    bool want_overlay = (g_ln_open || g_ln_prog > 0.001 ||
+                         (g_cfg.dock_mode && (bar_h > g_cfg.bar_height + 0.1 ||
+                                              nt_dock_has_active_content() ||
+                                              nt_dock_has_ghost() ||
+                                              nt_dock_geom_animating())));
+    if (g_layer_shell_ver >= 2 && want_overlay != g_layer_overlay) {
+        g_layer_overlay = want_overlay;
+        zwlr_layer_surface_v1_set_layer(g_layer,
+            want_overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_TOP);
+    }
     if (surf_w != g_cur_w || surf_h != g_cur_h) {
         g_cur_w = surf_w;
         g_cur_h = surf_h;
@@ -3246,7 +3294,7 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
         } else if (h->kind == HIT_MEDIA) {
             toggle_media_playpause();
         } else if (h->kind == HIT_NET) {
-            spawn_cmd("underterm -e doas wifi-tui");
+            ln_toggle_wifi();
         } else if (h->kind == HIT_PROFILE) {
             cycle_profile();
         } else if (h->kind == HIT_BAT) {
@@ -3288,8 +3336,7 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             if (h->arg == g_clip_sel) clip_open_preview();
             else { g_clip_sel = h->arg; g_dirty = true; }
         } else if (h->kind == HIT_CC_WIFI) {
-            ln_close();
-            spawn_cmd("underterm -e doas wifi-tui");
+            ln_switch_mode(6);
         } else if (h->kind == HIT_CC_BT) {
             cc_toggle_bt();
         } else if (h->kind == HIT_CC_DND) {
@@ -3338,12 +3385,14 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             nt_click_toast_at(h->arg);
         } else if (h->kind == HIT_REC) {
             spawn_cmd("fioren-rec stop");
+        } else if (wf_handle_click(h)) {
+            return;
         }
     } else if (button == BTN_MIDDLE && (h->kind == HIT_MEDIA || h->kind == HIT_SOUND)) {
         if (g_media.active)
             toggle_media_playpause();
-    } else if (button == BTN_RIGHT && h->kind == HIT_NET) {
-        spawn_cmd("underterm -e doas wifi-tui");
+    } else if (button == BTN_RIGHT && (h->kind == HIT_NET || h->kind == HIT_CC_WIFI)) {
+        wf_toggle_radio();
     }
 }
 
@@ -3352,6 +3401,10 @@ static void ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t
     double v = wl_fixed_to_double(value);
     if (v == 0.0) return;
     if (g_ln_open && g_ptr_y > g_cfg.bar_height) {
+        if (g_ln_mode == 6 && axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+            wf_scroll_by(v > 0 ? 1 : -1);
+            return;
+        }
         if (g_ln_mode == 4 && axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
             HitBox *hc = find_hit(g_ptr_x, g_ptr_y);
             if (hc && hc->kind == HIT_CC_SLIDER) {
@@ -3515,6 +3568,7 @@ static const struct wp_fractional_scale_v1_listener g_frac_listener = {
 #include "notify.h"
 #include "control.h"
 #include "power.h"
+#include "wifi.h"
 
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
                        const char *iface, uint32_t ver) {
@@ -3530,7 +3584,8 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
         struct wl_output *out = wl_registry_bind(reg, name, &wl_output_interface, ver < 2 ? ver : 2);
         wl_output_add_listener(out, &g_output_listener, NULL);
     } else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) {
-        g_layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, ver < 4 ? ver : 4);
+        g_layer_shell_ver = ver < 4 ? ver : 4;
+        g_layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, g_layer_shell_ver);
     } else if (!strcmp(iface, wp_viewporter_interface.name)) {
         g_viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
     } else if (!strcmp(iface, ext_data_control_manager_v1_interface.name)) {
@@ -3823,13 +3878,14 @@ int main(void) {
                 g_dirty = true;
         }
 
+        wf_tick();
         nt_tick_and_render();
         if (g_dirty) render();
         if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) break;
 
-        struct pollfd fds[12];
+        struct pollfd fds[16];
         int idx_ipc = -1, idx_pctl = -1, idx_cava = -1, idx_nt = -1;
-        int idx_alsa = -1, n_alsa = 0;
+        int idx_alsa = -1, n_alsa = 0, idx_wf[2] = { -1, -1 };
         int nfds = 0;
         fds[nfds++] = (struct pollfd){ .fd = wl_fd, .events = POLLIN };
         if (g_ipc_fd >= 0) {
@@ -3848,9 +3904,17 @@ int main(void) {
             idx_nt = nfds;
             fds[nfds++] = (struct pollfd){ .fd = g_nt_pipe[0], .events = POLLIN };
         }
-        if (g_alsa_mx && nfds < 12) {
+        if (nfds < 14) {
+            int wf_slot[2];
+            int nw = wf_fill_pollfds(&fds[nfds], 14 - nfds, wf_slot);
+            for (int i = 0; i < 2; i++) {
+                if (wf_slot[i] >= 0) idx_wf[i] = nfds + wf_slot[i];
+            }
+            nfds += nw;
+        }
+        if (g_alsa_mx && nfds < 16) {
             idx_alsa = nfds;
-            n_alsa = alsa_fill_pollfds(&fds[nfds], 12 - nfds);
+            n_alsa = alsa_fill_pollfds(&fds[nfds], 16 - nfds);
             nfds += n_alsa;
         }
 
@@ -3879,6 +3943,10 @@ int main(void) {
             cava_read();
         if (idx_nt >= 0 && (fds[idx_nt].revents & POLLIN))
             nt_drain_queue();
+        for (int i = 0; i < 2; i++) {
+            if (idx_wf[i] >= 0 && (fds[idx_wf[i]].revents & (POLLIN | POLLERR | POLLHUP)))
+                wf_job_read(i);
+        }
         if (n_alsa > 0) {
             unsigned short rev = 0;
             if (snd_mixer_poll_descriptors_revents(g_alsa_mx, &fds[idx_alsa], (unsigned int)n_alsa, &rev) == 0 &&
@@ -3888,6 +3956,8 @@ int main(void) {
         }
     }
 
+    wf_job_stop(0);
+    wf_job_stop(1);
     nt_stop();
     alsa_close();
     cava_stop();

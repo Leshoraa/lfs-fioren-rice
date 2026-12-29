@@ -600,7 +600,7 @@ static const char *cc_app_icon(const char *app) {
     if (strstr(lc, "clip") || strstr(lc, "shot") || strstr(lc, "img")) return "\uf03e";
     if (strstr(lc, "blue")) return "\uf293";
     if (strstr(lc, "prof") || strstr(lc, "cpu")) return "\uf0e7";
-    return "\uf0f3";
+    return NULL;
 }
 
 static int cc_active_profile_idx(void) {
@@ -949,16 +949,21 @@ static double cc_draw_notif_card(cairo_t *cr, double x, double y, double w,
     cc_fmt_age(it->ts, age, sizeof(age));
     truncate_utf8_cp(app_disp, app_s, sizeof(app_s), 14, 12);
 
-    draw_ln_text_l(cr, cc_app_icon(app_disp), g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   8.4, tx, y + 13.5, with_alpha(crit ? g_pal.color12 : g_pal.fg, 0.90 * a));
+    const char *ico = cc_app_icon(app_disp);
+    double app_x = tx;
+    if (ico) {
+        draw_ln_text_l(cr, ico, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
+                       8.4, tx, y + 13.5, with_alpha(crit ? g_pal.color12 : g_pal.fg, 0.90 * a));
+        app_x = x + 25.0;
+    }
     int app_w = 0;
     PangoLayout *la = make_layout_styled(cr, app_s, g_cfg.font_main, PANGO_WEIGHT_BOLD,
                                          PANGO_STYLE_NORMAL, 8.1, &app_w, NULL);
-    draw_layout_left_vcenter(cr, la, x + 25.0, y + 13.5, with_alpha(g_pal.fg, 0.78 * a));
+    draw_layout_left_vcenter(cr, la, app_x, y + 13.5, with_alpha(g_pal.fg, 0.78 * a));
     g_object_unref(la);
     if (crit)
         draw_ln_text_l(cr, "CRIT", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                       7.6, x + 36.0 + app_w, y + 13.5, with_alpha(g_pal.color12, a));
+                       7.6, app_x + app_w + 11.0, y + 13.5, with_alpha(g_pal.color12, a));
 
     double meta_r = can_exp ? (x + w - 40.0) : (x + w - 24.0);
     if (stack_extra > 0) {
@@ -1262,10 +1267,15 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
             char ghdr[64];
             snprintf(ghdr, sizeof(ghdr), "%s  \u00b7  %d grouped", app_key, gcnt);
             double hy = y + 43.0 + ey_off;
-            draw_ln_text_l(cr, cc_app_icon(app_key), g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                           8.6, nx + 2.0, hy, with_alpha(g_pal.color12, ea));
+            const char *gico = cc_app_icon(app_key);
+            double ghdr_x = nx + 2.0;
+            if (gico) {
+                draw_ln_text_l(cr, gico, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
+                               8.6, nx + 2.0, hy, with_alpha(g_pal.color12, ea));
+                ghdr_x = nx + 17.0;
+            }
             draw_ln_text_l(cr, ghdr, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                           8.3, nx + 17.0, hy, with_alpha(g_pal.fg, ea));
+                           8.3, ghdr_x, hy, with_alpha(g_pal.fg, ea));
             draw_ln_text_r(cr, "\uf077", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
                            7.6, nx + nw - 76.0, hy, with_alpha(g_pal.color12, 0.92 * ea));
             draw_ln_text_r(cr, "Collapse", g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,

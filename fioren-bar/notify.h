@@ -752,7 +752,7 @@ static const char *nt_app_icon(const char *app, const char *icon, const char *su
     if (strstr(hay, "bright") || strstr(hay, "backlight") || strstr(hay, "kecerahan"))
         return "\U000f00de";
     if (urg == 2) return "\uf071";
-    return "\uf0f3";
+    return NULL;
 }
 
 static void nt_dock_measure_rows(cairo_t *cr, int compact_w, int *out_w, int *out_h,
@@ -765,12 +765,14 @@ static void nt_dock_measure_rows(cairo_t *cr, int compact_w, int *out_w, int *ou
 
     double osd_h = has_osd ? (double)g_cfg.osd_dock_h : 0.0;
     double th = osd_h;
-    double inner_w = tw - 44.0 - 16.0;
-    if (inner_w < 80.0) inner_w = 80.0;
 
     if (has_toast) {
         double pad_y = g_cfg.toast_pad_y + 2.0;
         for (int i = 0; i < g_ntoasts; i++) {
+            const char *ico = nt_app_icon(g_toasts[i].app, g_toasts[i].icon,
+                                          g_toasts[i].summary, g_toasts[i].urgency);
+            double inner_w = tw - (ico ? 44.0 : 16.0) - 16.0;
+            if (inner_w < 80.0) inner_w = 80.0;
             int sh = 0, bh = 0;
             PangoLayout *ls = nt_make_wrapped(cr, g_toasts[i].summary, g_cfg.font_main,
                                               PANGO_WEIGHT_BOLD, 10.8, inner_w, &sh);
@@ -934,7 +936,7 @@ static void nt_dock_sync_geom(int compact_w, int target_w, int target_h, bool up
 
 static void nt_dock_draw_toast_card(cairo_t *cr, ToastItem *t, int hit_idx,
                                     double x, double ry, double w, double h,
-                                    double a, double pad_y, double inner_w, double now) {
+                                    double a, double pad_y, double now) {
     set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
     cairo_rectangle(cr, x + 14.0, ry + 0.5, w - 28.0, 1.0);
     cairo_fill(cr);
@@ -943,15 +945,20 @@ static void nt_dock_draw_toast_card(cairo_t *cr, ToastItem *t, int hit_idx,
         g_hits[g_nhits++] = (HitBox){ x, ry, w, h, HIT_TOAST, hit_idx };
 
     const char *ico = nt_app_icon(t->app, t->icon, t->summary, t->urgency);
-    PangoLayout *li = make_layout(cr, ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, 14.5, NULL, NULL);
-    draw_layout_center(cr, li, x + 22.0, ry + h * 0.5,
-                       with_alpha(t->urgency == 2 ? g_pal.color12 : g_pal.fg, a));
-    g_object_unref(li);
+    double pad_l = ico ? 44.0 : 16.0;
+    double inner_w = w - pad_l - 16.0;
+    if (inner_w < 80.0) inner_w = 80.0;
+    if (ico) {
+        PangoLayout *li = make_layout(cr, ico, g_cfg.font_main, PANGO_WEIGHT_BOLD, 14.5, NULL, NULL);
+        draw_layout_center(cr, li, x + 22.0, ry + h * 0.5,
+                           with_alpha(t->urgency == 2 ? g_pal.color12 : g_pal.fg, a));
+        g_object_unref(li);
+    }
 
     const char *app = nt_app_display(t->app);
     PangoLayout *la = make_layout_styled(cr, app, g_cfg.font_serif,
                                          PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 11.2, NULL, NULL);
-    draw_layout_left_vcenter(cr, la, x + 44.0, ry + pad_y + 8.0,
+    draw_layout_left_vcenter(cr, la, x + pad_l, ry + pad_y + 8.0,
                              with_alpha(g_pal.fg, (t->urgency == 2 ? 0.94 : 0.72) * a));
     g_object_unref(la);
 
@@ -981,7 +988,7 @@ static void nt_dock_draw_toast_card(cairo_t *cr, ToastItem *t, int hit_idx,
     PangoLayout *ls = nt_make_wrapped(cr, t->summary, g_cfg.font_main,
                                       PANGO_WEIGHT_BOLD, 10.8, inner_w, &sh);
     set_color(cr, with_alpha(g_pal.fg, a));
-    cairo_move_to(cr, x + 44.0, sy);
+    cairo_move_to(cr, x + pad_l, sy);
     pango_cairo_show_layout(cr, ls);
     g_object_unref(ls);
 
@@ -989,7 +996,7 @@ static void nt_dock_draw_toast_card(cairo_t *cr, ToastItem *t, int hit_idx,
         PangoLayout *lb = nt_make_wrapped(cr, t->body, g_cfg.font_main,
                                           PANGO_WEIGHT_NORMAL, 9.8, inner_w, NULL);
         set_color(cr, with_alpha(g_pal.fg, 0.78 * a));
-        cairo_move_to(cr, x + 44.0, sy + sh + 3.0);
+        cairo_move_to(cr, x + pad_l, sy + sh + 3.0);
         pango_cairo_show_layout(cr, lb);
         g_object_unref(lb);
     }
@@ -1089,19 +1096,17 @@ static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
     }
 
     double pad_y = g_cfg.toast_pad_y + 2.0;
-    double inner_w = w - 44.0 - 16.0;
-    if (inner_w < 80.0) inner_w = 80.0;
     if (g_dock_nghost > 0 && ga > 0.01) {
         double gy = ry;
         for (int i = 0; i < g_dock_nghost; i++) {
             double gh = g_dock_ghost_h[i] >= 58.0 ? g_dock_ghost_h[i] : 58.0;
-            nt_dock_draw_toast_card(cr, &g_dock_ghost[i], -1, x, gy, w, gh, ga, pad_y, inner_w, now);
+            nt_dock_draw_toast_card(cr, &g_dock_ghost[i], -1, x, gy, w, gh, ga, pad_y, now);
             gy += gh;
         }
     }
     if (a > 0.01 && g_cfg.toast_enabled && g_ntoasts > 0) {
         for (int i = 0; i < g_ntoasts; i++) {
-            nt_dock_draw_toast_card(cr, &g_toasts[i], i, x, ry, w, card_h[i], a, pad_y, inner_w, now);
+            nt_dock_draw_toast_card(cr, &g_toasts[i], i, x, ry, w, card_h[i], a, pad_y, now);
             ry += card_h[i];
         }
     }

@@ -506,6 +506,7 @@ static void ln_load_entries(void) {
     else if (g_ln_mode == 2) { wp_scan_and_start(); return; }
     else if (g_ln_mode == 3) { clip_on_open(); return; }
     else if (g_ln_mode == 4) { cc_on_open(); return; }
+    else if (g_ln_mode == 6) { wf_on_open(); return; }
     else { pwr_on_open(); return; }
     ln_refilter();
 }
@@ -976,6 +977,12 @@ static void ln_toggle_power(void) {
     else ln_open_mode(5);
 }
 
+static void ln_toggle_wifi(void) {
+    if (g_ln_open && g_ln_mode == 6) ln_close();
+    else if (g_ln_open) ln_switch_mode(6);
+    else ln_open_mode(6);
+}
+
 static void ln_open_power(void) {
     if (g_ln_open && g_ln_mode == 5) return;
     if (g_ln_open) ln_switch_mode(5);
@@ -1175,6 +1182,10 @@ static void ln_pop_utf8(void) {
 }
 
 static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
+    if (g_ln_mode == 6) {
+        wf_handle_keysym(sym, utf8);
+        return;
+    }
     bool ctrl = g_xkb_state &&
         xkb_state_mod_name_is_active(g_xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
     bool shift = g_xkb_state &&
