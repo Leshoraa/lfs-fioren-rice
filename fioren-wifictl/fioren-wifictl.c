@@ -7,6 +7,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <resolv.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -619,7 +620,8 @@ static void wpa_close(WpaCtrl *wc) {
     wc->local_path[0] = 0;
 }
 
-static int wpa_req(WpaCtrl *wc, const char *cmd, char *reply, size_t rcap, int timeout_ms) {
+static int wpa_req_ev(WpaCtrl *wc, const char *cmd, char *reply, size_t rcap,
+                      int timeout_ms, char *ev_out, size_t ev_cap) {
     if (wc->fd < 0) return -1;
     if (send(wc->fd, cmd, strlen(cmd), 0) < 0) return -1;
     struct timespec t0;
@@ -640,9 +642,18 @@ static int wpa_req(WpaCtrl *wc, const char *cmd, char *reply, size_t rcap, int t
         ssize_t r = recv(wc->fd, buf, sizeof(buf) - 1, 0);
         if (r <= 0) return -1;
         buf[r] = 0;
-        /* Skip unsolicited control events while awaiting command reply. */
-        if (buf[0] == '<' && r > 2 && isdigit((unsigned char)buf[1]) && buf[2] == '>')
+        /* Preserve unsolicited events when requested so fast connects are never missed. */
+        if (buf[0] == '<' && r > 2 && isdigit((unsigned char)buf[1]) && buf[2] == '>') {
+            if (ev_out && ev_cap > 1) {
+                size_t cur = strlen(ev_out);
+                if (cur + (size_t)r + 2 < ev_cap) {
+                    memcpy(ev_out + cur, buf, (size_t)r);
+                    ev_out[cur + (size_t)r] = '\n';
+                    ev_out[cur + (size_t)r + 1] = 0;
+                }
+            }
             continue;
+        }
         if (reply && rcap > 0) {
             size_t n = (size_t)r;
             if (n >= rcap) n = rcap - 1;
@@ -651,6 +662,10 @@ static int wpa_req(WpaCtrl *wc, const char *cmd, char *reply, size_t rcap, int t
         }
         return 0;
     }
+}
+
+static int wpa_req(WpaCtrl *wc, const char *cmd, char *reply, size_t rcap, int timeout_ms) {
+    return wpa_req_ev(wc, cmd, reply, rcap, timeout_ms, NULL, 0);
 }
 
 static bool wpa_ok_reply(const char *r) {
@@ -859,6 +874,8 @@ static void get_opt114_url(const char *iface, char *out, size_t cap) {
 /* Single HTTP/1.0 no-redirect captive portal probe using pure POSIX TCP. */
 static int http_probe_host(const char *host, const char *path, char *redir_url, size_t rcap) {
     redir_url[0] = 0;
+    /* Reload /etc/resolv.conf after AP switches so glibc never caches stale DNS. */
+    res_init();
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
@@ -872,7 +889,7 @@ static int http_probe_host(const char *host, const char *path, char *redir_url, 
     if (cr < 0 && errno != EINPROGRESS) { close(fd); return -1; }
 
     struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-    if (poll(&pfd, 1, 2500) <= 0) { close(fd); return -1; }
+    if (poll(&pfd, 1, 1400) <= 0) { close(fd); return -1; }
     int so_err = 0;
     socklen_t slen = sizeof(so_err);
     if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0 || so_err != 0) {
@@ -890,7 +907,7 @@ static int http_probe_host(const char *host, const char *path, char *redir_url, 
     size_t got = 0;
     while (got + 1 < sizeof(resp)) {
         pfd.events = POLLIN;
-        if (poll(&pfd, 1, 2500) <= 0) break;
+        if (poll(&pfd, 1, 1400) <= 0) break;
         ssize_t r = recv(fd, resp + got, sizeof(resp) - 1 - got, 0);
         if (r <= 0) break;
         got += (size_t)r;
@@ -921,7 +938,8 @@ static int http_probe_host(const char *host, const char *path, char *redir_url, 
         return 1; /* portal */
     }
     if (code == 200) {
-        if (strstr(resp, "NetworkManager is online") || strstr(resp, "\r\n\r\nSuccess"))
+        if (strstr(resp, "NetworkManager is online") || strstr(resp, "\r\n\r\nSuccess") ||
+            strstr(resp, "\r\n\r\nsuccess"))
             return 0;
         char *lc = strdup(resp);
         if (lc) {
@@ -954,7 +972,7 @@ static void do_probe_internal(const char *iface, const char *active_ssid, Runtim
     if (rc < 0)
         rc = http_probe_host("nmcheck.gnome.org", "/check_network_status.txt", url, sizeof(url));
     if (rc < 0)
-        rc = http_probe_host("detectportal.firefox.com", "/canonical.html", url, sizeof(url));
+        rc = http_probe_host("detectportal.firefox.com", "/success.txt", url, sizeof(url));
 
     if (rc == 0) {
         snprintf(rs->portal_state, sizeof(rs->portal_state), "online");
@@ -1025,12 +1043,20 @@ static const char *sec_from_flags(const char *flags) {
 }
 
 static const char *sec_from_key_mgmt(const char *km) {
-    if (strstr(km, "EAP")) return "802.1X";
+    if (strstr(km, "EAP") && !strstr(km, "PSK") && !strstr(km, "SAE")) return "802.1X";
     if (strstr(km, "SAE") && strstr(km, "PSK")) return "WPA2/3";
     if (strstr(km, "SAE")) return "WPA3";
     if (strstr(km, "PSK")) return "WPA2";
     if (strstr(km, "OWE")) return "OWE";
-    return "Open";
+    if (strstr(km, "NONE")) return "Open";
+    if (strstr(km, "EAP")) return "802.1X";
+    return "WPA2";
+}
+
+static const char *sec_from_saved(const char *km, const char *eap) {
+    if (eap && eap[0] && strcasecmp(eap, "FAIL") != 0 && strcasecmp(eap, "NONE") != 0)
+        return "802.1X";
+    return sec_from_key_mgmt(km);
 }
 
 static int find_saved_id(WpaCtrl *wc, const char *ssid) {
@@ -1134,6 +1160,13 @@ static int cmd_status(void) {
     NetMeta *m = ssid[0] ? meta_find(ssid, false) : NULL;
     RuntimeState rs;
     rt_load(&rs);
+    if (!strcmp(state, "COMPLETED") && ssid[0] && strcmp(rs.last_err, "none") != 0) {
+        if (!strcmp(rs.last_err, "timeout") || !strcmp(rs.last_err, "assoc_reject") || !strcmp(rs.last_err, "not_found")) {
+            snprintf(rs.last_err, sizeof(rs.last_err), "none");
+            rs.last_err_detail[0] = 0;
+            rt_save(&rs);
+        }
+    }
 
     int ch = freq_to_ch(freq);
     const char *band = band_bit_str(freq_to_band_bit(freq));
@@ -1347,7 +1380,7 @@ static int cmd_list(void) {
         NetMeta *m = meta_find(sr->ssid, false);
         int hidden = (scan_s[0] == '1') || (m && m->hidden);
         printf("SAVED\t%d\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-               sr->id, sr->ssid, sec_from_key_mgmt(km), sr->disabled,
+               sr->id, sr->ssid, sec_from_saved(km, eap), sr->disabled,
                m ? m->autoconnect : (sr->disabled ? 0 : 1),
                m ? m->mac_mode : "rand",
                m ? m->ip_mode : "dhcp",
@@ -1549,8 +1582,7 @@ static int cmd_connect(void) {
         }
     }
 
-    if (q.hidden) wpa_set(&wc, id, "scan_ssid", "1");
-    else wpa_set(&wc, id, "scan_ssid", "0");
+    if (is_new || q.hidden) wpa_set(&wc, id, "scan_ssid", q.hidden ? "1" : "0");
 
     /* Apply credentials only when new or explicitly supplied. */
     if (!strcasecmp(q.sec, "open")) {
@@ -1619,8 +1651,10 @@ static int cmd_connect(void) {
         }
     }
 
-    wpa_set(&wc, id, "mac_addr", !strcmp(q.mac_mode, "perm") ? "0" : "2");
-    if (q.band_pref[0]) apply_band_pref(&wc, id, q.band_pref);
+    if (is_new) {
+        wpa_set(&wc, id, "mac_addr", !strcmp(q.mac_mode, "perm") ? "0" : "2");
+        if (q.band_pref[0]) apply_band_pref(&wc, id, q.band_pref);
+    }
 
     RuntimeState rs;
     rt_load(&rs);
@@ -1648,24 +1682,48 @@ static int cmd_connect(void) {
         }
     }
 
-    /* Attach to live events before selecting network so handshake failures are not missed. */
-    char rep[256];
-    wpa_req(&wc, "ATTACH", rep, sizeof(rep), 1000);
+    /* Snapshot previous lease so DHCP wait does not accept the old AP's IP/GW. */
+    char old_ip[32] = "", old_gw[32] = "", old_mac[32] = "";
+    get_iface_ip_mac(wif, old_ip, sizeof(old_ip), old_mac, sizeof(old_mac));
+    get_default_gw(wif, old_gw, sizeof(old_gw));
+
+    /* Attach before selecting and capture events emitted during command replies. */
+    char rep[256], ev_buf[8192] = "";
+    wpa_req_ev(&wc, "ATTACH", rep, sizeof(rep), 1000, ev_buf, sizeof(ev_buf));
     char cmd[64];
     snprintf(cmd, sizeof(cmd), "ENABLE_NETWORK %d", id);
-    wpa_req(&wc, cmd, rep, sizeof(rep), 1500);
+    wpa_req_ev(&wc, cmd, rep, sizeof(rep), 1500, ev_buf, sizeof(ev_buf));
     snprintf(cmd, sizeof(cmd), "SELECT_NETWORK %d", id);
-    wpa_req(&wc, cmd, rep, sizeof(rep), 1500);
-    wpa_req(&wc, "SAVE_CONFIG", rep, sizeof(rep), 1500);
+    wpa_req_ev(&wc, cmd, rep, sizeof(rep), 1500, ev_buf, sizeof(ev_buf));
+    wpa_req_ev(&wc, "SAVE_CONFIG", rep, sizeof(rep), 1500, ev_buf, sizeof(ev_buf));
 
     printf("EVENT\tconnecting\t%s\n", q.ssid);
     fflush(stdout);
 
-    bool connected = false;
+    bool connected = (strstr(ev_buf, "CTRL-EVENT-CONNECTED") != NULL);
     bool failed = false;
     int retries = 0;
-    struct timespec t0;
+    struct timespec t0, last_chk;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    last_chk = t0;
+
+    if (strstr(ev_buf, "CTRL-EVENT-EAP-TLS-CERT-ERROR")) {
+        char subj[160];
+        extract_cert_subject(ev_buf, subj, sizeof(subj));
+        snprintf(rs.last_err, sizeof(rs.last_err), "cert_err");
+        snprintf(rs.last_err_detail, sizeof(rs.last_err_detail), "%s", subj);
+        rt_save(&rs);
+        printf("EVENT\tcert_err\t%s\n", subj);
+        fflush(stdout);
+        failed = true;
+    } else if (strstr(ev_buf, "CTRL-EVENT-SSID-TEMP-DISABLED") && strstr(ev_buf, "WRONG_KEY")) {
+        snprintf(rs.last_err, sizeof(rs.last_err), "wrong_key");
+        rs.last_err_detail[0] = 0;
+        rt_save(&rs);
+        printf("EVENT\twrong_key\t\n");
+        fflush(stdout);
+        failed = true;
+    }
 
     while (!g_stop && !connected && !failed) {
         struct timespec now;
@@ -1673,8 +1731,26 @@ static int cmd_connect(void) {
         long el = (now.tv_sec - t0.tv_sec) * 1000L + (now.tv_nsec - t0.tv_nsec) / 1000000L;
         if (el >= 15000) break;
 
+        long chk_el = (now.tv_sec - last_chk.tv_sec) * 1000L + (now.tv_nsec - last_chk.tv_nsec) / 1000000L;
+        if (chk_el >= 600) {
+            last_chk = now;
+            char srep[4096], st[32], sid_s[16];
+            if (wpa_req_ev(&wc, "STATUS", srep, sizeof(srep), 600, ev_buf, sizeof(ev_buf)) == 0) {
+                parse_wpa_kv(srep, "wpa_state", st, sizeof(st));
+                parse_wpa_kv(srep, "id", sid_s, sizeof(sid_s));
+                if (!strcmp(st, "COMPLETED") && sid_s[0] && atoi(sid_s) == id) {
+                    connected = true;
+                    break;
+                }
+            }
+            if (strstr(ev_buf, "CTRL-EVENT-CONNECTED")) {
+                connected = true;
+                break;
+            }
+        }
+
         struct pollfd pfd = { .fd = wc.fd, .events = POLLIN };
-        int pr = poll(&pfd, 1, 500);
+        int pr = poll(&pfd, 1, 250);
         if (pr <= 0) continue;
 
         char ev[2048];
@@ -1755,14 +1831,22 @@ static int cmd_connect(void) {
     NetMeta *m = q.ssid[0] ? meta_find(q.ssid, false) : NULL;
     apply_ip_settings(wif, m);
 
-    /* Wait briefly for DHCP lease before probing captive portal. */
-    char ip4[32] = "", mac[32] = "";
-    for (int i = 0; i < 16 && !g_stop; i++) {
+    /* Wait for the new AP lease/route before probing so stale DNS never reports no_internet. */
+    char ip4[32] = "", gw[32] = "", mac[32] = "";
+    for (int i = 0; i < 24 && !g_stop; i++) {
         get_iface_ip_mac(wif, ip4, sizeof(ip4), mac, sizeof(mac));
-        if (ip4[0]) break;
+        get_default_gw(wif, gw, sizeof(gw));
+        if (ip4[0] && gw[0]) {
+            if (!old_ip[0] || strcmp(ip4, old_ip) != 0 || strcmp(gw, old_gw) != 0) break;
+            if (i >= 8) break;
+        }
         usleep(250000);
     }
     do_probe_internal(wif, q.ssid, &rs);
+    if (!strcmp(rs.portal_state, "no_internet") && !g_stop) {
+        usleep(1000000);
+        do_probe_internal(wif, q.ssid, &rs);
+    }
     printf("EVENT\t%s\t%s\n", rs.portal_state, rs.portal_url);
     fflush(stdout);
     return 0;

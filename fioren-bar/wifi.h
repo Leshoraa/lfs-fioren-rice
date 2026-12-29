@@ -104,8 +104,30 @@ static struct {
     char last_err[24];
     char last_err_detail[160];
     char status_msg[96];
+    char target_ssid[65];
     bool connecting;
     bool scanning;
+
+    /* Smooth 60 FPS UI animation state. */
+    double anim_ts;
+    double view_anim_t0;
+    int view_anim_dir;
+    double radio_p;
+    double auto_p;
+    double hidden_p;
+    double portal_p;
+    double adv_p;
+    double spin_angle;
+    double scroll_y;
+    double row_hl[WF_MAX_NETS];
+    double row_conn[WF_MAX_NETS];
+    double saved_hl[WF_MAX_SAVED];
+    double saved_conn[WF_MAX_SAVED];
+    double qa_hl[2];
+    int hover_row;
+    int hover_saved;
+    int hover_qa;
+    bool anim_inited;
 
     WfNet nets[WF_MAX_NETS];
     int nnets;
@@ -158,7 +180,143 @@ static struct {
     bool need_refresh_after_action;
 } g_wf = {
     .job = { { .fd = -1, .pid = -1 }, { .fd = -1, .pid = -1 } },
+    .hover_row = -1,
+    .hover_saved = -1,
+    .hover_qa = -1,
 };
+
+static double wf_ease_out(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    double u = 1.0 - t;
+    return 1.0 - u * u * u;
+}
+
+static Color wf_mix(Color a, Color b, double t) {
+    if (t <= 0.0) return a;
+    if (t >= 1.0) return b;
+    return (Color){
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t,
+    };
+}
+
+static bool wf_step_val(double *cur, double target, double rate, double dt) {
+    double diff = target - *cur;
+    if (fabs(diff) <= 0.003) {
+        *cur = target;
+        return false;
+    }
+    double k = 1.0 - exp(-rate * dt);
+    *cur += diff * k;
+    return true;
+}
+
+static void wf_set_view(WfView v, int dir) {
+    if (g_wf.view == v) return;
+    g_wf.view = v;
+    g_wf.view_anim_t0 = anim_now_sec();
+    g_wf.view_anim_dir = dir;
+    g_wf.hover_row = -1;
+    g_wf.hover_saved = -1;
+    g_wf.hover_qa = -1;
+    g_dirty = true;
+}
+
+static void wf_on_hover(HitBox *h) {
+    if (!g_ln_open || g_ln_mode != 6) return;
+    int nr = -1, ns = -1, nq = -1;
+    if (h) {
+        if (h->kind == HIT_WF_ROW) nr = h->arg;
+        else if (h->kind == HIT_WF_SAVED_ROW) ns = h->arg;
+        else if (h->kind == HIT_WF_ACT && (h->arg == 3 || h->arg == 4)) nq = h->arg - 3;
+    }
+    if (nr != g_wf.hover_row || ns != g_wf.hover_saved || nq != g_wf.hover_qa) {
+        g_wf.hover_row = nr;
+        g_wf.hover_saved = ns;
+        g_wf.hover_qa = nq;
+        g_dirty = true;
+    }
+}
+
+static bool wf_needs_frame(void) {
+    if (!g_ln_open || g_ln_mode != 6) return false;
+    double now = anim_now_sec();
+    if (now - g_wf.view_anim_t0 < 0.24) return true;
+    if (g_wf.scanning || g_wf.connecting) return true;
+    bool radio_on = (strcmp(g_wf.rfkill, "soft") != 0 && strcmp(g_wf.rfkill, "hard") != 0);
+    if (fabs(g_wf.radio_p - (radio_on ? 1.0 : 0.0)) > 0.004) return true;
+    if (fabs(g_wf.auto_p - (g_wf.f_autoconnect ? 1.0 : 0.0)) > 0.004) return true;
+    if (fabs(g_wf.hidden_p - (g_wf.f_hidden ? 1.0 : 0.0)) > 0.004) return true;
+    double pt = (g_wf.portal == WF_PORTAL_REQUIRED && g_wf.view == WF_VIEW_LIST) ? 1.0 : 0.0;
+    if (fabs(g_wf.portal_p - pt) > 0.004) return true;
+    if (fabs(g_wf.adv_p - (g_wf.adv_open ? 1.0 : 0.0)) > 0.004) return true;
+    if (fabs(g_wf.scroll_y - (double)g_wf.scroll) > 0.004) return true;
+    for (int i = 0; i < g_wf.nnets; i++) {
+        bool hl = (i == g_wf.sel || i == g_wf.hover_row);
+        if (fabs(g_wf.row_hl[i] - (hl ? 1.0 : 0.0)) > 0.004) return true;
+        if (fabs(g_wf.row_conn[i] - (g_wf.nets[i].connected ? 1.0 : 0.0)) > 0.004) return true;
+    }
+    bool conn = (!strcmp(g_wf.state, "COMPLETED") && g_wf.ssid[0]);
+    for (int i = 0; i < g_wf.nsaved; i++) {
+        bool hl = (i == g_wf.saved_sel || i == g_wf.hover_saved);
+        bool sc = (conn && !strcmp(g_wf.saved[i].ssid, g_wf.ssid));
+        if (fabs(g_wf.saved_hl[i] - (hl ? 1.0 : 0.0)) > 0.004) return true;
+        if (fabs(g_wf.saved_conn[i] - (sc ? 1.0 : 0.0)) > 0.004) return true;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (fabs(g_wf.qa_hl[i] - (i == g_wf.hover_qa ? 1.0 : 0.0)) > 0.004) return true;
+    }
+    return false;
+}
+
+static void wf_tick_anims(void) {
+    double now = anim_now_sec();
+    bool radio_on = (strcmp(g_wf.rfkill, "soft") != 0 && strcmp(g_wf.rfkill, "hard") != 0);
+    double pt = (g_wf.portal == WF_PORTAL_REQUIRED && g_wf.view == WF_VIEW_LIST) ? 1.0 : 0.0;
+    if (!g_wf.anim_inited) {
+        g_wf.anim_inited = true;
+        g_wf.anim_ts = now;
+        g_wf.radio_p = radio_on ? 1.0 : 0.0;
+        g_wf.auto_p = g_wf.f_autoconnect ? 1.0 : 0.0;
+        g_wf.hidden_p = g_wf.f_hidden ? 1.0 : 0.0;
+        g_wf.portal_p = pt;
+        g_wf.adv_p = g_wf.adv_open ? 1.0 : 0.0;
+        g_wf.scroll_y = (double)g_wf.scroll;
+        return;
+    }
+    double dt = now - g_wf.anim_ts;
+    g_wf.anim_ts = now;
+    if (dt < 0.0) dt = 0.0;
+    if (dt > 0.05) dt = 0.05;
+
+    wf_step_val(&g_wf.radio_p, radio_on ? 1.0 : 0.0, 16.0, dt);
+    wf_step_val(&g_wf.auto_p, g_wf.f_autoconnect ? 1.0 : 0.0, 16.0, dt);
+    wf_step_val(&g_wf.hidden_p, g_wf.f_hidden ? 1.0 : 0.0, 16.0, dt);
+    wf_step_val(&g_wf.portal_p, pt, 13.0, dt);
+    wf_step_val(&g_wf.adv_p, g_wf.adv_open ? 1.0 : 0.0, 15.0, dt);
+    wf_step_val(&g_wf.scroll_y, (double)g_wf.scroll, 14.0, dt);
+    if (g_wf.scanning || g_wf.connecting) {
+        g_wf.spin_angle += dt * 6.5;
+        if (g_wf.spin_angle > M_PI * 2.0) g_wf.spin_angle -= M_PI * 2.0;
+    }
+    for (int i = 0; i < g_wf.nnets; i++) {
+        bool hl = (i == g_wf.sel || i == g_wf.hover_row);
+        wf_step_val(&g_wf.row_hl[i], hl ? 1.0 : 0.0, 18.0, dt);
+        wf_step_val(&g_wf.row_conn[i], g_wf.nets[i].connected ? 1.0 : 0.0, 12.0, dt);
+    }
+    bool conn = (!strcmp(g_wf.state, "COMPLETED") && g_wf.ssid[0]);
+    for (int i = 0; i < g_wf.nsaved; i++) {
+        bool hl = (i == g_wf.saved_sel || i == g_wf.hover_saved);
+        bool sc = (conn && !strcmp(g_wf.saved[i].ssid, g_wf.ssid));
+        wf_step_val(&g_wf.saved_hl[i], hl ? 1.0 : 0.0, 18.0, dt);
+        wf_step_val(&g_wf.saved_conn[i], sc ? 1.0 : 0.0, 12.0, dt);
+    }
+    for (int i = 0; i < 2; i++)
+        wf_step_val(&g_wf.qa_hl[i], i == g_wf.hover_qa ? 1.0 : 0.0, 18.0, dt);
+}
 
 static bool wf_read_trim(const char *path, char *out, size_t cap) {
     FILE *f = fopen(path, "r");
@@ -486,8 +644,13 @@ static void wf_parse_status(const char *buf) {
         nt_push_internal("Network", "Sign-in required",
                          g_wf.portal_url[0] ? g_wf.portal_url : g_wf.ssid, 1, 7000);
     }
-    if (g_wf.ssid[0])
+    if (g_wf.ssid[0]) {
         snprintf(g_cc_wifi_ssid, sizeof(g_cc_wifi_ssid), "%.63s", g_wf.ssid);
+        if (!strcmp(g_wf.state, "COMPLETED")) {
+            g_wf.connecting = false;
+            g_wf.target_ssid[0] = 0;
+        }
+    }
 }
 
 static void wf_parse_list(const char *buf) {
@@ -508,20 +671,18 @@ static void wf_parse_list(const char *buf) {
             }
             if (ci >= 10) {
                 bool conn = (cols[8][0] == '1');
-                if (!conn) {
-                    WfNet *n = &g_wf.nets[g_wf.nnets++];
-                    memset(n, 0, sizeof(*n));
-                    snprintf(n->ssid, sizeof(n->ssid), "%.64s", cols[0]);
-                    snprintf(n->bssid, sizeof(n->bssid), "%.23s", cols[1]);
-                    n->rssi = atoi(cols[2]);
-                    n->freq = atoi(cols[3]);
-                    n->channel = atoi(cols[4]);
-                    snprintf(n->bands, sizeof(n->bands), "%.19s", cols[5]);
-                    snprintf(n->sec, sizeof(n->sec), "%.15s", cols[6]);
-                    n->saved_id = atoi(cols[7]);
-                    n->connected = conn;
-                    n->autoconnect = (ci >= 11 ? cols[10][0] == '1' : true);
-                }
+                WfNet *n = &g_wf.nets[g_wf.nnets++];
+                memset(n, 0, sizeof(*n));
+                snprintf(n->ssid, sizeof(n->ssid), "%.64s", cols[0]);
+                snprintf(n->bssid, sizeof(n->bssid), "%.23s", cols[1]);
+                n->rssi = atoi(cols[2]);
+                n->freq = atoi(cols[3]);
+                n->channel = atoi(cols[4]);
+                snprintf(n->bands, sizeof(n->bands), "%.19s", cols[5]);
+                snprintf(n->sec, sizeof(n->sec), "%.15s", cols[6]);
+                n->saved_id = atoi(cols[7]);
+                n->connected = conn;
+                n->autoconnect = (ci >= 11 ? cols[10][0] == '1' : true);
             }
         } else if (!strncmp(line, "SAVED\t", 6) && g_wf.nsaved < WF_MAX_SAVED) {
             char *cols[19] = {0};
@@ -574,12 +735,22 @@ static void wf_handle_action_line(const char *line) {
 
         if (!strcmp(kind, "connecting")) {
             g_wf.connecting = true;
+            if (detail[0]) snprintf(g_wf.target_ssid, sizeof(g_wf.target_ssid), "%.64s", detail);
             snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Connecting...");
         } else if (!strcmp(kind, "connected")) {
             g_wf.connecting = false;
+            g_wf.target_ssid[0] = 0;
             g_wf.status_msg[0] = 0;
             snprintf(g_wf.last_err, sizeof(g_wf.last_err), "none");
-            g_wf.view = WF_VIEW_LIST;
+            if (detail[0]) {
+                snprintf(g_wf.ssid, sizeof(g_wf.ssid), "%.64s", detail);
+                snprintf(g_wf.state, sizeof(g_wf.state), "COMPLETED");
+                snprintf(g_cc_wifi_ssid, sizeof(g_cc_wifi_ssid), "%.63s", detail);
+                for (int i = 0; i < g_wf.nnets; i++)
+                    g_wf.nets[i].connected = (strcmp(g_wf.nets[i].ssid, detail) == 0);
+            }
+            wf_set_view(WF_VIEW_LIST, -1);
+            wf_refresh_all();
             g_wf.need_refresh_after_action = true;
         } else if (!strcmp(kind, "online")) {
             g_wf.portal = WF_PORTAL_ONLINE;
@@ -587,14 +758,16 @@ static void wf_handle_action_line(const char *line) {
             g_wf.portal_notified = false;
             g_wf.recheck_idx = 3;
             g_wf.connecting = false;
-            g_wf.view = WF_VIEW_LIST;
+            g_wf.target_ssid[0] = 0;
+            wf_set_view(WF_VIEW_LIST, -1);
             g_wf.need_refresh_after_action = true;
         } else if (!strcmp(kind, "portal")) {
             bool was = (g_wf.portal == WF_PORTAL_REQUIRED);
             g_wf.portal = WF_PORTAL_REQUIRED;
             snprintf(g_wf.portal_url, sizeof(g_wf.portal_url), "%.255s", detail);
             g_wf.connecting = false;
-            g_wf.view = WF_VIEW_LIST;
+            g_wf.target_ssid[0] = 0;
+            wf_set_view(WF_VIEW_LIST, -1);
             if (!was) {
                 g_wf.portal_notified = true;
                 nt_push_internal("Network", "Sign-in required",
@@ -615,7 +788,7 @@ static void wf_handle_action_line(const char *line) {
             g_wf.err_pw[0] = 0;
             g_wf.status_msg[0] = 0;
             if (!strcmp(kind, "wrong_key") || !strcmp(kind, "cert_err")) {
-                g_wf.view = WF_VIEW_DETAILS;
+                wf_set_view(WF_VIEW_DETAILS, 1);
                 g_wf.err_focus = (!strcmp(kind, "wrong_key"));
             }
         } else if (!strcmp(kind, "wpa_socket_missing")) {
@@ -750,13 +923,26 @@ static void wf_tick(void) {
     if (!g_wf.connecting && g_wf.job[0].fd < 0 && g_wf.job[1].fd < 0 &&
         now - g_wf.last_poll_ts >= 4.0) {
         g_wf.last_poll_ts = now;
-        wf_spawn(0, 1, "status", NULL, NULL);
+        if (!strcmp(g_wf.state, "COMPLETED") && g_wf.ssid[0] &&
+            (g_wf.portal == WF_PORTAL_UNKNOWN || g_wf.portal == WF_PORTAL_NO_INET))
+            wf_spawn(1, 4, "probe", NULL, NULL);
+        else
+            wf_spawn(0, 1, "status", NULL, NULL);
     }
 }
 
 static void wf_on_open(void) {
     wf_detect_hw_local();
+    if (!g_wf.ssid[0] && g_cc_wifi_ssid[0]) {
+        snprintf(g_wf.ssid, sizeof(g_wf.ssid), "%.64s", g_cc_wifi_ssid);
+        snprintf(g_wf.state, sizeof(g_wf.state), "COMPLETED");
+    }
     g_wf.view = WF_VIEW_LIST;
+    g_wf.view_anim_t0 = anim_now_sec();
+    g_wf.view_anim_dir = 1;
+    g_wf.hover_row = -1;
+    g_wf.hover_saved = -1;
+    g_wf.hover_qa = -1;
     g_wf.show_pw = false;
     g_wf.err_show_pw = false;
     g_wf.adv_open = false;
@@ -822,6 +1008,7 @@ static void wf_submit_connect(void) {
              g_wf.f_ip_mode[0] ? g_wf.f_ip_mode : "dhcp",
              g_wf.f_ip4, g_wf.f_gw, g_wf.f_dns);
     g_wf.connecting = true;
+    snprintf(g_wf.target_ssid, sizeof(g_wf.target_ssid), "%.64s", g_wf.f_ssid);
     snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Connecting...");
     wf_spawn(1, 3, "connect", NULL, kv);
     memset(kv, 0, sizeof(kv));
@@ -832,6 +1019,13 @@ static void wf_activate_net(int idx) {
     if (idx < 0 || idx >= g_wf.nnets) return;
     WfNet *n = &g_wf.nets[idx];
     g_wf.sel = idx;
+
+    /* Clicking the active network opens Details instead of forcing a reconnect drop. */
+    if (n->connected) {
+        wf_load_details_for(n->ssid);
+        wf_set_view(WF_VIEW_DETAILS, 1);
+        return;
+    }
 
     if (n->saved_id >= 0) {
         memset(g_wf.f_psk, 0, sizeof(g_wf.f_psk));
@@ -869,10 +1063,10 @@ static void wf_activate_net(int idx) {
         wf_submit_connect();
     } else if (!strcasecmp(n->sec, "802.1X")) {
         g_wf.prev_view = WF_VIEW_LIST;
-        g_wf.view = WF_VIEW_ENTERPRISE;
+        wf_set_view(WF_VIEW_ENTERPRISE, 1);
     } else {
         g_wf.prev_view = WF_VIEW_LIST;
-        g_wf.view = WF_VIEW_PSK;
+        wf_set_view(WF_VIEW_PSK, 1);
     }
     g_dirty = true;
 }
@@ -896,15 +1090,14 @@ static void wf_save_details(void) {
              g_wf.f_band, g_wf.f_mac, g_wf.f_ip_mode,
              g_wf.f_ip4, g_wf.f_gw, g_wf.f_dns);
     wf_spawn(1, 5, "save-details", NULL, kv);
-    g_wf.view = WF_VIEW_LIST;
-    g_dirty = true;
+    wf_set_view(WF_VIEW_LIST, -1);
 }
 
 static void wf_forget_ssid(const char *ssid, int id) {
     char kv[160];
     snprintf(kv, sizeof(kv), "ssid=%s\nid=%d\n", ssid, id);
     wf_spawn(1, 5, "forget", NULL, kv);
-    if (g_wf.view == WF_VIEW_DETAILS) g_wf.view = WF_VIEW_LIST;
+    if (g_wf.view == WF_VIEW_DETAILS) wf_set_view(WF_VIEW_LIST, -1);
     g_dirty = true;
 }
 
@@ -983,9 +1176,8 @@ static void wf_handle_keysym(xkb_keysym_t sym, const char *utf8) {
 
     if (sym == XKB_KEY_Escape) {
         if (g_wf.view != WF_VIEW_LIST) {
-            g_wf.view = WF_VIEW_LIST;
+            wf_set_view(WF_VIEW_LIST, -1);
             g_wf.err_focus = false;
-            g_dirty = true;
             return;
         }
         ln_switch_mode(4);
@@ -1031,16 +1223,13 @@ static void wf_handle_keysym(xkb_keysym_t sym, const char *utf8) {
             g_wf.f_ssid[0] = 0; g_wf.f_psk[0] = 0; g_wf.f_ident[0] = 0; g_wf.f_pass[0] = 0;
             snprintf(g_wf.f_sec, sizeof(g_wf.f_sec), "WPA2");
             g_wf.f_hidden = true; g_wf.f_saved_id = -1; g_wf.focus_field = 0;
-            g_wf.view = WF_VIEW_HIDDEN;
-            g_dirty = true;
+            wf_set_view(WF_VIEW_HIDDEN, 1);
         } else if (sym == XKB_KEY_s || sym == XKB_KEY_S) {
-            g_wf.view = WF_VIEW_SAVED;
+            wf_set_view(WF_VIEW_SAVED, 1);
             g_wf.saved_sel = 0; g_wf.saved_scroll = 0;
-            g_dirty = true;
         } else if (sym == XKB_KEY_d || sym == XKB_KEY_D) {
             wf_load_details_for(g_wf.ssid[0] ? g_wf.ssid : (g_wf.nnets > 0 ? g_wf.nets[g_wf.sel].ssid : ""));
-            g_wf.view = WF_VIEW_DETAILS;
-            g_dirty = true;
+            wf_set_view(WF_VIEW_DETAILS, 1);
         }
         return;
     }
@@ -1073,8 +1262,7 @@ static void wf_handle_keysym(xkb_keysym_t sym, const char *utf8) {
         } else if (sym == XKB_KEY_d || sym == XKB_KEY_D) {
             if (g_wf.saved_sel < g_wf.nsaved) {
                 wf_load_details_for(g_wf.saved[g_wf.saved_sel].ssid);
-                g_wf.view = WF_VIEW_DETAILS;
-                g_dirty = true;
+                wf_set_view(WF_VIEW_DETAILS, 1);
             }
         }
         return;
@@ -1126,23 +1314,21 @@ static void wf_stroke_card(cairo_t *cr, double x, double y, double w, double h, 
     cairo_stroke(cr);
 }
 
-static void wf_draw_toggle(cairo_t *cr, double x, double y, double w, double h, bool on, double a) {
+static void wf_draw_toggle_p(cairo_t *cr, double x, double y, double w, double h, double p, double a) {
+    if (p < 0.0) p = 0.0;
+    if (p > 1.0) p = 1.0;
     rounded_rect(cr, x, y, w, h, h * 0.5);
-    if (on) {
-        set_color(cr, with_alpha(g_pal.color12, a));
-        cairo_fill_preserve(cr);
-        set_color(cr, with_alpha(g_pal.color12, 0.85 * a));
-    } else {
-        set_color(cr, with_alpha(g_pal.fg, 0.08 * a));
-        cairo_fill_preserve(cr);
-        set_color(cr, with_alpha(g_pal.fg, 0.22 * a));
-    }
+    Color bg = wf_mix(with_alpha(g_pal.fg, 0.08 * a), with_alpha(g_pal.color12, a), p);
+    Color bd = wf_mix(with_alpha(g_pal.fg, 0.22 * a), with_alpha(g_pal.color12, 0.85 * a), p);
+    set_color(cr, bg);
+    cairo_fill_preserve(cr);
+    set_color(cr, bd);
     cairo_set_line_width(cr, WF_LINE_W);
     cairo_stroke(cr);
     double r = h * 0.5 - 2.5;
-    double cx = on ? (x + w - r - 2.5) : (x + r + 2.5);
+    double cx = (x + r + 2.5) + ((x + w - r - 2.5) - (x + r + 2.5)) * p;
     cairo_arc(cr, cx, y + h * 0.5, r, 0, M_PI * 2.0);
-    set_color(cr, with_alpha(on ? g_pal.color0 : g_pal.fg, (on ? 1.0 : 0.72) * a));
+    set_color(cr, wf_mix(with_alpha(g_pal.fg, 0.72 * a), with_alpha(g_pal.color0, a), p));
     cairo_fill(cr);
 }
 
@@ -1246,9 +1432,9 @@ static void wf_draw_list_view(cairo_t *cr, double lx, double lw, double rx, doub
                        : portal ? "SIGN-IN REQUIRED"
                        : (conn ? "CONNECTED" : "DISCONNECTED");
 
+    double dot_a = (conn || portal) ? 1.0 : (g_wf.connecting ? (0.45 + 0.55 * (0.5 + 0.5 * sin(anim_now_sec() * 6.0))) : 0.35);
     cairo_arc(cr, lx + pad + 3.0, col_top + pad + 5.0, 3.0, 0, M_PI * 2.0);
-    set_color(cr, with_alpha((conn || portal) ? g_pal.color12 : g_pal.fg,
-                             (conn || portal ? 1.0 : 0.35) * a));
+    set_color(cr, with_alpha((conn || portal || g_wf.connecting) ? g_pal.color12 : g_pal.fg, dot_a * a));
     cairo_fill(cr);
     draw_ln_text_l(cr, st_lbl, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
                    7.6, lx + pad + 11.0, col_top + pad + 5.0,
@@ -1257,9 +1443,10 @@ static void wf_draw_list_view(cairo_t *cr, double lx, double lw, double rx, doub
         draw_ln_text_r(cr, g_wf.band, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
                        7.6, lx + lw - pad, col_top + pad + 5.0, with_alpha(g_pal.fg, 0.72 * a));
 
+    const char *show_ssid = g_wf.connecting && g_wf.target_ssid[0] ? g_wf.target_ssid
+                          : (conn ? g_wf.ssid : (g_wf.doas_err ? "fioren-wifictl" : "No network"));
     char title[48];
-    truncate_utf8_cp(conn ? g_wf.ssid : (g_wf.doas_err ? "fioren-wifictl" : "No network"),
-                     title, sizeof(title), 18, 16);
+    truncate_utf8_cp(show_ssid, title, sizeof(title), 18, 16);
     draw_ln_text_l(cr, title, g_cfg.font_serif, PANGO_WEIGHT_BOLD, PANGO_STYLE_ITALIC,
                    portal ? 14.2 : 16.5, lx + pad, col_top + pad + (portal ? 21.0 : 26.0), with_alpha(g_pal.fg, a));
 
@@ -1338,7 +1525,8 @@ static void wf_draw_list_view(cairo_t *cr, double lx, double lw, double rx, doub
         if (i < 2 && g_nhits < MAX_HITS)
             g_hits[g_nhits++] = (HitBox){ lx + 4.0, ry, lw - 8.0, qr_h, HIT_WF_ACT, 3 + i };
         double cy = ry + qr_h * 0.5;
-        Color tc = with_alpha(g_pal.fg, (i == 2 && !g_wf.eth_up ? 0.38 : 0.86) * a);
+        double qhl = (i < 2) ? g_wf.qa_hl[i] : 0.0;
+        Color tc = with_alpha(g_pal.fg, (i == 2 && !g_wf.eth_up ? 0.38 : (0.78 + 0.22 * qhl)) * a);
         draw_ln_text_c(cr, q_ico[i], g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
                        8.2, lx + pad + 6.0, cy, tc);
         draw_ln_text_l(cr, q_lbl[i], g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
@@ -1380,28 +1568,34 @@ static void wf_draw_list_view(cairo_t *cr, double lx, double lw, double rx, doub
         return;
     }
 
-    for (int i = 0; i < vis; i++) {
-        int idx = g_wf.scroll + i;
-        if (idx >= g_wf.nnets) break;
-        WfNet *n = &g_wf.nets[idx];
-        double ry = list_y + i * (row_h + row_gap);
-        bool sel = (idx == g_wf.sel);
+    cairo_save(cr);
+    cairo_rectangle(cr, rx - 1.0, list_y - 1.0, rw + 2.0, list_h + 2.0);
+    cairo_clip(cr);
+
+    double step = row_h + row_gap;
+    for (int i = 0; i < g_wf.nnets; i++) {
+        double ry = list_y + ((double)i - g_wf.scroll_y) * step;
+        if (ry + row_h < list_y - 2.0 || ry > list_y + list_h + 2.0) continue;
+        WfNet *n = &g_wf.nets[i];
+        double cp = g_wf.row_conn[i];
+        double hp = g_wf.row_hl[i];
         if (g_nhits < MAX_HITS)
-            g_hits[g_nhits++] = (HitBox){ rx, ry, rw, row_h, HIT_WF_ROW, idx };
+            g_hits[g_nhits++] = (HitBox){ rx, ry, rw, row_h, HIT_WF_ROW, i };
 
+        /* Primary fill ONLY when connected; unconnected rows use subtle outline highlight. */
         rounded_rect(cr, rx, ry, rw, row_h, WF_R_CARD);
-        if (sel) {
-            set_color(cr, with_alpha(g_pal.color12, a));
-            cairo_fill(cr);
-        } else {
-            set_color(cr, with_alpha(g_pal.fg, 0.12 * a));
-            cairo_set_line_width(cr, WF_LINE_W);
-            cairo_stroke(cr);
+        if (cp > 0.005) {
+            set_color(cr, with_alpha(g_pal.color12, cp * a));
+            cairo_fill_preserve(cr);
         }
+        double bd_a = (0.12 + 0.32 * hp) * (1.0 - cp * 0.8) * a;
+        set_color(cr, with_alpha(g_pal.fg, bd_a));
+        cairo_set_line_width(cr, WF_LINE_W + 0.25 * hp);
+        cairo_stroke(cr);
 
-        Color tc = sel ? with_alpha(g_pal.color0, a) : with_alpha(g_pal.fg, a);
-        Color sc = sel ? with_alpha(g_pal.color0, 0.78 * a) : with_alpha(g_pal.fg, 0.52 * a);
-        Color boff = sel ? with_alpha(g_pal.color0, 0.25 * a) : with_alpha(g_pal.fg, 0.18 * a);
+        Color tc = wf_mix(with_alpha(g_pal.fg, (0.88 + 0.12 * hp) * a), with_alpha(g_pal.color0, a), cp);
+        Color sc = wf_mix(with_alpha(g_pal.fg, (0.50 + 0.14 * hp) * a), with_alpha(g_pal.color0, 0.78 * a), cp);
+        Color boff = wf_mix(with_alpha(g_pal.fg, 0.18 * a), with_alpha(g_pal.color0, 0.25 * a), cp);
         wf_draw_bars(cr, rx + 12.0, ry + row_h * 0.5, n->rssi, tc, boff);
 
         char sn[48];
@@ -1421,13 +1615,14 @@ static void wf_draw_list_view(cairo_t *cr, double lx, double lw, double rx, doub
         draw_ln_text_l(cr, meta, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
                        7.5, rx + 44.0, ry + row_h * 0.5 + 7.5, sc);
 
-        const char *bdg = !strcasecmp(n->ssid, "eduroam") ? "eduroam" : n->sec;
+        const char *bdg = (g_wf.connecting && !strcmp(n->ssid, g_wf.target_ssid)) ? "..."
+                        : (!strcasecmp(n->ssid, "eduroam") ? "eduroam" : n->sec);
         int bw_px = 0;
         PangoLayout *bl = make_layout(cr, bdg, g_cfg.font_main, PANGO_WEIGHT_BOLD, 7.2, &bw_px, NULL);
         g_object_unref(bl);
         double bx = rx + rw - 24.0 - (bw_px + 10.0);
         rounded_rect(cr, bx, ry + row_h * 0.5 - 8.5, bw_px + 10.0, 17.0, WF_R_BADGE);
-        set_color(cr, sel ? with_alpha(g_pal.color0, 0.45 * a) : with_alpha(g_pal.fg, 0.18 * a));
+        set_color(cr, wf_mix(with_alpha(g_pal.fg, (0.18 + 0.16 * hp) * a), with_alpha(g_pal.color0, 0.45 * a), cp));
         cairo_set_line_width(cr, WF_LINE_W);
         cairo_stroke(cr);
         draw_ln_text_c(cr, bdg, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
@@ -1435,6 +1630,7 @@ static void wf_draw_list_view(cairo_t *cr, double lx, double lw, double rx, doub
         draw_ln_text_r(cr, "\uf054", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
                        7.0, rx + rw - 11.0, ry + row_h * 0.5, sc);
     }
+    cairo_restore(cr);
 }
 
 static void wf_draw_form_view(cairo_t *cr, double lx, double lw, double rx, double rw,
@@ -1555,12 +1751,13 @@ static void wf_draw_form_view(cairo_t *cr, double lx, double lw, double rx, doub
                        : (!strcmp(g_wf.f_ca_mode, "file") ? "Custom CA" : "System CA"),
                        g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
                        7.2, rx + rw - pad, fy + 9.0, with_alpha(g_pal.fg, 0.48 * a));
-        if (g_wf.adv_open) {
-            fy += 20.0;
+        if (g_wf.adv_p > 0.02) {
+            double aa = a * g_wf.adv_p;
+            fy += 20.0 * g_wf.adv_p;
             wf_draw_input(cr, rx + pad, fy, fw * 0.48, 22.0, g_wf.f_domain, "domain_suffix_match",
-                          g_wf.focus_field == 2, false, false, a, 2);
+                          g_wf.focus_field == 2, false, false, aa, 2);
             wf_draw_input(cr, rx + pad + fw * 0.52, fy, fw * 0.48, 22.0, g_wf.f_anon, "anonymous@domain",
-                          g_wf.focus_field == 3, false, false, a, 3);
+                          g_wf.focus_field == 3, false, false, aa, 3);
         }
     }
 
@@ -1587,20 +1784,20 @@ static void wf_draw_saved_view(cairo_t *cr, double x, double w, double col_top, 
         if (idx >= g_wf.nsaved) break;
         WfSaved *s = &g_wf.saved[idx];
         double ry = list_y + i * (rh + gap);
-        bool sel = (idx == g_wf.saved_sel);
+        double cp = g_wf.saved_conn[idx];
+        double hp = g_wf.saved_hl[idx];
         if (g_nhits < MAX_HITS)
             g_hits[g_nhits++] = (HitBox){ x, ry, w - 130.0, rh, HIT_WF_SAVED_ROW, idx };
         rounded_rect(cr, x, ry, w, rh, WF_R_CARD);
-        if (sel) {
-            set_color(cr, with_alpha(g_pal.color12, a));
-            cairo_fill(cr);
-        } else {
-            set_color(cr, with_alpha(g_pal.fg, 0.12 * a));
-            cairo_set_line_width(cr, WF_LINE_W);
-            cairo_stroke(cr);
+        if (cp > 0.005) {
+            set_color(cr, with_alpha(g_pal.color12, cp * a));
+            cairo_fill_preserve(cr);
         }
-        Color tc = sel ? with_alpha(g_pal.color0, a) : with_alpha(g_pal.fg, a);
-        Color sc = sel ? with_alpha(g_pal.color0, 0.78 * a) : with_alpha(g_pal.fg, 0.52 * a);
+        set_color(cr, with_alpha(g_pal.fg, (0.12 + 0.32 * hp) * (1.0 - cp * 0.8) * a));
+        cairo_set_line_width(cr, WF_LINE_W + 0.25 * hp);
+        cairo_stroke(cr);
+        Color tc = wf_mix(with_alpha(g_pal.fg, (0.88 + 0.12 * hp) * a), with_alpha(g_pal.color0, a), cp);
+        Color sc = wf_mix(with_alpha(g_pal.fg, 0.52 * a), with_alpha(g_pal.color0, 0.78 * a), cp);
         draw_ln_text_l(cr, s->ssid, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
                        9.0, x + 12.0, ry + rh * 0.5 - 6.0, tc);
         char sub[64];
@@ -1687,14 +1884,14 @@ static void wf_draw_details_view(cairo_t *cr, double lx, double lw, double rx, d
                    8.0, rx + pad, ry, with_alpha(g_pal.fg, 0.78 * a));
     if (g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ rx + rw - pad - 36.0, ry - 10.0, 36.0, 20.0, HIT_WF_TOGGLE, 0 };
-    wf_draw_toggle(cr, rx + rw - pad - 32.0, ry - 8.5, 32.0, 17.0, g_wf.f_autoconnect, a);
+    wf_draw_toggle_p(cr, rx + rw - pad - 32.0, ry - 8.5, 32.0, 17.0, g_wf.auto_p, a);
     ry += row_s;
 
     draw_ln_text_l(cr, "Hidden SSID", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
                    8.0, rx + pad, ry, with_alpha(g_pal.fg, 0.78 * a));
     if (g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ rx + rw - pad - 36.0, ry - 10.0, 36.0, 20.0, HIT_WF_TOGGLE, 1 };
-    wf_draw_toggle(cr, rx + rw - pad - 32.0, ry - 8.5, 32.0, 17.0, g_wf.f_hidden, a);
+    wf_draw_toggle_p(cr, rx + rw - pad - 32.0, ry - 8.5, 32.0, 17.0, g_wf.hidden_p, a);
     ry += row_s;
 
     draw_ln_text_l(cr, "Band", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
@@ -1746,7 +1943,11 @@ static void wf_draw_details_view(cairo_t *cr, double lx, double lw, double rx, d
 
 static void draw_wifi_body(cairo_t *cr, double x, double y, double w, double h, double a) {
     wf_detect_hw_local();
+    wf_tick_anims();
     bool portal = wf_portal_needed() && g_wf.view == WF_VIEW_LIST;
+    double vp = wf_ease_out((anim_now_sec() - g_wf.view_anim_t0) / 0.22);
+    double va = a * vp;
+    double vy_off = (1.0 - vp) * 8.0 * (double)(g_wf.view_anim_dir >= 0 ? 1 : -1);
 
     /* Flat header (no bg/box behind back or refresh icons). */
     double hy = y + 20.0;
@@ -1759,47 +1960,58 @@ static void draw_wifi_body(cairo_t *cr, double x, double y, double w, double h, 
 
     if (g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ x + w - WF_PAD - 64.0, y + 6.0, 24.0, 26.0, HIT_WF_REFRESH, 0 };
+    cairo_save(cr);
+    cairo_translate(cr, x + w - WF_PAD - 52.0, hy);
+    if (g_wf.scanning || g_wf.connecting) cairo_rotate(cr, g_wf.spin_angle);
     draw_ln_text_c(cr, "\uf021", g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                   9.6, x + w - WF_PAD - 52.0, hy, with_alpha(g_pal.fg, (g_wf.scanning ? 1.0 : 0.72) * a));
+                   9.6, 0.0, 0.0, with_alpha(g_pal.fg, (g_wf.scanning || g_wf.connecting ? 1.0 : 0.72) * a));
+    cairo_restore(cr);
 
-    bool radio_on = (strcmp(g_wf.rfkill, "soft") != 0 && strcmp(g_wf.rfkill, "hard") != 0);
     if (g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ x + w - WF_PAD - 36.0, hy - 10.0, 36.0, 20.0, HIT_WF_RADIO, 0 };
-    wf_draw_toggle(cr, x + w - WF_PAD - 34.0, hy - 9.0, 34.0, 18.0, radio_on, a);
+    wf_draw_toggle_p(cr, x + w - WF_PAD - 34.0, hy - 9.0, 34.0, 18.0, g_wf.radio_p, a);
 
     double col_top = y + 40.0;
-    if (portal) {
-        double bx = x + WF_PAD, bw = w - WF_PAD * 2.0, bh = 38.0;
-        wf_stroke_card(cr, bx, col_top, bw, bh, a);
+    if (g_wf.portal_p > 0.01 && g_wf.view == WF_VIEW_LIST) {
+        double bx = x + WF_PAD, bw = w - WF_PAD * 2.0, bh = 38.0 * g_wf.portal_p;
+        double pa = a * g_wf.portal_p;
+        cairo_save(cr);
+        cairo_rectangle(cr, bx - 1.0, col_top - 1.0, bw + 2.0, bh + 2.0);
+        cairo_clip(cr);
+        wf_stroke_card(cr, bx, col_top, bw, 38.0, pa);
         draw_ln_text_c(cr, "\U000f0928", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                       12.0, bx + 20.0, col_top + bh * 0.5, with_alpha(g_pal.fg, a));
+                       12.0, bx + 20.0, col_top + 19.0, with_alpha(g_pal.fg, pa));
         draw_ln_text_l(cr, "Sign in required", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
-                       8.8, bx + 38.0, col_top + bh * 0.5 - 6.0, with_alpha(g_pal.fg, a));
+                       8.8, bx + 38.0, col_top + 13.0, with_alpha(g_pal.fg, pa));
         char ubuf[56];
         truncate_utf8_cp(g_wf.portal_url[0] ? g_wf.portal_url : g_wf.opt114_url, ubuf, sizeof(ubuf), 42, 39);
         draw_ln_text_l(cr, ubuf, g_cfg.font_main, PANGO_WEIGHT_NORMAL, PANGO_STYLE_NORMAL,
-                       7.4, bx + 38.0, col_top + bh * 0.5 + 7.5, with_alpha(g_pal.fg, 0.56 * a));
-        wf_draw_btn(cr, bx + bw - 166.0, col_top + 7.0, 88.0, 24.0, "Open Login", true, a, HIT_WF_PORTAL_OPEN, 0);
-        wf_draw_btn(cr, bx + bw - 72.0, col_top + 7.0, 62.0, 24.0, "Recheck", false, a, HIT_WF_PORTAL_CHECK, 0);
-        col_top += bh + 10.0;
+                       7.4, bx + 38.0, col_top + 26.5, with_alpha(g_pal.fg, 0.56 * pa));
+        wf_draw_btn(cr, bx + bw - 166.0, col_top + 7.0, 88.0, 24.0, "Open Login", true, pa, HIT_WF_PORTAL_OPEN, 0);
+        wf_draw_btn(cr, bx + bw - 72.0, col_top + 7.0, 62.0, 24.0, "Recheck", false, pa, HIT_WF_PORTAL_CHECK, 0);
+        cairo_restore(cr);
+        col_top += (38.0 + 10.0) * g_wf.portal_p;
     }
 
-    double col_bot = y + h - 26.0;
+    double col_bot = y + h - 30.0;
     double lx = x + WF_PAD, lw = 240.0;
     double rx = lx + lw + 18.0, rw = w - WF_PAD * 2.0 - lw - 18.0;
 
+    cairo_save(cr);
+    cairo_translate(cr, 0.0, vy_off);
     if (g_wf.view == WF_VIEW_LIST) {
-        set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
+        set_color(cr, with_alpha(g_pal.fg, 0.10 * va));
         cairo_rectangle(cr, lx + lw + 9.0, col_top, WF_LINE_W, col_bot - col_top);
         cairo_fill(cr);
-        wf_draw_list_view(cr, lx, lw, rx, rw, col_top, col_bot, portal, a);
+        wf_draw_list_view(cr, lx, lw, rx, rw, col_top, col_bot, portal, va);
     } else if (g_wf.view == WF_VIEW_SAVED) {
-        wf_draw_saved_view(cr, lx, w - WF_PAD * 2.0, col_top, col_bot, a);
+        wf_draw_saved_view(cr, lx, w - WF_PAD * 2.0, col_top, col_bot, va);
     } else if (g_wf.view == WF_VIEW_DETAILS) {
-        wf_draw_details_view(cr, lx, lw, rx, rw, col_top, col_bot, a);
+        wf_draw_details_view(cr, lx, lw, rx, rw, col_top, col_bot, va);
     } else {
-        wf_draw_form_view(cr, lx, lw, rx, rw, col_top, col_bot, a);
+        wf_draw_form_view(cr, lx, lw, rx, rw, col_top, col_bot, va);
     }
+    cairo_restore(cr);
 
     /* Footer bar with real detected hardware label on right. */
     double fy = y + h - 13.0;
@@ -1819,12 +2031,11 @@ static bool wf_handle_click(HitBox *h) {
     switch (h->kind) {
         case HIT_WF_BACK:
             if (g_wf.view != WF_VIEW_LIST) {
-                g_wf.view = WF_VIEW_LIST;
+                wf_set_view(WF_VIEW_LIST, -1);
                 g_wf.err_focus = false;
             } else {
                 ln_switch_mode(4);
             }
-            g_dirty = true;
             return true;
         case HIT_WF_REFRESH:
             g_wf.scanning = true;
@@ -1836,19 +2047,22 @@ static bool wf_handle_click(HitBox *h) {
             wf_toggle_radio();
             return true;
         case HIT_WF_ROW:
-            if (h->arg == g_wf.sel) wf_activate_net(h->arg);
-            else { g_wf.sel = h->arg; g_dirty = true; }
+            /* Single click immediately connects (or opens Details if already connected). */
+            wf_activate_net(h->arg);
             return true;
         case HIT_WF_SAVED_ROW:
-            if (h->arg == g_wf.saved_sel && h->arg < g_wf.nsaved) {
+            if (h->arg < g_wf.nsaved) {
                 WfSaved *s = &g_wf.saved[h->arg];
-                snprintf(g_wf.f_ssid, sizeof(g_wf.f_ssid), "%s", s->ssid);
-                snprintf(g_wf.f_sec, sizeof(g_wf.f_sec), "%s", s->sec);
-                g_wf.f_saved_id = s->id;
-                wf_submit_connect();
-            } else {
                 g_wf.saved_sel = h->arg;
-                g_dirty = true;
+                if (!strcmp(g_wf.state, "COMPLETED") && g_wf.ssid[0] && !strcmp(s->ssid, g_wf.ssid)) {
+                    wf_load_details_for(s->ssid);
+                    wf_set_view(WF_VIEW_DETAILS, 1);
+                } else {
+                    snprintf(g_wf.f_ssid, sizeof(g_wf.f_ssid), "%s", s->ssid);
+                    snprintf(g_wf.f_sec, sizeof(g_wf.f_sec), "%s", s->sec);
+                    g_wf.f_saved_id = s->id;
+                    wf_submit_connect();
+                }
             }
             return true;
         case HIT_WF_PORTAL_OPEN:
@@ -1911,7 +2125,7 @@ static bool wf_handle_click(HitBox *h) {
                 wf_spawn(1, 5, "trust-cert", NULL, kv);
             } else if (h->arg == 2) {
                 snprintf(g_wf.last_err, sizeof(g_wf.last_err), "none");
-                g_wf.view = WF_VIEW_LIST;
+                wf_set_view(WF_VIEW_LIST, -1);
             } else if (h->arg == 3) {
                 wf_spawn(1, 5, "renew", NULL, NULL);
             } else if (h->arg == 4) {
@@ -1922,16 +2136,16 @@ static bool wf_handle_click(HitBox *h) {
         case HIT_WF_ACT:
             if (h->arg == 1) {
                 wf_load_details_for(g_wf.ssid);
-                g_wf.view = WF_VIEW_DETAILS;
+                wf_set_view(WF_VIEW_DETAILS, 1);
             } else if (h->arg == 2) {
                 wf_spawn(1, 5, "disconnect", NULL, NULL);
             } else if (h->arg == 3) {
                 g_wf.f_ssid[0] = 0; g_wf.f_psk[0] = 0; g_wf.f_ident[0] = 0; g_wf.f_pass[0] = 0;
                 snprintf(g_wf.f_sec, sizeof(g_wf.f_sec), "WPA2");
                 g_wf.f_hidden = true; g_wf.f_saved_id = -1; g_wf.focus_field = 0;
-                g_wf.view = WF_VIEW_HIDDEN;
+                wf_set_view(WF_VIEW_HIDDEN, 1);
             } else if (h->arg == 4) {
-                g_wf.view = WF_VIEW_SAVED;
+                wf_set_view(WF_VIEW_SAVED, 1);
                 g_wf.saved_sel = 0; g_wf.saved_scroll = 0;
             } else if (h->arg == 6) {
                 wf_submit_connect();
@@ -1947,7 +2161,7 @@ static bool wf_handle_click(HitBox *h) {
                 int idx = h->arg - 100;
                 if (idx < g_wf.nsaved) {
                     wf_load_details_for(g_wf.saved[idx].ssid);
-                    g_wf.view = WF_VIEW_DETAILS;
+                    wf_set_view(WF_VIEW_DETAILS, 1);
                 }
             } else if (h->arg >= 200 && h->arg < 300) {
                 int idx = h->arg - 200;

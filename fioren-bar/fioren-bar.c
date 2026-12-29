@@ -2119,6 +2119,8 @@ static bool wf_handle_click(HitBox *h);
 static void wf_scroll_by(int steps);
 static void wf_toggle_radio(void);
 static bool wf_portal_needed(void);
+static bool wf_needs_frame(void);
+static void wf_on_hover(HitBox *h);
 static int wf_fill_pollfds(struct pollfd *pfds, int maxn, int out_slot[2]);
 static void wf_job_read(int slot);
 static void wf_job_stop(int slot);
@@ -3031,7 +3033,8 @@ static bool bar_panel_open(void) {
 static bool bar_needs_continuous_redraw(void) {
     return g_ln_animating || g_ln_w_anim.anim || g_ln_h_anim.anim ||
            g_ln_content_a.anim || g_ln_sel_anim || g_wp_scroll.anim ||
-           ui_anims_active() || nt_dock_needs_frame() || cc_split_needs_frame();
+           ui_anims_active() || nt_dock_needs_frame() || cc_split_needs_frame() ||
+           wf_needs_frame();
 }
 
 static void on_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
@@ -3216,6 +3219,7 @@ static void update_hover(void) {
         ln_set_sel(h->arg);
         g_dirty = true;
     }
+    wf_on_hover(h);
 }
 
 static void ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
