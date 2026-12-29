@@ -1364,8 +1364,8 @@ def main():
             "\tseat_update_caps();\n"
             "\tif (notify)\n"
             "\t\tspawn_cmd(enable\n"
-            "\t\t\t? \"notify-send -u low -t 1600 -a ASUS -i input-touchscreen -h string:x-canonical-private-synchronous:fioren-touch Touchscreen Enabled\"\n"
-            "\t\t\t: \"notify-send -u low -t 1600 -a ASUS -i input-touchscreen -h string:x-canonical-private-synchronous:fioren-touch Touchscreen Disabled\");\n"
+            "\t\t\t? \"notify-send -u low -t 1600 -a Progressive -i input-touchscreen -h string:x-canonical-private-synchronous:fioren-touch Touchscreen Enabled\"\n"
+            "\t\t\t: \"notify-send -u low -t 1600 -a Progressive -i input-touchscreen -h string:x-canonical-private-synchronous:fioren-touch Touchscreen Disabled\");\n"
             "}\n\n"
             "static void\ndestroy_touch_device(struct wl_listener *listener, void *data)\n{\n"
             "\tTouchDevice *td = wl_container_of(listener, td, destroy);\n\n"
@@ -2127,8 +2127,8 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["NONE", "XF86AudioLowerVolume", "spawn", "/usr/local/bin/volume down"],\n'
             '    ["NONE", "XF86AudioMute", "spawn", "/usr/local/bin/volume mute"],\n'
             '    ["NONE", "XF86AudioMicMute", "spawn", "/usr/local/bin/volume micmute"],\n'
-            '    ["NONE", "XF86KbdBrightnessUp", "spawn", "sh -c \'f=/sys/class/leds/asus::kbd_backlight/brightness; m=/sys/class/leds/asus::kbd_backlight/max_brightness; [ -w \\"$f\\" ] && { v=$(( $(cat \\"$f\\") + 1 )); mx=$(cat \\"$m\\"); [ \\"$v\\" -gt \\"$mx\\" ] && v=$mx; echo \\"$v\\" > \\"$f\\"; }\'"],\n'
-            '    ["NONE", "XF86KbdBrightnessDown", "spawn", "sh -c \'f=/sys/class/leds/asus::kbd_backlight/brightness; [ -w \\"$f\\" ] && { v=$(( $(cat \\"$f\\") - 1 )); [ \\"$v\\" -lt 0 ] && v=0; echo \\"$v\\" > \\"$f\\"; }\'"],'
+            '    ["NONE", "XF86KbdBrightnessUp", "spawn", "/usr/local/bin/fioren-hwctl kbd up"],\n'
+            '    ["NONE", "XF86KbdBrightnessDown", "spawn", "/usr/local/bin/fioren-hwctl kbd down"],'
         ),
         (
             '    ["MODKEY", "f", "togglefullscreen", None],',

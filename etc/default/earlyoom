@@ -1,0 +1,3 @@
+# Safe earlyoom policy for LFS + zram0 (zstd, 7.5 GiB) + 14 GiB RAM.
+# Acts only when BOTH available RAM < 6% (~860 MiB) AND free swap < 10% (~750 MiB).
+EARLYOOM_ARGS="-r 3600 -m 6,3 -s 10,5 -p --ignore-root-user --syslog --avoid '(^|/)(init|openrc|agetty|seatd|wpa_supplicant|dhcpcd|sysklogd|earlyoom|progressive|fioren-bar|fioren-keeper|fioren-lock|pipewire|wireplumber|underterm)$' --prefer '(^|/)(Isolated Web Co|Web Content|chrome|chromium|cc1|cc1plus|ld|rustc|cargo|node|ffmpeg)$'"

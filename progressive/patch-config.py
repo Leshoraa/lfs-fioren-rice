@@ -98,8 +98,8 @@ if anchor in s:
         ('XF86AudioLowerVolume', '    ["NONE", "XF86AudioLowerVolume", "spawn", "/usr/local/bin/volume down"],\n'),
         ('XF86AudioMute', '    ["NONE", "XF86AudioMute", "spawn", "/usr/local/bin/volume mute"],\n'),
         ('XF86AudioMicMute', '    ["NONE", "XF86AudioMicMute", "spawn", "/usr/local/bin/volume micmute"],\n'),
-        ('XF86KbdBrightnessUp', '    ["NONE", "XF86KbdBrightnessUp", "spawn", "sh -c \'f=/sys/class/leds/asus::kbd_backlight/brightness; m=/sys/class/leds/asus::kbd_backlight/max_brightness; [ -w \\"$f\\" ] && { v=$(( $(cat \\"$f\\") + 1 )); mx=$(cat \\"$m\\"); [ \\"$v\\" -gt \\"$mx\\" ] && v=$mx; echo \\"$v\\" > \\"$f\\"; }\'"],\n'),
-        ('XF86KbdBrightnessDown', '    ["NONE", "XF86KbdBrightnessDown", "spawn", "sh -c \'f=/sys/class/leds/asus::kbd_backlight/brightness; [ -w \\"$f\\" ] && { v=$(( $(cat \\"$f\\") - 1 )); [ \\"$v\\" -lt 0 ] && v=0; echo \\"$v\\" > \\"$f\\"; }\'"],\n'),
+        ('XF86KbdBrightnessUp', '    ["NONE", "XF86KbdBrightnessUp", "spawn", "/usr/local/bin/fioren-hwctl kbd up"],\n'),
+        ('XF86KbdBrightnessDown', '    ["NONE", "XF86KbdBrightnessDown", "spawn", "/usr/local/bin/fioren-hwctl kbd down"],\n'),
     ]:
         if key not in s:
             s = s.replace(ins_at, ins_at + line, 1)

@@ -14,7 +14,7 @@ usage() {
 Usage:
   Inside LFS (default):
     doas $0 [flags]
-    su -c '$0 --with-doas --with-apps --user fioren'
+    su -c '$0 --with-doas --with-apps --user <username>'
 
   From another host OS (mount + chroot):
     sudo $0 --host /dev/nvme0n1pX [flags]
@@ -29,7 +29,7 @@ Flags:
   --skip-progressive   Skip building nszmak35/progressive (native mode)
   --skip-underterm     Skip building tarilka0gg/underterm (native mode)
   --skip-rec           Skip building fioren-rec (native mode)
-  --user <name>        Target LFS username (default: DOAS_USER/SUDO_USER or fioren)
+  --user <name>        Target LFS username (default: DOAS_USER/SUDO_USER, else first UID 1000..65533)
 EOF
 }
 
@@ -43,8 +43,8 @@ WITH_APPS=0
 SKIP_PG=0
 SKIP_UT=0
 SKIP_REC=0
-TARGET_USER="${DOAS_USER:-${SUDO_USER:-fioren}}"
-[ "$TARGET_USER" = "root" ] && TARGET_USER="fioren"
+TARGET_USER="${DOAS_USER:-${SUDO_USER:-}}"
+[ "$TARGET_USER" = "root" ] && TARGET_USER=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -173,6 +173,15 @@ else
     echo "[mode] Live LFS install -> / (user: $TARGET_USER)"
 fi
 
+# Auto-detect target user when not passed via --user, DOAS_USER, or SUDO_USER.
+if [ -z "$TARGET_USER" ] && [ -r "$TARGET/etc/passwd" ]; then
+    TARGET_USER="$(awk -F: '$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1; exit }' "$TARGET/etc/passwd" 2>/dev/null || true)"
+fi
+if [ -z "$TARGET_USER" ]; then
+    echo "ERROR: could not detect target non-root user in ${TARGET:-/}/etc/passwd; pass --user <name>." >&2
+    exit 1
+fi
+
 # Detect whether native BLFS build dependencies are present; fall back to flake.nix on pure LFS.
 echo "[1/8] Checking target prerequisites"
 MISSING_NATIVE="$(SKIP_PG="$SKIP_PG" SKIP_UT="$SKIP_UT" run_in_target /bin/sh -c '
@@ -204,7 +213,9 @@ if [ "$VIA_NIX" -eq 0 ] && [ -n "$MISSING_NATIVE" ]; then
 fi
 
 if [ "$VIA_NIX" -eq 1 ]; then
-    if ! run_in_target /bin/sh -c "test -x /home/$TARGET_USER/.nix-profile/bin/nix || command -v nix >/dev/null 2>&1"; then
+    TARGET_HOME="$(run_in_target getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6 || true)"
+    [ -n "$TARGET_HOME" ] || TARGET_HOME="/home/$TARGET_USER"
+    if ! run_in_target /bin/sh -c "test -x '$TARGET_HOME/.nix-profile/bin/nix' || command -v nix >/dev/null 2>&1"; then
         WITH_NIX=1
     fi
 else
@@ -269,6 +280,10 @@ install -m 644 "$REPO/etc/udev/rules.d/99-fix-touchscreen-pm.rules" "$TARGET/etc
 install -m 644 "$REPO/etc/udev/rules.d/98-usb-powersave.rules" "$TARGET/etc/udev/rules.d/98-usb-powersave.rules"
 install -m 644 "$REPO/etc/sysctl.d/99-fioren-tuning.conf" "$TARGET/etc/sysctl.d/99-fioren-tuning.conf"
 install -m 755 "$REPO/etc/init.d/fioren-numpad"           "$TARGET/etc/init.d/fioren-numpad"
+install -m 755 "$REPO/etc/init.d/fioren-keeper"           "$TARGET/etc/init.d/fioren-keeper"
+install -m 644 "$REPO/etc/fioren-keeper.conf"             "$TARGET/etc/fioren-keeper.conf"
+install -d -m 755 "$TARGET/etc/default"
+install -m 644 "$REPO/etc/default/earlyoom"               "$TARGET/etc/default/earlyoom"
 install -m 644 "$REPO/progressive/config.py"            "$TARGET/etc/progressive/config.py"
 
 if [ ! -e "$TARGET/etc/fioren-power-profile" ]; then
@@ -299,8 +314,15 @@ fi
 if [ -e "$TARGET/etc/init.d/fioren-numpad" ] && [ -d "$TARGET/etc/runlevels/default" ]; then
     ln -sfn /etc/init.d/fioren-numpad "$TARGET/etc/runlevels/default/fioren-numpad"
 fi
+if [ -e "$TARGET/etc/init.d/fioren-keeper" ] && [ -d "$TARGET/etc/runlevels/default" ]; then
+    ln -sfn /etc/init.d/fioren-keeper "$TARGET/etc/runlevels/default/fioren-keeper"
+fi
+if [ -e "$TARGET/etc/init.d/earlyoom" ] && [ -d "$TARGET/etc/runlevels/default" ]; then
+    ln -sfn /etc/init.d/earlyoom "$TARGET/etc/runlevels/default/earlyoom"
+fi
 
 install -m 755 "$REPO/bin/start-progressive" "$TARGET/usr/local/bin/start-progressive"
+install -m 755 "$REPO/bin/fioren-keeper"     "$TARGET/usr/local/bin/fioren-keeper"
 install -m 755 "$REPO/bin/fioren-shot"       "$TARGET/usr/local/bin/fioren-shot"
 install -m 755 "$REPO/bin/brightness"        "$TARGET/usr/local/bin/brightness"
 install -m 755 "$REPO/bin/volume"            "$TARGET/usr/local/bin/volume"

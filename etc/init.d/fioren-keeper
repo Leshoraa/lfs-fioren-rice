@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+description="Fioren LFS System Maintainer (thermal, RAM, logs, tmpfs, Nix GC, TRIM)"
+command="/usr/local/bin/fioren-keeper"
+command_args="daemon"
+command_background=true
+pidfile="/run/fioren-keeper.pid"
+
+depend() {
+    need localmount
+    after sysklogd zram earlyoom local
+}
+
+start_pre() {
+    checkpath --directory --mode 0755 /run/fioren-keeper /var/lib/fioren-keeper
+}

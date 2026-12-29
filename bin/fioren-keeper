@@ -1,0 +1,425 @@
+#!/bin/sh
+# fioren-keeper: zero-bloat OpenRC maintainer for long-uptime LFS systems.
+# Manages thermal guard, memory logging, log rotation, tmpfs/cache cleanup, Nix GC, and NVMe TRIM.
+
+set -u
+
+CONF="/etc/fioren-keeper.conf"
+RUN_DIR="/run/fioren-keeper"
+STATE_DIR="/var/lib/fioren-keeper"
+LOG_FILE="/var/log/fioren-keeper.log"
+THERMAL_STATE="$RUN_DIR/thermal-saved"
+LOCK_DIR="$RUN_DIR/maint.lock"
+
+# Defaults (overridden by /etc/fioren-keeper.conf)
+TARGET_USER="auto"
+POLL_SEC=20
+TEMP_HOT=82
+TEMP_COOL=66
+TEMP_CRIT=92
+MEM_WARN_PCT=12
+MEM_CHECK_SEC=300
+MIN_BAT_PCT=25
+NIX_GC_AGE="7d"
+TMP_MAX_DAYS=7
+CACHE_MAX_DAYS=14
+THUMB_MAX_DAYS=30
+LOG_MAX_MB=8
+LOG_OLD_DAYS=14
+DAILY_SEC=86400
+WEEKLY_SEC=604800
+REC_WARN_GB=10
+
+[ -r "$CONF" ] && . "$CONF"
+
+mkdir -p "$RUN_DIR" "$STATE_DIR" 2>/dev/null || true
+
+log_msg() {
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    printf '%s [%s] %s\n' "$ts" "$1" "$2" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+target_users() {
+    if [ -n "${TARGET_USER:-}" ] && [ "$TARGET_USER" != "auto" ]; then
+        printf '%s\n' "$TARGET_USER" | tr ' ' '\n' | awk 'NF'
+        return 0
+    fi
+    awk -F: '$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1 }' /etc/passwd 2>/dev/null
+}
+
+user_home() {
+    getent passwd "$1" 2>/dev/null | cut -d: -f6
+}
+
+notify_user() {
+    title="$1"
+    body="$2"
+    command -v notify-send >/dev/null 2>&1 || return 0
+    for u in $(target_users); do
+        uid="$(id -u "$u" 2>/dev/null)" || continue
+        rdir="/run/user/$uid"
+        [ -d "$rdir" ] || continue
+        sock=""
+        for s in "$rdir"/wayland-*; do
+            [ -S "$s" ] && { sock="$(basename "$s")"; break; }
+        done
+        [ -n "$sock" ] || continue
+        su -s /bin/sh "$u" -c \
+            "XDG_RUNTIME_DIR='$rdir' WAYLAND_DISPLAY='$sock' DBUS_SESSION_BUS_ADDRESS='unix:path=$rdir/bus' notify-send -u low '$title' '$body'" \
+            >/dev/null 2>&1 || true
+    done
+}
+
+on_ac_or_enough_bat() {
+    for ps_dir in /sys/class/power_supply/BAT*; do
+        [ -d "$ps_dir" ] || continue
+        st="$(cat "$ps_dir/status" 2>/dev/null || echo Unknown)"
+        cap="$(cat "$ps_dir/capacity" 2>/dev/null || echo 100)"
+        if [ "$st" = "Discharging" ] && [ "$cap" -lt "$MIN_BAT_PCT" ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+read_temps() {
+    cpu_c=0
+    gpu_c=0
+    for name_f in /sys/class/hwmon/hwmon*/name; do
+        [ -r "$name_f" ] || continue
+        d="$(dirname "$name_f")"
+        name="$(cat "$name_f" 2>/dev/null || true)"
+        case "$name" in
+            k10temp|coretemp|zenpower)
+                for tf in "$d"/temp*_input; do
+                    [ -r "$tf" ] || continue
+                    v="$(cat "$tf" 2>/dev/null || echo 0)"
+                    v=$((v / 1000))
+                    [ "$v" -gt "$cpu_c" ] && cpu_c="$v"
+                done
+                ;;
+            amdgpu)
+                for tf in "$d"/temp*_input; do
+                    [ -r "$tf" ] || continue
+                    v="$(cat "$tf" 2>/dev/null || echo 0)"
+                    v=$((v / 1000))
+                    [ "$v" -gt "$gpu_c" ] && gpu_c="$v"
+                done
+                ;;
+        esac
+    done
+    if [ "$cpu_c" -eq 0 ] && [ -r /sys/class/thermal/thermal_zone0/temp ]; then
+        cpu_c=$(( $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0) / 1000 ))
+    fi
+    max_c="$cpu_c"
+    [ "$gpu_c" -gt "$max_c" ] && max_c="$gpu_c"
+}
+
+apply_cooling() {
+    cur_acpi="$(cat /sys/firmware/acpi/platform_profile 2>/dev/null || echo "")"
+    cur_epp="$(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo "")"
+    cur_boost="$(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || echo "")"
+    printf 'SAVED_ACPI=%s\nSAVED_EPP=%s\nSAVED_BOOST=%s\n' "$cur_acpi" "$cur_epp" "$cur_boost" > "$THERMAL_STATE"
+    [ -w /sys/firmware/acpi/platform_profile ] && echo quiet > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+    for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+        [ -w "$f" ] && echo power > "$f" 2>/dev/null || true
+    done
+    [ -w /sys/devices/system/cpu/cpufreq/boost ] && echo 0 > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+}
+
+restore_cooling() {
+    [ -r "$THERMAL_STATE" ] || return 0
+    SAVED_ACPI=""
+    SAVED_EPP=""
+    SAVED_BOOST=""
+    . "$THERMAL_STATE"
+    [ -n "$SAVED_ACPI" ] && [ -w /sys/firmware/acpi/platform_profile ] && \
+        echo "$SAVED_ACPI" > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+    if [ -n "$SAVED_EPP" ]; then
+        for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+            [ -w "$f" ] && echo "$SAVED_EPP" > "$f" 2>/dev/null || true
+        done
+    fi
+    [ -n "$SAVED_BOOST" ] && [ -w /sys/devices/system/cpu/cpufreq/boost ] && \
+        echo "$SAVED_BOOST" > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+    rm -f "$THERMAL_STATE"
+}
+
+last_crit_ts=0
+last_mem_warn_ts=0
+
+check_thermal() {
+    now="$1"
+    read_temps
+    if [ "$max_c" -ge "$TEMP_HOT" ] && [ ! -e "$THERMAL_STATE" ]; then
+        apply_cooling
+        log_msg "THERMAL" "Hot (${cpu_c}C CPU / ${gpu_c}C GPU >= ${TEMP_HOT}C): forced quiet + epp=power + boost=0"
+        notify_user "fioren-keeper" "Suhu tinggi (${max_c}C) — mode hemat aktif otomatis"
+    elif [ "$max_c" -le "$TEMP_COOL" ] && [ -e "$THERMAL_STATE" ]; then
+        restore_cooling
+        log_msg "THERMAL" "Cooled (${cpu_c}C CPU / ${gpu_c}C GPU <= ${TEMP_COOL}C): restored previous profile"
+    fi
+    if [ "$max_c" -ge "$TEMP_CRIT" ] && [ $((now - last_crit_ts)) -ge 300 ]; then
+        last_crit_ts="$now"
+        top_cpu="$(ps -eo pid,pcpu,comm --sort=-pcpu 2>/dev/null | awk 'NR>1 && NR<=4 {printf "%s(%s%%/%s) ", $3, $2, $1}')"
+        log_msg "CRITICAL" "Temp ${max_c}C >= ${TEMP_CRIT}C! Top CPU: ${top_cpu}"
+        notify_user "fioren-keeper" "Suhu kritis ${max_c}C! Cek fioren-keeper status"
+    fi
+}
+
+check_memory() {
+    now="$1"
+    mem_total="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+    mem_avail="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+    [ "$mem_total" -gt 0 ] || return 0
+    avail_pct=$((mem_avail * 100 / mem_total))
+    if [ "$avail_pct" -lt "$MEM_WARN_PCT" ] && [ $((now - last_mem_warn_ts)) -ge 1800 ]; then
+        last_mem_warn_ts="$now"
+        top_ram="$(ps -eo pid,rss,comm --sort=-rss 2>/dev/null | awk 'NR>1 && NR<=4 {printf "%s(%dMB/%s) ", $3, int($2/1024), $1}')"
+        log_msg "RAM" "Low MemAvailable ${avail_pct}% ($((mem_avail / 1024)) MiB). Top RSS: ${top_ram}"
+    fi
+}
+
+rotate_logs() {
+    max_bytes=$((LOG_MAX_MB * 1024 * 1024))
+    rotated=0
+    for lf in /var/log/*.log; do
+        [ -f "$lf" ] || continue
+        sz="$(wc -c < "$lf" 2>/dev/null || echo 0)"
+        if [ "$sz" -gt "$max_bytes" ]; then
+            # copytruncate preserves open file descriptors for sysklogd
+            cp -f "$lf" "$lf.1" 2>/dev/null && : > "$lf"
+            rotated=$((rotated + 1))
+        fi
+    done
+    find /var/log -maxdepth 1 -type f -name '*.log.1' -mtime +"$LOG_OLD_DAYS" -delete 2>/dev/null || true
+    [ "$rotated" -gt 0 ] && log_msg "LOG" "Rotated $rotated log file(s) (> ${LOG_MAX_MB} MiB)"
+}
+
+clean_tmp() {
+    [ -d /tmp ] || return 0
+    before="$(du -sk /tmp 2>/dev/null | awk '{print $1}')"
+    find /tmp -xdev -mindepth 1 -maxdepth 4 \
+        \( -name '.X*' -o -name '.ICE*' -o -name 'wayland-*' -o -name 'dbus-*' \
+           -o -name 'pipewire-*' -o -name 'pulse-*' -o -name 'ssh-*' -o -name 'fioren-*' \
+           -o -name 'nix-*' \) -prune -o \
+        -type f ! -name '*.lock' ! -name '*.sock' ! -name '*.pid' \
+        -mtime +"$TMP_MAX_DAYS" -atime +"$TMP_MAX_DAYS" -delete 2>/dev/null || true
+    find /tmp -xdev -mindepth 1 -maxdepth 4 \
+        \( -name '.X*' -o -name '.ICE*' -o -name 'wayland-*' -o -name 'dbus-*' \
+           -o -name 'pipewire-*' -o -name 'pulse-*' -o -name 'ssh-*' -o -name 'fioren-*' \
+           -o -name 'nix-*' \) -prune -o \
+        -type d -empty -mtime +"$TMP_MAX_DAYS" -delete 2>/dev/null || true
+    after="$(du -sk /tmp 2>/dev/null | awk '{print $1}')"
+    freed=$(( ${before:-0} - ${after:-0} ))
+    [ "$freed" -gt 0 ] && log_msg "TMP" "Freed ${freed} KiB from /tmp tmpfs"
+}
+
+clean_user_cache() {
+    for u in $(target_users); do
+        uh="$(user_home "$u")"
+        [ -n "$uh" ] && [ -d "$uh/.cache" ] || continue
+        before="$(du -sk "$uh/.cache" 2>/dev/null | awk '{print $1}')"
+        for cd in "$uh/.cache/mozilla/firefox"/*/cache2/entries; do
+            [ -d "$cd" ] && find "$cd" -type f -mtime +"$CACHE_MAX_DAYS" -atime +"$CACHE_MAX_DAYS" -delete 2>/dev/null || true
+        done
+        [ -d "$uh/.cache/nix" ] && \
+            find "$uh/.cache/nix" -type f -mtime +"$CACHE_MAX_DAYS" -atime +"$CACHE_MAX_DAYS" -delete 2>/dev/null || true
+        for td in "$uh/.cache/thumbnails" "$uh/.cache/fioren-fm"; do
+            [ -d "$td" ] && find "$td" -type f -mtime +"$THUMB_MAX_DAYS" -atime +"$THUMB_MAX_DAYS" -delete 2>/dev/null || true
+        done
+        after="$(du -sk "$uh/.cache" 2>/dev/null | awk '{print $1}')"
+        freed=$(( ${before:-0} - ${after:-0} ))
+        [ "$freed" -gt 0 ] && log_msg "CACHE" "($u) Freed ${freed} KiB from $uh/.cache"
+        if [ -d "$uh/Videos/Recordings" ]; then
+            rec_kb="$(du -sk "$uh/Videos/Recordings" 2>/dev/null | awk '{print $1}')"
+            if [ "${rec_kb:-0}" -gt $((REC_WARN_GB * 1024 * 1024)) ]; then
+                log_msg "DISK" "Note: $uh/Videos/Recordings is $((rec_kb / 1024 / 1024)) GiB (not auto-deleted)"
+            fi
+        fi
+    done
+}
+
+nix_busy() {
+    pgrep -x nix >/dev/null 2>&1 && return 0
+    pgrep -x nix-build >/dev/null 2>&1 && return 0
+    pgrep -x nix-env >/dev/null 2>&1 && return 0
+    pgrep -x nix-collect-garbage >/dev/null 2>&1 && return 0
+    pgrep -x nix-store >/dev/null 2>&1 && return 0
+    return 1
+}
+
+run_nix_gc() {
+    optimise="${1:-0}"
+    if nix_busy; then
+        log_msg "NIX" "Skipped GC (nix process active)"
+        return 0
+    fi
+    before="$(du -sk /nix/store 2>/dev/null | awk '{print $1}')"
+    ran=0
+    for u in $(target_users); do
+        uh="$(user_home "$u")"
+        [ -n "$uh" ] && [ -x "$uh/.nix-profile/bin/nix-collect-garbage" ] || continue
+        ran=1
+        out="$(su -s /bin/sh "$u" -c \
+            "HOME='$uh' PATH='$uh/.nix-profile/bin:/usr/bin:/bin' nix-collect-garbage --delete-older-than '$NIX_GC_AGE'" \
+            2>&1 | tail -n 2 | tr '\n' ' ')"
+        log_msg "NIX" "($u) GC ($NIX_GC_AGE): ${out:-done}"
+        if [ "$optimise" = "1" ] && [ -x "$uh/.nix-profile/bin/nix-store" ]; then
+            oout="$(su -s /bin/sh "$u" -c \
+                "HOME='$uh' PATH='$uh/.nix-profile/bin:/usr/bin:/bin' nix-store --optimise" \
+                2>&1 | tail -n 1 | tr '\n' ' ')"
+            log_msg "NIX" "($u) Optimise: ${oout:-done}"
+        fi
+    done
+    if [ "$ran" -eq 1 ]; then
+        after="$(du -sk /nix/store 2>/dev/null | awk '{print $1}')"
+        freed=$(( ${before:-0} - ${after:-0} ))
+        [ "$freed" -gt 0 ] && log_msg "NIX" "Freed $((freed / 1024)) MiB in /nix/store"
+    fi
+}
+
+run_fstrim() {
+    command -v fstrim >/dev/null 2>&1 || return 0
+    out="$(fstrim -v / 2>&1 | tr '\n' ' ')"
+    log_msg "TRIM" "$out"
+}
+
+acquire_lock() {
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        echo "$$" > "$LOCK_DIR/pid"
+        return 0
+    fi
+    if [ -r "$LOCK_DIR/pid" ]; then
+        lpid="$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")"
+        if [ -n "$lpid" ] && ! kill -0 "$lpid" 2>/dev/null; then
+            rm -rf "$LOCK_DIR"
+            mkdir "$LOCK_DIR" 2>/dev/null && { echo "$$" > "$LOCK_DIR/pid"; return 0; }
+        fi
+    fi
+    return 1
+}
+
+release_lock() {
+    rm -rf "$LOCK_DIR"
+}
+
+run_daily() {
+    force="${1:-0}"
+    acquire_lock || { [ "$force" = "1" ] && echo "fioren-keeper: maintenance already running"; return 0; }
+    trap 'release_lock' EXIT INT TERM
+    rotate_logs
+    clean_tmp
+    clean_user_cache
+    if [ "$force" = "1" ] || on_ac_or_enough_bat; then
+        run_nix_gc 0
+    else
+        log_msg "NIX" "Deferred GC (discharging below ${MIN_BAT_PCT}%)"
+    fi
+    date +%s > "$STATE_DIR/last-daily"
+    release_lock
+    trap - EXIT INT TERM
+}
+
+run_weekly() {
+    acquire_lock || return 0
+    trap 'release_lock' EXIT INT TERM
+    rotate_logs
+    clean_tmp
+    clean_user_cache
+    if on_ac_or_enough_bat; then
+        run_nix_gc 1
+        run_fstrim
+    else
+        log_msg "WEEKLY" "Deferred optimise/TRIM (discharging below ${MIN_BAT_PCT}%)"
+        date +%s > "$STATE_DIR/last-daily"
+        release_lock
+        trap - EXIT INT TERM
+        return 0
+    fi
+    root_u="$(df -h / | awk 'NR==2 {print $3"/"$2" ("$5")"}')"
+    nix_sz="$(du -sh /nix/store 2>/dev/null | awk '{print $1}')"
+    log_sz="$(du -sh /var/log 2>/dev/null | awk '{print $1}')"
+    mem_s="$(free -h | awk '/^Mem:/ {print $3"/"$2" avail="$7}')"
+    log_msg "HEALTH" "Weekly: /=${root_u} nix=${nix_sz:-?} logs=${log_sz:-?} mem=${mem_s} up=$(uptime -p 2>/dev/null || uptime)"
+    now_done="$(date +%s)"
+    echo "$now_done" > "$STATE_DIR/last-daily"
+    echo "$now_done" > "$STATE_DIR/last-weekly"
+    release_lock
+    trap - EXIT INT TERM
+}
+
+print_status() {
+    read_temps
+    gov="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo '?')"
+    epp="$(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo '?')"
+    boost="$(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || echo '?')"
+    prof="$(cat /sys/firmware/acpi/platform_profile 2>/dev/null || echo '?')"
+    guard="standby"; [ -e "$THERMAL_STATE" ] && guard="ACTIVE (cooling)"
+    eo="stopped"; pgrep -x earlyoom >/dev/null 2>&1 && eo="running"
+    kp="stopped"; pgrep -f '/usr/local/bin/fioren-keeper daemon' >/dev/null 2>&1 && kp="running"
+    ld="never"; [ -r "$STATE_DIR/last-daily" ] && ld="$(date -d "@$(cat "$STATE_DIR/last-daily")" '+%Y-%m-%d %H:%M' 2>/dev/null || cat "$STATE_DIR/last-daily")"
+    lw="never"; [ -r "$STATE_DIR/last-weekly" ] && lw="$(date -d "@$(cat "$STATE_DIR/last-weekly")" '+%Y-%m-%d %H:%M' 2>/dev/null || cat "$STATE_DIR/last-weekly")"
+    users_list="$(target_users | tr '\n' ' ')"
+    cache_info=""
+    for u in $users_list; do
+        uh="$(user_home "$u")"
+        [ -n "$uh" ] && [ -d "$uh/.cache" ] && \
+            cache_info="${cache_info}${u}=$(du -sh "$uh/.cache" 2>/dev/null | awk '{print $1}') "
+    done
+    echo "fioren-keeper : $kp | earlyoom: $eo | users: ${users_list:-none}"
+    echo "uptime        : $(uptime -p 2>/dev/null || uptime)"
+    echo "thermal       : CPU=${cpu_c}C GPU=${gpu_c}C | profile=$prof gov=$gov epp=$epp boost=$boost | guard=$guard"
+    echo "memory        : $(free -h | awk '/^Mem:/ {print "used="$3"/"$2" avail="$7}')"
+    echo "zram          : $(zramctl --noheadings -o NAME,ALGORITHM,DISKSIZE,DATA,COMPR 2>/dev/null | head -n 1 || echo 'none')"
+    echo "disk /        : $(df -h / | awk 'NR==2 {print $3"/"$2" ("$5") avail="$4}')"
+    echo "tmpfs /tmp    : $(df -h /tmp | awk 'NR==2 {print $3"/"$2" ("$5")"}')"
+    echo "sizes         : nix=$(du -sh /nix/store 2>/dev/null | awk '{print $1}') logs=$(du -sh /var/log 2>/dev/null | awk '{print $1}') cache=${cache_info:-none}"
+    echo "last daily    : $ld"
+    echo "last weekly   : $lw"
+}
+
+run_daemon() {
+    STOP=0
+    SLEEP_PID=""
+    trap 'STOP=1; [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null || true' INT TERM
+    log_msg "START" "fioren-keeper daemon started (users=$(target_users | tr '\n' ',') hot=${TEMP_HOT}C cool=${TEMP_COOL}C gc=$NIX_GC_AGE)"
+    last_mem_check=0
+    while [ "$STOP" -eq 0 ]; do
+        now="$(date +%s)"
+        check_thermal "$now"
+        if [ $((now - last_mem_check)) -ge "$MEM_CHECK_SEC" ]; then
+            last_mem_check="$now"
+            check_memory "$now"
+        fi
+        lw=0; [ -r "$STATE_DIR/last-weekly" ] && lw="$(cat "$STATE_DIR/last-weekly" 2>/dev/null || echo 0)"
+        elapsed_w=$((now - lw))
+        did_weekly=0
+        if [ "$lw" -eq 0 ] || [ "$elapsed_w" -lt 0 ] || [ "$elapsed_w" -ge "$WEEKLY_SEC" ]; then
+            run_weekly
+            did_weekly=1
+        fi
+        ld=0; [ -r "$STATE_DIR/last-daily" ] && ld="$(cat "$STATE_DIR/last-daily" 2>/dev/null || echo 0)"
+        elapsed_d=$((now - ld))
+        if [ "$did_weekly" -eq 0 ] && { [ "$ld" -eq 0 ] || [ "$elapsed_d" -lt 0 ] || [ "$elapsed_d" -ge "$DAILY_SEC" ]; }; then
+            run_daily 0
+        fi
+        sleep "$POLL_SEC" &
+        SLEEP_PID=$!
+        wait "$SLEEP_PID" 2>/dev/null || true
+        SLEEP_PID=""
+    done
+    [ -e "$THERMAL_STATE" ] && restore_cooling
+    release_lock
+    log_msg "STOP" "fioren-keeper daemon stopped cleanly"
+}
+
+case "${1:-status}" in
+    daemon) run_daemon ;;
+    status) print_status ;;
+    run)    run_daily 1; print_status ;;
+    gc)     run_nix_gc 1 ;;
+    trim)   run_fstrim ;;
+    logs)   tail -n 40 "$LOG_FILE" 2>/dev/null || echo "(no logs yet)" ;;
+    *)      echo "usage: fioren-keeper status|run|gc|trim|logs|daemon" >&2; exit 1 ;;
+esac
