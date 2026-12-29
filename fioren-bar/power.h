@@ -197,7 +197,7 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
         for (int i = 0; i < PWR_COUNT; i++) {
             double cx = px + i * (cw + gap);
             bool act = (i == g_pwr_sel);
-            rounded_rect(cr, cx, cy0, cw, ch, 7.5);
+            rounded_rect(cr, cx, cy0, cw, ch, 4.0);
             if (act) {
                 set_color(cr, with_alpha(acc, a));
                 cairo_fill(cr);
@@ -226,7 +226,7 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
         double cy0 = y + 30.0;
         double ch = 72.0;
 
-        rounded_rect(cr, px, cy0, iw, ch, 7.5);
+        rounded_rect(cr, px, cy0, iw, ch, 4.0);
         set_color(cr, with_alpha(acc, 0.62 * a));
         cairo_set_line_width(cr, 1.0);
         cairo_stroke(cr);
@@ -249,7 +249,7 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
         bool ok_act = !cancel_act;
 
         if (cancel_act) {
-            rounded_rect(cr, bx1, by, 66.0, bh, 5.5);
+            rounded_rect(cr, bx1, by, 66.0, bh, 2.0);
             set_color(cr, with_alpha(acc, a));
             cairo_fill(cr);
         }
@@ -259,7 +259,7 @@ static void draw_power_body(cairo_t *cr, double x, double y, double w, double h,
                        cancel_act ? with_alpha(on_acc, a) : with_alpha(g_pal.fg, 0.80 * a));
 
         if (ok_act) {
-            rounded_rect(cr, bx2, by, bw, bh, 5.5);
+            rounded_rect(cr, bx2, by, bw, bh, 2.0);
             set_color(cr, with_alpha(acc, a));
             cairo_fill(cr);
         }

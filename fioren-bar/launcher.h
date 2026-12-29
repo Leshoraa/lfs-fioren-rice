@@ -1416,7 +1416,7 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
 
     /* Left wallpaper crop pane */
     cairo_save(cr);
-    rounded_rect(cr, lx, ly, lw, lh, 7.0);
+    rounded_rect(cr, lx, ly, lw, lh, 4.0);
     cairo_clip(cr);
     if (g_ln_wp_surf) {
         int sw = cairo_image_surface_get_width(g_ln_wp_surf);
@@ -1441,7 +1441,7 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
     cairo_pattern_destroy(pat);
     cairo_restore(cr);
 
-    rounded_rect(cr, lx + 0.5, ly + 0.5, lw - 1.0, lh - 1.0, 7.0);
+    rounded_rect(cr, lx + 0.5, ly + 0.5, lw - 1.0, lh - 1.0, 4.0);
     cairo_set_source_rgba(cr, 1, 1, 1, 0.10 * a);
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
@@ -1457,7 +1457,7 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
             g_hits[g_nhits++] = (HitBox){ lx_c[ci], ly + 9.0, lw_c[ci], 18.5, lk_c[ci], 0 };
         bool act = (ci == 0 && m0) || (ci == 1 && !m0);
         if (act) {
-            rounded_rect(cr, lx_c[ci], ly + 9.0, lw_c[ci], 18.5, 3.0);
+            rounded_rect(cr, lx_c[ci], ly + 9.0, lw_c[ci], 18.5, 2.0);
             set_color(cr, with_alpha(g_pal.color0, 0.90 * a));
             cairo_fill_preserve(cr);
             set_color(cr, with_alpha(g_pal.fg, 0.28 * a));
@@ -1482,7 +1482,7 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
     /* Right pane: search field (opaque) + rows + hint footer */
     double rx = lx + lw + 12.0;
     double rw = w - (rx - x) - 12.0;
-    rounded_rect(cr, rx, ly, rw, 29.0, 6.0);
+    rounded_rect(cr, rx, ly, rw, 29.0, 2.0);
     cairo_set_source_rgba(cr, 0.028, 0.028, 0.032, a);
     cairo_fill_preserve(cr);
     cairo_set_source_rgba(cr, 1, 1, 1, 0.14 * a);
@@ -1521,7 +1521,7 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
     } else {
         /* Sliding selection pill animated via g_ln_sel_slot */
         double pill_y = ry0 + g_ln_sel_slot * 31.0;
-        rounded_rect(cr, rx, pill_y, rw, 29.0, 6.0);
+        rounded_rect(cr, rx, pill_y, rw, 29.0, 2.0);
         set_color(cr, with_alpha(g_pal.color12, a));
         cairo_fill(cr);
 

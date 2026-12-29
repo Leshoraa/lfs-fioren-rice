@@ -471,7 +471,7 @@ static void draw_walls_body(cairo_t *cr, double x, double y, double w, double h,
     double w_w[4] = { 44.0, 38.0, 48.0, 42.0 };
     for (int ci = 0; ci < 4; ci++) {
         if (ci == 2) {
-            rounded_rect(cr, w_x[ci], cy_top - 9.5, w_w[ci], 19.0, 3.0);
+            rounded_rect(cr, w_x[ci], cy_top - 9.5, w_w[ci], 19.0, 2.0);
             set_color(cr, with_alpha(g_pal.color12, a));
             cairo_fill(cr);
         }
@@ -526,7 +526,7 @@ static void draw_walls_body(cairo_t *cr, double x, double y, double w, double h,
             g_hits[g_nhits++] = (HitBox){ rx, ry, cw, ch, HIT_WP_CARD, i };
 
         cairo_save(cr);
-        rounded_rect(cr, rx, ry, cw, ch, 7.0);
+        rounded_rect(cr, rx, ry, cw, ch, 4.0);
         cairo_clip(cr);
         cairo_surface_t *ts = wp_item_surface(i);
         if (ts) {
@@ -545,7 +545,7 @@ static void draw_walls_body(cairo_t *cr, double x, double y, double w, double h,
         }
         cairo_restore(cr);
 
-        rounded_rect(cr, rx + 0.5, ry + 0.5, cw - 1.0, ch - 1.0, 7.0);
+        rounded_rect(cr, rx + 0.5, ry + 0.5, cw - 1.0, ch - 1.0, 4.0);
         if (focus > 0.55) {
             set_color(cr, with_alpha(g_pal.color12, (0.55 + 0.45 * focus) * a));
             cairo_set_line_width(cr, 1.8);

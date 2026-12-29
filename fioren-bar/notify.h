@@ -440,7 +440,7 @@ static void nt_render_osd(void) {
 
     double a = g_osd.alpha;
     double ins = g_cfg.border_w * 0.5;
-    rounded_rect(cr, ins, ins, bw - g_cfg.border_w, bh - g_cfg.border_w, 8.0);
+    rounded_rect(cr, ins, ins, bw - g_cfg.border_w, bh - g_cfg.border_w, 4.0);
     set_color(cr, with_alpha(g_pal.bg, a));
     cairo_fill_preserve(cr);
     if (g_cfg.border_w > 0.01) {
@@ -592,7 +592,7 @@ static void nt_render_toasts(void) {
         double y = t->y0;
         double h = card_h[i];
         double ins = g_cfg.border_w * 0.5;
-        rounded_rect(cr, ins, y + ins, tw - g_cfg.border_w, h - g_cfg.border_w, 8.0);
+        rounded_rect(cr, ins, y + ins, tw - g_cfg.border_w, h - g_cfg.border_w, 4.0);
         set_color(cr, with_alpha(g_pal.bg, a));
         cairo_fill_preserve(cr);
         if (g_cfg.border_w > 0.01) {

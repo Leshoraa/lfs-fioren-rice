@@ -618,7 +618,7 @@ static void cc_draw_tile(cairo_t *cr, double x, double y, double w, double h,
                          bool active, double a, HitKind hk, int arg) {
     if (g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ x, y, w, h, hk, arg };
-    rounded_rect(cr, x, y, w, h, 6.5);
+    rounded_rect(cr, x, y, w, h, 4.0);
     if (active) {
         set_color(cr, with_alpha(g_pal.color12, a));
         cairo_fill(cr);
@@ -650,7 +650,7 @@ static void cc_draw_split_pill(cairo_t *cr, double x, double y, double w, double
     if (pill_a <= 0.01) return;
 
     cairo_save(cr);
-    rounded_rect(cr, x, y, w, h, 6.5);
+    rounded_rect(cr, x, y, w, h, 4.0);
     if (active) {
         set_color(cr, with_alpha(g_pal.color12, pill_a));
         cairo_fill_preserve(cr);
@@ -901,7 +901,7 @@ static double cc_draw_notif_card(cairo_t *cr, double x, double y, double w,
         return h;
 
     if (stack_extra >= 2) {
-        rounded_rect(cr, x + 10.0, y + 7.0, w - 20.0, h, 6.0);
+        rounded_rect(cr, x + 10.0, y + 7.0, w - 20.0, h, 4.0);
         set_color(cr, with_alpha(g_pal.bg, a));
         cairo_fill_preserve(cr);
         set_color(cr, with_alpha(g_pal.fg, 0.08 * a));
@@ -909,7 +909,7 @@ static double cc_draw_notif_card(cairo_t *cr, double x, double y, double w,
         cairo_stroke(cr);
     }
     if (stack_extra >= 1) {
-        rounded_rect(cr, x + 5.0, y + 3.5, w - 10.0, h, 6.0);
+        rounded_rect(cr, x + 5.0, y + 3.5, w - 10.0, h, 4.0);
         set_color(cr, with_alpha(g_pal.bg, a));
         cairo_fill_preserve(cr);
         set_color(cr, with_alpha(g_pal.fg, 0.11 * a));
@@ -917,7 +917,7 @@ static double cc_draw_notif_card(cairo_t *cr, double x, double y, double w,
         cairo_stroke(cr);
     }
 
-    rounded_rect(cr, x, y, w, h, 6.0);
+    rounded_rect(cr, x, y, w, h, 4.0);
     set_color(cr, with_alpha(g_pal.bg, a));
     cairo_fill_preserve(cr);
     set_color(cr, with_alpha(crit ? g_pal.color12 : g_pal.fg, (crit ? 0.52 : 0.13) * a));
@@ -1024,7 +1024,7 @@ static double cc_draw_subrow(cairo_t *cr, double x, double y, double w,
     if (vis_hit && can_exp && g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ x + w - 37.0, y + 2.0, 18.0, 18.0, HIT_CC_NT_BODY_TOGGLE, (int)it->id };
 
-    rounded_rect(cr, x, y, w, h, 5.5);
+    rounded_rect(cr, x, y, w, h, 4.0);
     set_color(cr, with_alpha(g_pal.bg, a));
     cairo_fill_preserve(cr);
     set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
@@ -1078,7 +1078,7 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
 
     if (g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ lx + lw - 26.0, y + 11.0, 26.0, 16.5, HIT_CC_MODE3D, 0 };
-    rounded_rect(cr, lx + lw - 26.0, y + 11.0, 26.0, 16.5, 4.0);
+    rounded_rect(cr, lx + lw - 26.0, y + 11.0, 26.0, 16.5, 2.0);
     set_color(cr, with_alpha(g_cc_3d_mode ? g_pal.color12 : g_pal.fg, (g_cc_3d_mode ? 1.0 : 0.16) * a));
     cairo_fill(cr);
     draw_ln_text_c(cr, g_cc_3d_mode ? "3D" : "2D", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
@@ -1111,7 +1111,7 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
 
     /* Power profile selector (outline-only container) */
     double py = y + 144.0, ph = 30.0;
-    rounded_rect(cr, lx, py, lw, ph, 6.0);
+    rounded_rect(cr, lx, py, lw, ph, 4.0);
     set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
     cairo_set_line_width(cr, 0.85);
     cairo_stroke(cr);
@@ -1125,7 +1125,7 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
         if (g_nhits < MAX_HITS)
             g_hits[g_nhits++] = (HitBox){ sx, py + 2.0, sw, ph - 4.0, HIT_CC_PROFILE, i };
         if (act) {
-            rounded_rect(cr, sx, py + 3.0, sw, ph - 6.0, 4.2);
+            rounded_rect(cr, sx, py + 3.0, sw, ph - 6.0, 2.0);
             set_color(cr, with_alpha(g_pal.color12, a));
             cairo_fill(cr);
         }
@@ -1148,7 +1148,7 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
     g_cc_slider_x = sl_ix;
     g_cc_slider_w = sl_iw;
 
-    rounded_rect(cr, lx, sl_y, lw, sl_h, 6.0);
+    rounded_rect(cr, lx, sl_y, lw, sl_h, 4.0);
     set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
     cairo_set_line_width(cr, 0.85);
     cairo_stroke(cr);
@@ -1337,13 +1337,13 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
     }
 
     /* Taller Media card at bottom of Notifications column (aligned with left Sliders card) */
-    rounded_rect(cr, nx, my, nw, mh, 6.0);
+    rounded_rect(cr, nx, my, nw, mh, 4.0);
     set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
     cairo_set_line_width(cr, 0.85);
     cairo_stroke(cr);
 
     double art_sz = 44.0;
-    rounded_rect(cr, nx + 9.0, my + 9.0, art_sz, art_sz, 5.0);
+    rounded_rect(cr, nx + 9.0, my + 9.0, art_sz, art_sz, 2.0);
     set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
     cairo_set_line_width(cr, 0.75);
     cairo_stroke(cr);

@@ -1149,7 +1149,7 @@ static void clip_draw_chip(cairo_t *cr, double x, double y, double w, double h,
     if (hk != HIT_NONE && g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ x, y, w, h, hk, arg };
     if (active) {
-        rounded_rect(cr, x, y, w, h, 3.0);
+        rounded_rect(cr, x, y, w, h, 2.0);
         set_color(cr, with_alpha(accent ? g_pal.color12 : g_pal.fg, (accent ? 1.0 : 0.18) * a));
         cairo_fill(cr);
         draw_ln_text_c(cr, label, g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL, 8.6,
@@ -1179,7 +1179,7 @@ static void clip_draw_btn(cairo_t *cr, double x, double y, double w, double h,
                           const char *ico, const char *label, bool primary, double a, HitKind hk, int arg) {
     if (hk != HIT_NONE && g_nhits < MAX_HITS)
         g_hits[g_nhits++] = (HitBox){ x, y, w, h, hk, arg };
-    rounded_rect(cr, x, y, w, h, 4.5);
+    rounded_rect(cr, x, y, w, h, 2.0);
     if (primary) {
         set_color(cr, with_alpha(g_pal.color12, a));
         cairo_fill(cr);
@@ -1239,7 +1239,7 @@ static void draw_clip_preview_body(cairo_t *cr, double x, double y, double w, do
                 double dw = iw * sc, dh = ih * sc;
                 double dx = fx + (fw - dw) * 0.5, dy = fy + (fh - dh) * 0.5;
                 cairo_save(cr);
-                rounded_rect(cr, fx, fy, fw, fh, 7.0);
+                rounded_rect(cr, fx, fy, fw, fh, 4.0);
                 cairo_clip(cr);
                 cairo_translate(cr, dx, dy);
                 cairo_scale(cr, dw / (double)sw, dh / (double)sh);
@@ -1253,12 +1253,12 @@ static void draw_clip_preview_body(cairo_t *cr, double x, double y, double w, do
                            PANGO_STYLE_NORMAL, 9.0, fx + fw * 0.5, fy + fh * 0.5, with_alpha(g_pal.fg, 0.45 * a));
         }
     } else {
-        rounded_rect(cr, fx, fy, fw, fh, 7.0);
+        rounded_rect(cr, fx, fy, fw, fh, 4.0);
         cairo_set_source_rgba(cr, 0.032, 0.032, 0.036, a);
         cairo_fill(cr);
         if (g_clip_pv_text) {
             cairo_save(cr);
-            rounded_rect(cr, fx + 1.0, fy + 1.0, fw - 2.0, fh - 2.0, 6.0);
+            rounded_rect(cr, fx + 1.0, fy + 1.0, fw - 2.0, fh - 2.0, 3.0);
             cairo_clip(cr);
             const char *p = g_clip_pv_text;
             for (int skip = 0; skip < g_clip_pv_scroll && *p; skip++) {
@@ -1283,7 +1283,7 @@ static void draw_clip_preview_body(cairo_t *cr, double x, double y, double w, do
         }
     }
 
-    rounded_rect(cr, fx + 0.5, fy + 0.5, fw - 1.0, fh - 1.0, 7.0);
+    rounded_rect(cr, fx + 0.5, fy + 0.5, fw - 1.0, fh - 1.0, 4.0);
     set_color(cr, with_alpha(g_pal.fg, 0.14 * a));
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
@@ -1299,7 +1299,7 @@ static void draw_clip_preview_body(cairo_t *cr, double x, double y, double w, do
     int mw = 0;
     PangoLayout *lm = make_layout_styled(cr, meta, g_cfg.font_main, PANGO_WEIGHT_MEDIUM,
                                          PANGO_STYLE_NORMAL, 7.2, &mw, NULL);
-    rounded_rect(cr, fx + 12.0, fy + fh - 28.0, mw + 18.0, 19.0, 4.5);
+    rounded_rect(cr, fx + 12.0, fy + fh - 28.0, mw + 18.0, 19.0, 2.0);
     cairo_set_source_rgba(cr, 0.04, 0.04, 0.05, 0.84 * a);
     cairo_fill(cr);
     draw_layout_left_vcenter(cr, lm, fx + 21.0, fy + fh - 18.5, with_alpha(g_pal.fg, 0.88 * a));
@@ -1339,7 +1339,7 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
     clip_draw_chip(cr, x + 150.0, y + 9.5, 40.0, 19.0, "Clip",  true,  true,  a, HIT_LN_CLIP, 0);
 
     /* Search field */
-    rounded_rect(cr, x + 200.0, y + 9.0, 236.0, 20.0, 5.0);
+    rounded_rect(cr, x + 200.0, y + 9.0, 236.0, 20.0, 2.0);
     cairo_set_source_rgba(cr, 0.025, 0.025, 0.028, a);
     cairo_fill_preserve(cr);
     set_color(cr, with_alpha(g_pal.fg, 0.16 * a));
@@ -1402,11 +1402,11 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
             clip_fmt_age(m.ts, age, sizeof(age));
 
             if (m.kind == CLIP_IMAGE) {
-                clip_draw_checker(cr, cx, cy, CLIP_CARD_W, CLIP_CARD_H, 7.0);
+                clip_draw_checker(cr, cx, cy, CLIP_CARD_W, CLIP_CARD_H, 4.0);
                 cairo_surface_t *ts = clip_item_surface(idx);
                 if (ts) {
                     cairo_save(cr);
-                    rounded_rect(cr, cx, cy, CLIP_CARD_W, CLIP_CARD_H, 7.0);
+                    rounded_rect(cr, cx, cy, CLIP_CARD_W, CLIP_CARD_H, 4.0);
                     cairo_clip(cr);
                     cairo_translate(cr, cx, cy);
                     cairo_scale(cr, CLIP_CARD_W / (double)CLIP_THUMB_W, CLIP_CARD_H / (double)CLIP_THUMB_H);
@@ -1419,7 +1419,7 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
                                    16.0, cx + CLIP_CARD_W * 0.5, cy + CLIP_CARD_H * 0.5, with_alpha(g_pal.fg, 0.25 * a));
                 }
                 snprintf(cap, sizeof(cap), "%ux%u  \u00b7  %s  \u00b7  %s", m.img_w, m.img_h, m.tag, sz);
-                rounded_rect(cr, cx + 7.0, cy + CLIP_CARD_H - 24.0, CLIP_CARD_W - 14.0, 17.0, 4.0);
+                rounded_rect(cr, cx + 7.0, cy + CLIP_CARD_H - 24.0, CLIP_CARD_W - 14.0, 17.0, 2.0);
                 cairo_set_source_rgba(cr, 0.04, 0.04, 0.05, (sel ? 0.85 : 0.78) * a);
                 cairo_fill(cr);
                 draw_ln_text_l(cr, cap, g_cfg.font_main, sel ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL,
@@ -1427,7 +1427,7 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
                 draw_ln_text_r(cr, age, g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
                                6.8, cx + CLIP_CARD_W - 13.0, cy + CLIP_CARD_H - 15.5, with_alpha(g_pal.fg, 0.58 * a));
                 if (m.pinned) {
-                    rounded_rect(cr, cx + 7.0, cy + 7.0, 48.0, 17.0, 4.5);
+                    rounded_rect(cr, cx + 7.0, cy + 7.0, 48.0, 17.0, 2.0);
                     cairo_set_source_rgba(cr, 0.04, 0.04, 0.05, 0.86 * a);
                     cairo_fill(cr);
                     draw_ln_text_l(cr, "\uf08d", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
@@ -1437,7 +1437,7 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
                     if (g_nhits < MAX_HITS)
                         g_hits[g_nhits++] = (HitBox){ cx + 7.0, cy + 7.0, 48.0, 17.0, HIT_CLIP_PIN, idx };
                 } else if (sel) {
-                    rounded_rect(cr, cx + 7.0, cy + 7.0, 20.0, 17.0, 4.5);
+                    rounded_rect(cr, cx + 7.0, cy + 7.0, 20.0, 17.0, 2.0);
                     cairo_set_source_rgba(cr, 0.04, 0.04, 0.05, 0.84 * a);
                     cairo_fill(cr);
                     draw_ln_text_c(cr, "\uf08d", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
@@ -1446,7 +1446,7 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
                         g_hits[g_nhits++] = (HitBox){ cx + 7.0, cy + 7.0, 20.0, 17.0, HIT_CLIP_PIN, idx };
                 }
                 if (sel) {
-                    rounded_rect(cr, cx + CLIP_CARD_W - 25.0, cy + 7.0, 18.0, 17.0, 4.5);
+                    rounded_rect(cr, cx + CLIP_CARD_W - 25.0, cy + 7.0, 18.0, 17.0, 2.0);
                     cairo_set_source_rgba(cr, 0.04, 0.04, 0.05, 0.84 * a);
                     cairo_fill(cr);
                     draw_ln_text_c(cr, "\uf00d", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
@@ -1455,7 +1455,7 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
                         g_hits[g_nhits++] = (HitBox){ cx + CLIP_CARD_W - 25.0, cy + 7.0, 18.0, 17.0, HIT_CLIP_DEL, idx };
                 }
             } else {
-                rounded_rect(cr, cx, cy, CLIP_CARD_W, CLIP_CARD_H, 7.0);
+                rounded_rect(cr, cx, cy, CLIP_CARD_W, CLIP_CARD_H, 4.0);
                 cairo_set_source_rgba(cr, 0.055, 0.055, 0.062, a);
                 cairo_fill(cr);
                 if (m.pinned) {
@@ -1516,7 +1516,7 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
             if (g_nhits < MAX_HITS)
                 g_hits[g_nhits++] = (HitBox){ cx, cy, CLIP_CARD_W, CLIP_CARD_H, HIT_CLIP_CARD, fi };
 
-            rounded_rect(cr, cx + 0.8, cy + 0.8, CLIP_CARD_W - 1.6, CLIP_CARD_H - 1.6, 7.0);
+            rounded_rect(cr, cx + 0.8, cy + 0.8, CLIP_CARD_W - 1.6, CLIP_CARD_H - 1.6, 4.0);
             if (sel) {
                 set_color(cr, with_alpha(g_pal.color12, a));
                 cairo_set_line_width(cr, 1.8);
@@ -1530,7 +1530,7 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
 
     /* Bottom peek bar */
     double py = gy0 + CLIP_ROWS * CLIP_CARD_H + (CLIP_ROWS - 1) * CLIP_CARD_GAP + 11.0;
-    rounded_rect(cr, x + 14.0, py, w - 28.0, 28.0, 5.5);
+    rounded_rect(cr, x + 14.0, py, w - 28.0, 28.0, 2.0);
     cairo_set_source_rgba(cr, 0.032, 0.032, 0.036, a);
     cairo_fill_preserve(cr);
     set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
