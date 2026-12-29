@@ -1,5 +1,12 @@
 # System-wide underterm settings (loaded via UNDERTERM_CONFIG).
-# Edits reload live in open windows. Exact 1.2x native sizing for 1920x1200 @ scale=1.0.
+# Edits reload live in open windows. Colors sync from UNDERTERM_COLORS.
 font = JetBrainsMono Nerd Font:size=10.8:antialias=true:autohint=true
 padding-x = 14
 padding-y = 7
+cursor-shape = bar
+cursor-thickness = 2
+blink-time = 0
+wheel-lines = 3
+scroll-bar = false
+copy-notice = true
+link-open = true

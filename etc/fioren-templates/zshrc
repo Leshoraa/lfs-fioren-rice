@@ -1,0 +1,187 @@
+# ~/.zshrc — Ultra-light, zero-framework Zsh config for underterm & LFS
+[[ -o interactive ]] || return
+
+# Ensure Nix-built ncurses/zsh finds host terminfo (e.g. underterm-256color)
+for _ti in /usr/share/terminfo "$HOME/.nix-profile/share/terminfo"; do
+    if [ -d "$_ti" ]; then
+        case ":${TERMINFO_DIRS:-}:" in
+            *":$_ti:"*) ;;
+            *) export TERMINFO_DIRS="$_ti${TERMINFO_DIRS:+:$TERMINFO_DIRS}" ;;
+        esac
+    fi
+done
+unset _ti
+export TERM="${TERM:-xterm-256color}"
+zmodload zsh/terminfo 2>/dev/null
+if [[ -z "${terminfo[cub1]:-}" && "$TERM" != "xterm-256color" && "$TERM" != "linux" ]]; then
+    export TERM="xterm-256color"
+fi
+
+# Clean startup (suppress reverse-video '%' partial-line marker)
+PROMPT_EOL_MARK=''
+
+export NO_AT_BRIDGE=1
+export GTK_A11Y=none
+export GTK_THEME=Adwaita:dark
+export GSETTINGS_BACKEND=keyfile
+export MALLOC_ARENA_MAX=2
+export MALLOC_MMAP_THRESHOLD_=131072
+export BROWSER="${BROWSER:-firefox}"
+export UNDERTERM_CONFIG="${UNDERTERM_CONFIG:-$HOME/.config/underterm/config}"
+
+# Keep user & Nix binaries first in PATH
+for _p in "$HOME/.local/bin" "$HOME/.nix-profile/bin" /usr/local/bin /usr/local/sbin; do
+    case ":$PATH:" in
+        *":$_p:"*) ;;
+        *) [ -d "$_p" ] && export PATH="$_p:$PATH" ;;
+    esac
+done
+unset _p
+
+# History: large, shared across open terminals, deduplicated, secret-safe
+HISTFILE="$HOME/.zsh_history"
+HISTSIZE=20000
+SAVEHIST=20000
+setopt EXTENDED_HISTORY SHARE_HISTORY APPEND_HISTORY INC_APPEND_HISTORY
+setopt HIST_EXPIRE_DUPS_FIRST HIST_IGNORE_DUPS HIST_IGNORE_ALL_DUPS
+setopt HIST_FIND_NO_DUPS HIST_IGNORE_SPACE HIST_SAVE_NO_DUPS
+setopt HIST_REDUCE_BLANKS HIST_VERIFY
+
+# Ergonomics
+setopt AUTO_CD INTERACTIVE_COMMENTS NO_BEEP EXTENDED_GLOB
+
+# Cached completion (rebuilds dump once per 24h for instant startup)
+autoload -Uz compinit
+_zcomp="${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompdump"
+mkdir -p "${_zcomp:h}"
+if [[ -f "$_zcomp" && -n "$_zcomp"(#qN.mh-24) ]]; then
+    compinit -C -d "$_zcomp"
+else
+    compinit -d "$_zcomp"
+fi
+unset _zcomp
+
+zstyle ':completion:*' menu select
+zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}' 'r:|[._-]=* r:|=*'
+zstyle ':completion:*' special-dirs true
+zstyle ':completion:*' group-name ''
+zstyle ':completion:*:descriptions' format '%F{8}-- %d --%f'
+if command -v dircolors >/dev/null 2>&1; then
+    eval "$(dircolors -b)"
+    zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}"
+fi
+
+# Editing & history prefix keybinds
+bindkey -e
+autoload -Uz up-line-or-beginning-search down-line-or-beginning-search
+zle -N up-line-or-beginning-search
+zle -N down-line-or-beginning-search
+bindkey '^[[A' up-line-or-beginning-search
+bindkey '^[OA' up-line-or-beginning-search
+bindkey '^[[B' down-line-or-beginning-search
+bindkey '^[OB' down-line-or-beginning-search
+bindkey '^[[H' beginning-of-line
+bindkey '^[OH' beginning-of-line
+bindkey '^[[F' end-of-line
+bindkey '^[OF' end-of-line
+bindkey '^[[3~' delete-char
+bindkey '^[[1;5C' forward-word
+bindkey '^[[1;5D' backward-word
+bindkey '^H' backward-kill-word
+bindkey '^[[3;5~' kill-word
+
+# Ctrl+Z toggles suspended job back to foreground
+_fancy_ctrl_z() {
+    if [[ $#BUFFER -eq 0 ]]; then
+        BUFFER="fg"
+        zle accept-line -w
+    else
+        zle push-input -w
+        zle clear-screen -w
+    fi
+}
+zle -N _fancy_ctrl_z
+bindkey '^Z' _fancy_ctrl_z
+
+# Alt+S prepends privilege escalator (doas/sudo) to current or last command
+_prepend_priv() {
+    local priv="doas"
+    command -v doas >/dev/null 2>&1 || priv="sudo"
+    [[ -z "$BUFFER" ]] && zle up-history
+    [[ "$BUFFER" != "$priv "* ]] && BUFFER="$priv $BUFFER"
+    CURSOR=$#BUFFER
+}
+zle -N _prepend_priv
+bindkey '^[s' _prepend_priv
+
+# Starship prompt with transient prompt (from /etc/profile.d/starship.sh)
+if [ -r /etc/profile.d/starship.sh ] && [ "${TERM:-}" != "linux" ] && command -v starship >/dev/null 2>&1; then
+    . /etc/profile.d/starship.sh
+else
+    PROMPT='%F{12}%n%f@%F{8}%m%f %F{15}%~%f %# '
+fi
+
+# Fuzzy search: Ctrl+R history, Ctrl+T files, Alt+C cd
+if command -v fzf >/dev/null 2>&1; then
+    export FZF_DEFAULT_OPTS="--height=45% --layout=reverse --border=sharp --info=inline --prompt='> ' --pointer='>' --marker='*' --color=bg+:#18181b,fg:7,fg+:15,hl:12,hl+:15,info:8,pointer:12,prompt:12,marker:10,spinner:8,border:8"
+    export FZF_CTRL_R_OPTS="--sort --exact --prompt='hist> ' --bind='ctrl-y:execute-silent(printf %s {2..} | wl-copy 2>/dev/null)+abort'"
+    eval "$(fzf --zsh)"
+fi
+
+# Smart directory jumping: z <partial>
+if command -v zoxide >/dev/null 2>&1; then
+    eval "$(zoxide init zsh)"
+fi
+
+# Inline ghost-text history hints (Right / Ctrl+F / End accepts; Ctrl+Right accepts word)
+for _as in \
+    "$HOME/.nix-profile/share/zsh-autosuggestions/zsh-autosuggestions.zsh" \
+    /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh; do
+    if [ -r "$_as" ]; then
+        ZSH_AUTOSUGGEST_STRATEGY=(history completion)
+        ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=8'
+        ZSH_AUTOSUGGEST_USE_ASYNC=1
+        ZSH_AUTOSUGGEST_BUFFER_MAX_SIZE=20
+        source "$_as"
+        bindkey '^[[1;5C' forward-word
+        bindkey '^[f' forward-word
+        break
+    fi
+done
+unset _as
+
+# Lightweight aliases & helpers
+alias ls='ls --color=auto'
+alias ll='ls -lah --color=auto'
+alias la='ls -A --color=auto'
+alias grep='grep --color=auto'
+alias diff='diff --color=auto'
+alias ..='cd ..'
+alias ...='cd ../..'
+alias ....='cd ../../../'
+alias ram='free -h && ps -eo rss,comm --sort=-rss | head -n 15'
+alias keep='fioren-keeper status'
+alias hist='fc -il -30'
+alias reload='source "$HOME/.zshrc"'
+mkcd() { mkdir -p -- "$1" && cd -- "$1"; }
+
+# Live command highlighting (MUST be sourced last)
+for _sh in \
+    "$HOME/.nix-profile/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh" \
+    /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh; do
+    if [ -r "$_sh" ]; then
+        source "$_sh"
+        ZSH_HIGHLIGHT_STYLES[command]='fg=12'
+        ZSH_HIGHLIGHT_STYLES[precommand]='fg=14,underline'
+        ZSH_HIGHLIGHT_STYLES[builtin]='fg=15,bold'
+        ZSH_HIGHLIGHT_STYLES[alias]='fg=15,bold'
+        ZSH_HIGHLIGHT_STYLES[function]='fg=15'
+        ZSH_HIGHLIGHT_STYLES[unknown-token]='fg=9'
+        ZSH_HIGHLIGHT_STYLES[single-quoted-argument]='fg=10'
+        ZSH_HIGHLIGHT_STYLES[double-quoted-argument]='fg=10'
+        ZSH_HIGHLIGHT_STYLES[path]='underline'
+        ZSH_HIGHLIGHT_STYLES[comment]='fg=8'
+        break
+    fi
+done
+unset _sh

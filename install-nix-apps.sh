@@ -25,7 +25,7 @@ done
 
 command -v nix >/dev/null 2>&1 || { echo "ERROR: nix not found in PATH" >&2; exit 1; }
 
-PKGS="nixpkgs#pipewire nixpkgs#wireplumber nixpkgs#grim nixpkgs#slurp nixpkgs#wl-clipboard nixpkgs#ffmpeg-headless nixpkgs#wf-recorder nixpkgs#gpu-screen-recorder nixpkgs#nvme-cli nixpkgs#git nixpkgs#gh nixpkgs#btop"
+PKGS="nixpkgs#pipewire nixpkgs#wireplumber nixpkgs#grim nixpkgs#slurp nixpkgs#wl-clipboard nixpkgs#ffmpeg-headless nixpkgs#wf-recorder nixpkgs#gpu-screen-recorder nixpkgs#nvme-cli nixpkgs#git nixpkgs#gh nixpkgs#btop nixpkgs#zsh nixpkgs#zsh-autosuggestions nixpkgs#zsh-syntax-highlighting nixpkgs#fzf nixpkgs#zoxide"
 if [ "$CORE_ONLY" -eq 0 ]; then
     PKGS="$PKGS nixpkgs#mesa nixpkgs#firefox nixpkgs#vscodium nixpkgs#antigravity-ide"
 fi
@@ -42,6 +42,18 @@ mkdir -p "$HOME/.config/btop" "$HOME/.config/VSCodium/User" "$HOME/.config/Antig
 
 if [ -f "$TPL/btop.conf" ] && [ ! -e "$HOME/.config/btop/btop.conf" ]; then
     cp "$TPL/btop.conf" "$HOME/.config/btop/btop.conf"
+fi
+if [ -f "$TPL/fastfetch/config.jsonc" ] && [ ! -e "$HOME/.config/fastfetch/config.jsonc" ]; then
+    mkdir -p "$HOME/.config/fastfetch"
+    cp "$TPL/fastfetch/config.jsonc" "$HOME/.config/fastfetch/config.jsonc"
+fi
+if [ -f "$TPL/zshrc" ] && [ ! -e "$HOME/.zshrc" ]; then
+    cp "$TPL/zshrc" "$HOME/.zshrc"
+fi
+mkdir -p "$HOME/.config/underterm"
+if [ ! -e "$HOME/.config/underterm/config" ] && [ -f /etc/underterm/config ]; then
+    cp /etc/underterm/config "$HOME/.config/underterm/config"
+    [ -x "$HOME/.nix-profile/bin/zsh" ] && printf 'shell = %s\n' "$HOME/.nix-profile/bin/zsh" >> "$HOME/.config/underterm/config"
 fi
 if [ -f "$TPL/vscodium-settings.json" ] && [ ! -e "$HOME/.config/VSCodium/User/settings.json" ]; then
     cp "$TPL/vscodium-settings.json" "$HOME/.config/VSCodium/User/settings.json"

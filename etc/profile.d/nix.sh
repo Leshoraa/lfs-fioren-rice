@@ -18,9 +18,13 @@ if [ -d "$HOME/.nix-profile/share" ]; then
     esac
 fi
 
-if [ -d "$HOME/.nix-profile/share/terminfo" ]; then
-    case ":${TERMINFO_DIRS:-/usr/share/terminfo}:" in
-        *":$HOME/.nix-profile/share/terminfo:"*) ;;
-        *) export TERMINFO_DIRS="$HOME/.nix-profile/share/terminfo:${TERMINFO_DIRS:-/usr/share/terminfo}" ;;
-    esac
-fi
+# Ensure Nix-built ncurses tools can see host terminfo (e.g. underterm-256color)
+for _ti in /usr/share/terminfo "$HOME/.nix-profile/share/terminfo"; do
+    if [ -d "$_ti" ]; then
+        case ":${TERMINFO_DIRS:-}:" in
+            *":$_ti:"*) ;;
+            *) export TERMINFO_DIRS="$_ti${TERMINFO_DIRS:+:$TERMINFO_DIRS}" ;;
+        esac
+    fi
+done
+unset _ti
