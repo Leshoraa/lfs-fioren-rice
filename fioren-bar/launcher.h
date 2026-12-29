@@ -39,6 +39,7 @@ static double g_ln_anim_dur = 0.15;
 static double g_ln_anim_from = 0.0;
 static double g_ln_anim_to = 0.0;
 static bool g_ln_animating = false;
+static bool g_ln_anim_first_frame = false;
 static AnimScalar g_ln_w_anim = {0};
 static AnimScalar g_ln_h_anim = {0};
 static AnimScalar g_ln_content_a = { .cur = 1.0, .from = 1.0, .to = 1.0, .anim = false };
@@ -905,12 +906,14 @@ static void ln_open(void) {
     }
     if (g_ln_prog <= 0.001) {
         g_ln_open_from_dock = nt_dock_take_open_state(&g_ln_open_start_w, &g_ln_open_start_h);
+        g_ln_prog = 0.002;
     }
     g_ln_anim_from = g_ln_prog;
     g_ln_anim_to = 1.0;
     g_ln_anim_dur = g_cfg.ln_anim_open;
     g_ln_anim_t0 = ln_now_sec();
     g_ln_animating = true;
+    g_ln_anim_first_frame = true;
     double tw = ln_mode_w(g_ln_mode), th = ln_mode_h(g_ln_mode);
     g_ln_w_anim.cur = g_ln_w_anim.from = g_ln_w_anim.to = tw;
     g_ln_w_anim.anim = false;
@@ -930,9 +933,10 @@ static void ln_close(void) {
     g_ln_sel_anim = false;
     g_ln_anim_from = g_ln_prog;
     g_ln_anim_to = 0.0;
-    g_ln_anim_dur = g_cfg.ln_anim_close;
+    g_ln_anim_dur = g_cfg.ln_anim_close > 0.22 ? g_cfg.ln_anim_close : 0.22;
     g_ln_anim_t0 = ln_now_sec();
     g_ln_animating = true;
+    g_ln_anim_first_frame = true;
     ln_set_kbd_interactivity(false);
     g_dirty = true;
 }
@@ -980,28 +984,34 @@ static void ln_open_power(void) {
 
 static void ln_tick_anim(void) {
     if (g_ln_animating) {
-        double elapsed = ln_now_sec() - g_ln_anim_t0;
-        double p = elapsed / (g_ln_anim_dur > 0.001 ? g_ln_anim_dur : 0.12);
-        if (p >= 1.0) {
-            g_ln_prog = g_ln_anim_to;
-            g_ln_animating = false;
-            if (g_ln_open && g_ln_prog >= 0.999) {
-                g_ln_open_from_dock = false;
-                nt_dock_reset_all();
-            } else if (!g_ln_open && g_ln_prog <= 0.001) {
-                g_ln_prog = 0.0;
-                g_ln_open_from_dock = false;
-                nt_dock_reset_all();
-                ln_free_entries();
-                wp_free_all();
-                clip_free_surfaces();
-            }
-        } else if (p <= 0.0) {
+        if (g_ln_anim_first_frame) {
             g_ln_prog = g_ln_anim_from;
+            g_dirty = true;
         } else {
-            g_ln_prog = g_ln_anim_from + (g_ln_anim_to - g_ln_anim_from) * ease_out_cubic(p);
+            double elapsed = ln_now_sec() - g_ln_anim_t0;
+            double p = elapsed / (g_ln_anim_dur > 0.001 ? g_ln_anim_dur : 0.12);
+            if (p >= 1.0) {
+                g_ln_prog = g_ln_anim_to;
+                g_ln_animating = false;
+                if (g_ln_open && g_ln_prog >= 0.999) {
+                    g_ln_open_from_dock = false;
+                    nt_dock_reset_all();
+                } else if (!g_ln_open && g_ln_prog <= 0.001) {
+                    g_ln_prog = 0.0;
+                    g_ln_open_from_dock = false;
+                    nt_dock_reset_all();
+                    ln_free_entries();
+                    wp_free_all();
+                    clip_free_surfaces();
+                }
+            } else if (p <= 0.0) {
+                g_ln_prog = g_ln_anim_from;
+            } else {
+                double e = g_ln_open ? ease_out_cubic(p) : ease_in_out_quad(p);
+                g_ln_prog = g_ln_anim_from + (g_ln_anim_to - g_ln_anim_from) * e;
+            }
+            g_dirty = true;
         }
-        g_dirty = true;
     }
     if (g_ln_sel_anim) {
         double p = (ln_now_sec() - g_ln_sel_t0) / g_cfg.ln_sel_anim;

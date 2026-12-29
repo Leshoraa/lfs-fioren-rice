@@ -168,7 +168,7 @@ static void cc_tick_notif_anims(double now) {
             g_cc_grp_anim = false;
             if (!g_cc_expanded_app[0]) g_cc_grp_shown[0] = 0;
         } else if (t > 0.0) {
-            g_cc_grp_prog = g_cc_grp_from + (target - g_cc_grp_from) * ease_out_cubic(t);
+            g_cc_grp_prog = g_cc_grp_from + (target - g_cc_grp_from) * ease_in_out_quad(t);
         }
     }
     for (int i = 0; i < g_cc_nbody_exp; i++) {
@@ -179,7 +179,7 @@ static void cc_tick_notif_anims(double now) {
             g_cc_body_exp[i].prog = target;
             g_cc_body_exp[i].anim = false;
         } else if (t > 0.0) {
-            g_cc_body_exp[i].prog = g_cc_body_exp[i].from + (target - g_cc_body_exp[i].from) * ease_out_cubic(t);
+            g_cc_body_exp[i].prog = g_cc_body_exp[i].from + (target - g_cc_body_exp[i].from) * ease_in_out_quad(t);
         }
     }
 }
@@ -405,7 +405,8 @@ static void cc_refresh_state(bool force) {
     cc_refresh_bt();
     cc_refresh_boost();
     cc_refresh_charge();
-    cc_refresh_ssid();
+    if (!g_cc_wifi_ssid[0] || g_net.type != 1)
+        cc_refresh_ssid();
 }
 
 static void cc_refresh_boost(void) {
@@ -1045,7 +1046,8 @@ static double cc_draw_subrow(cairo_t *cr, double x, double y, double w,
 
 static void draw_control_body(cairo_t *cr, double x, double y, double w, double h, double a) {
     if (a <= 0.01) return;
-    cc_refresh_state(false);
+    if (!g_ln_animating)
+        cc_refresh_state(false);
     cc_tick_notif_anims(anim_now_sec());
     g_cc_panel_x = x;
     g_cc_panel_w = w;
@@ -1216,11 +1218,15 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
         double gp = g_cc_grp_prog;
         bool target_exp = (g_cc_expanded_app[0] != 0);
 
-        /* Grouped overview layer: smooth pixel scroll, exact total height & bottom clamp */
-        if (gp < 0.999) {
-            double oa = a * (1.0 - gp);
-            double oy_off = -10.0 * gp;
-            double scr = target_exp ? 0.0 : g_cc_scroll_y;
+        double snap_sc = g_render_sc > 0.25 ? g_render_sc : 1.0;
+
+        double ov_fade = 1.0 - gp * 1.85;
+        if (ov_fade < 0.0) ov_fade = 0.0;
+        if (ov_fade > 1.0) ov_fade = 1.0;
+        if (ov_fade > 0.005) {
+            double oa = a * ov_fade;
+            double oy_off = floor((-8.0 * gp) * snap_sc + 0.5) / snap_sc;
+            double scr = target_exp ? 0.0 : floor(g_cc_scroll_y * snap_sc + 0.5) / snap_sc;
             double gy0 = y + 36.0 + oy_off - scr;
             double gy = gy0;
             double last_gap = 0.0;
@@ -1241,10 +1247,12 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
             }
         }
 
-        /* Expanded app subrows layer: pinned header + smooth scrolling subrow viewport */
-        if (gp > 0.001 && g_cc_grp_shown[0]) {
-            double ea = a * gp;
-            double ey_off = (1.0 - gp) * 14.0;
+        double ex_fade = (gp - 0.30) / 0.70;
+        if (ex_fade < 0.0) ex_fade = 0.0;
+        if (ex_fade > 1.0) ex_fade = 1.0;
+        if (ex_fade > 0.005 && g_cc_grp_shown[0]) {
+            double ea = a * ex_fade;
+            double ey_off = floor(((1.0 - gp) * 10.0) * snap_sc + 0.5) / snap_sc;
             const char *app_key = g_cc_grp_shown;
             int gcnt = 0;
             for (int i = 0; i < g_nt_nhist; i++) {
@@ -1276,7 +1284,7 @@ static void draw_control_body(cairo_t *cr, double x, double y, double w, double 
             cairo_rectangle(cr, nx - 2.0, sub_top, nw + 4.0, clip_bot - sub_top);
             cairo_clip(cr);
 
-            double scr = target_exp ? g_cc_scroll_y : 0.0;
+            double scr = target_exp ? floor(g_cc_scroll_y * snap_sc + 0.5) / snap_sc : 0.0;
             double sy0 = y + 57.0 + ey_off - scr;
             double sy = sy0;
             int shown = 0;

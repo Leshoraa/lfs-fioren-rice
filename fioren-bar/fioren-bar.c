@@ -257,6 +257,12 @@ static double ease_out_cubic(double t) {
     return 1.0 - inv * inv * inv;
 }
 
+static double ease_in_out_quad(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    return (t < 0.5) ? (2.0 * t * t) : (1.0 - 2.0 * (1.0 - t) * (1.0 - t));
+}
+
 static bool anim_tick(AnimScalar *a) {
     if (!a->anim) return false;
     double dur = a->dur > 0.001 ? a->dur : 0.22;
@@ -329,11 +335,13 @@ static void nt_click_toast_at(int idx);
 static bool nt_has_critical_toast(void);
 static void nt_dock_measure_rows(cairo_t *cr, int compact_w, int *out_w, int *out_h,
                                  double *out_osd_h, double card_h[8]);
-static void nt_dock_sync_geom(int compact_w, int target_w, int target_h,
-                              int *out_bar_w, int *out_bar_h, double *out_alpha);
+static void nt_dock_sync_geom(int compact_w, int target_w, int target_h, bool update_state,
+                              double *out_bar_w, double *out_bar_h, double *out_alpha);
 static void nt_dock_draw(cairo_t *cr, double x, double y, double w, double a,
                          double osd_h, const double card_h[8]);
 static bool nt_dock_needs_frame(void);
+static bool nt_dock_geom_animating(void);
+static void nt_dock_canvas_bounds(double cur_w, double cur_h, int *out_w, int *out_h);
 static double nt_dock_last_open_h(void);
 static bool nt_dock_has_ghost(void);
 static bool nt_dock_has_active_content(void);
@@ -2356,7 +2364,7 @@ static void draw_panel_body_dispatch(cairo_t *cr, double x, double y, double w, 
         draw_launcher_body(cr, x, y, w, h, a);
 }
 
-static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
+static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_paint) {
     time_t now = time(NULL);
     struct tm *tm = localtime(&now);
     char clk_txt[64];
@@ -2528,8 +2536,8 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
     double lt = 0.0;
     double dock_a = 0.0, dock_osd_h = 0.0;
     double dock_card_h[8] = {0};
-    int bar_w = compact_w;
-    int bar_h = g_cfg.bar_height;
+    double bar_w = (double)compact_w;
+    double bar_h = (double)g_cfg.bar_height;
     double rad = g_cfg.radius;
     bool dock_crit = false;
     bool ln_close_dock = false;
@@ -2540,26 +2548,27 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
         double panel_w = (g_ln_w_anim.cur > 0.5) ? g_ln_w_anim.cur : ln_mode_w(g_ln_mode);
         double panel_h = (g_ln_h_anim.cur > 0.5) ? g_ln_h_anim.cur : ln_mode_h(g_ln_mode);
         double target_w = fmax((double)compact_w, panel_w);
-        double p_bar_w = ceil(compact_w + (target_w - compact_w) * lt);
+        double p_bar_w = compact_w + (target_w - compact_w) * lt;
         double panel_cur_ext = (panel_h + 2.0) * lt;
         if (!g_ln_open && g_cfg.dock_mode && nt_dock_has_active_content()) {
             int dw = compact_w, dh = 0;
             nt_dock_measure_rows(cr, compact_w, &dw, &dh, &dock_osd_h, dock_card_h);
             if (dh > 0) {
                 if (panel_cur_ext <= (double)dh + 0.5) {
-                    /* Hand off seamlessly to dock springs — never collapse past toast height to 0! */
                     double start_a = (panel_cur_ext >= (double)dh - 4.0) ? 1.0 : 0.0;
                     double handoff_ext = (panel_cur_ext >= (double)dh - 16.0) ? (double)dh : panel_cur_ext;
-                    nt_dock_handoff_from_panel(fmax((double)dw, p_bar_w), handoff_ext,
-                                               (double)dw, (double)dh, start_a);
-                    g_ln_prog = 0.0;
-                    g_ln_animating = false;
-                    ln_free_entries();
-                    wp_free_all();
-                    clip_free_surfaces();
+                    if (!do_paint) {
+                        nt_dock_handoff_from_panel(fmax((double)dw, p_bar_w), handoff_ext,
+                                                   (double)dw, (double)dh, start_a);
+                        g_ln_prog = 0.0;
+                        g_ln_animating = false;
+                        ln_free_entries();
+                        wp_free_all();
+                        clip_free_surfaces();
+                    }
                     lt = 0.0;
-                    bar_w = (int)lround(fmax((double)dw, p_bar_w));
-                    bar_h = (int)lround(g_cfg.bar_height + fmax(0.0, handoff_ext));
+                    bar_w = fmax((double)dw, p_bar_w);
+                    bar_h = (double)g_cfg.bar_height + fmax(0.0, handoff_ext);
                     dock_a = start_a;
                     rad = 8.0;
                     dock_crit = nt_has_critical_toast();
@@ -2572,9 +2581,9 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
                     ln_close_panel_fade = rem / 72.0;
                     if (ln_close_panel_fade < 0.0) ln_close_panel_fade = 0.0;
                     if (ln_close_panel_fade > 1.0) ln_close_panel_fade = 1.0;
-                    nt_dock_set_blend_alpha(ln_close_dock_a);
-                    bar_w = (int)ceil(fmax((double)dw, p_bar_w));
-                    bar_h = (int)ceil(g_cfg.bar_height + panel_cur_ext);
+                    if (!do_paint) nt_dock_set_blend_alpha(ln_close_dock_a);
+                    bar_w = fmax((double)dw, p_bar_w);
+                    bar_h = (double)g_cfg.bar_height + panel_cur_ext;
                     double denom = fmax(panel_h - (double)dh, 1.0);
                     double rt = rem / denom;
                     if (rt > 1.0) rt = 1.0;
@@ -2582,17 +2591,17 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
                     dock_crit = (ln_close_dock_a > 0.5) && nt_has_critical_toast();
                 }
             } else {
-                nt_dock_clear_blend();
-                bar_w = (int)p_bar_w;
-                bar_h = (int)ceil(g_cfg.bar_height + panel_cur_ext);
+                if (!do_paint) nt_dock_clear_blend();
+                bar_w = p_bar_w;
+                bar_h = (double)g_cfg.bar_height + panel_cur_ext;
                 rad = g_cfg.radius + (10.0 - g_cfg.radius) * lt;
             }
         } else if (g_ln_open && g_ln_open_from_dock && g_cfg.dock_mode && lt < 0.999) {
-            nt_dock_clear_blend();
+            if (!do_paint) nt_dock_clear_blend();
             double start_w = fmax((double)compact_w, g_ln_open_start_w);
             double start_h = fmax(0.0, g_ln_open_start_h);
-            bar_w = (int)ceil(start_w + (target_w - start_w) * lt);
-            bar_h = (int)ceil(g_cfg.bar_height + start_h + (panel_h + 2.0 - start_h) * lt);
+            bar_w = start_w + (target_w - start_w) * lt;
+            bar_h = (double)g_cfg.bar_height + start_h + (panel_h + 2.0 - start_h) * lt;
             rad = 8.0 + (10.0 - 8.0) * lt;
             double toast_fade_a = 1.0 - lt / 0.35;
             if (toast_fade_a < 0.0) toast_fade_a = 0.0;
@@ -2607,19 +2616,19 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             if (ln_close_panel_fade < 0.0) ln_close_panel_fade = 0.0;
             if (ln_close_panel_fade > 1.0) ln_close_panel_fade = 1.0;
         } else {
-            nt_dock_clear_blend();
-            bar_w = (int)p_bar_w;
-            bar_h = (int)ceil(g_cfg.bar_height + panel_cur_ext);
+            if (!do_paint) nt_dock_clear_blend();
+            bar_w = p_bar_w;
+            bar_h = (double)g_cfg.bar_height + panel_cur_ext;
             rad = g_cfg.radius + (10.0 - g_cfg.radius) * lt;
         }
     } else if (g_cfg.dock_mode) {
         int dw = compact_w, dh = 0;
         nt_dock_measure_rows(cr, compact_w, &dw, &dh, &dock_osd_h, dock_card_h);
-        nt_dock_sync_geom(compact_w, dw, dh, &bar_w, &bar_h, &dock_a);
-        if (bar_h > g_cfg.bar_height) {
+        nt_dock_sync_geom(compact_w, dw, dh, !do_paint, &bar_w, &bar_h, &dock_a);
+        if (bar_h > g_cfg.bar_height + 0.01) {
             double open_h = nt_dock_last_open_h();
             double denom = dh > 0 ? (double)dh : (open_h > 1.0 ? open_h : 58.0);
-            double dp = (double)(bar_h - g_cfg.bar_height) / denom;
+            double dp = (bar_h - g_cfg.bar_height) / denom;
             if (dp > 1.0) dp = 1.0;
             rad = g_cfg.radius + (8.0 - g_cfg.radius) * dp;
             dock_crit = nt_has_critical_toast();
@@ -2630,15 +2639,18 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
         if (out_w) *out_w = bar_w;
         if (out_h) *out_h = bar_h;
     } else {
-        if (out_w && *out_w > 0) bar_w = *out_w;
-        if (out_h && *out_h > 0) bar_h = *out_h;
+        if (out_w && *out_w > 0.0) bar_w = *out_w;
+        if (out_h && *out_h > 0.0) bar_h = *out_h;
         double ins = g_cfg.border_w * 0.5;
         rounded_rect(cr, ins, ins, bar_w - g_cfg.border_w, bar_h - g_cfg.border_w, rad);
         set_color(cr, g_pal.bg);
         cairo_fill(cr);
 
         double hdr_h = g_cfg.bar_height;
-        double x = (bar_w - compact_w) * 0.5 + g_cfg.border_w + g_cfg.pad_l;
+        double sc_snap = g_render_sc > 0.25 ? g_render_sc : 1.0;
+        double hdr_center = (bar_w - compact_w) * 0.5;
+        double x = floor((g_canvas_x_off + hdr_center) * sc_snap + 0.5) / sc_snap
+                 - g_canvas_x_off + g_cfg.border_w + g_cfg.pad_l;
         double cy = g_cfg.bar_height * 0.5;
         g_nhits = 0;
 
@@ -2852,8 +2864,13 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
             double ba;
             if (g_ln_open && g_ln_open_from_dock && lt < 0.999) {
                 ba = g_ln_content_a.cur * ln_close_panel_fade;
+            } else if (!g_ln_open) {
+                ba = (lt - 0.25) / 0.75;
+                if (ba < 0.0) ba = 0.0;
+                if (ba > 1.0) ba = 1.0;
+                ba *= g_ln_content_a.cur * ln_close_panel_fade;
             } else {
-                ba = (lt - 0.18) / 0.82;
+                ba = (lt - 0.15) / 0.80;
                 if (ba < 0.0) ba = 0.0;
                 if (ba > 1.0) ba = 1.0;
                 ba *= g_ln_content_a.cur * ln_close_panel_fade;
@@ -2872,7 +2889,7 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
                              ln_close_dock_a, dock_osd_h, dock_card_h);
                 g_nhits = saved_hits_d;
             }
-            bool use_cache = (g_ln_animating && !g_ln_query[0] && !g_ln_sel_anim && ba > 0.01);
+            bool use_cache = (g_ln_animating && !g_ln_query[0] && !g_ln_sel_anim);
             if (use_cache) {
                 double csc = g_render_sc > 0.25 ? g_render_sc : 1.0;
                 uint64_t wp_gen = (g_ln_mode < 2) ? g_ln_wp_surf_gen : 0;
@@ -2900,7 +2917,11 @@ static void draw_capsule(cairo_t *cr, int *out_w, int *out_h, bool do_paint) {
                         g_panel_cache_pal_gen = g_pal_gen;
                     }
                 }
-                if (g_panel_cache) {
+                if (g_ln_anim_first_frame) {
+                    g_ln_anim_first_frame = false;
+                    g_ln_anim_t0 = anim_now_sec();
+                }
+                if (g_panel_cache && ba > 0.01) {
                     double dpx = px, dpy = py;
                     cairo_user_to_device(cr, &dpx, &dpy);
                     cairo_save(cr);
@@ -3011,7 +3032,7 @@ static void render(void) {
     double sc = ui_sc * dev_sc;
     g_render_sc = sc;
 
-    int bar_w = 1, bar_h = g_cfg.bar_height;
+    double bar_w = 1.0, bar_h = (double)g_cfg.bar_height;
     if (!g_msurf) {
         g_msurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
         g_mcr = cairo_create(g_msurf);
@@ -3020,10 +3041,10 @@ static void render(void) {
     cairo_scale(g_mcr, sc, sc);
     draw_capsule(g_mcr, &bar_w, &bar_h, false);
 
-    int canvas_w = bar_w, canvas_h = bar_h;
+    int canvas_w = (int)ceil(bar_w), canvas_h = (int)ceil(bar_h);
     if (g_ln_prog > 0.001) {
-        double target_pw = fmax((double)bar_w, fmax(ln_mode_w(g_ln_mode), g_ln_w_anim.cur));
-        double target_ph = fmax((double)bar_h, g_cfg.bar_height + fmax(ln_mode_h(g_ln_mode), g_ln_h_anim.cur) + 2.0);
+        double target_pw = fmax(bar_w, fmax(ln_mode_w(g_ln_mode), g_ln_w_anim.cur));
+        double target_ph = fmax(bar_h, g_cfg.bar_height + fmax(ln_mode_h(g_ln_mode), g_ln_h_anim.cur) + 2.0);
         int want_w = (int)ceil(target_pw);
         int want_h = (int)ceil(target_ph);
         if (want_w > g_panel_canvas_w) g_panel_canvas_w = want_w;
@@ -3034,25 +3055,35 @@ static void render(void) {
         }
         canvas_w = g_panel_canvas_w;
         canvas_h = g_panel_canvas_h;
+    } else if (nt_dock_geom_animating()) {
+        int want_w = canvas_w, want_h = canvas_h;
+        nt_dock_canvas_bounds(bar_w, bar_h, &want_w, &want_h);
+        if (want_w > g_panel_canvas_w) g_panel_canvas_w = want_w;
+        if (want_h > g_panel_canvas_h) g_panel_canvas_h = want_h;
+        canvas_w = g_panel_canvas_w;
+        canvas_h = g_panel_canvas_h;
     } else {
         g_panel_canvas_w = 0;
         g_panel_canvas_h = 0;
     }
 
-    int surf_w = (int)lround(canvas_w * ui_sc);
-    int surf_h = (int)lround(canvas_h * ui_sc);
-    int buf_w = (int)lround(surf_w * dev_sc);
-    int buf_h = (int)lround(surf_h * dev_sc);
+    int surf_w = (int)ceil(canvas_w * ui_sc);
+    if (surf_w & 1) surf_w++;
+    int surf_h = (int)ceil(canvas_h * ui_sc);
+    int buf_w = (int)ceil(surf_w * dev_sc);
+    int buf_h = (int)ceil(surf_h * dev_sc);
     BarShmSlot *sb = acquire_bar_shm_buf(buf_w, buf_h);
     if (!sb) return;
     memset(sb->data, 0, sb->size);
 
-    g_canvas_x_off = (canvas_w - bar_w) * 0.5;
+    double logical_buf_w = (double)buf_w / sc;
+    g_canvas_x_off = (logical_buf_w - bar_w) * 0.5;
+    if (g_canvas_x_off < 0.0) g_canvas_x_off = 0.0;
     cairo_surface_t *surf = cairo_image_surface_create_for_data(
         sb->data, CAIRO_FORMAT_ARGB32, sb->w, sb->h, sb->stride);
     cairo_t *cr = cairo_create(surf);
-    cairo_scale(cr, (double)buf_w / (double)canvas_w, (double)buf_h / (double)canvas_h);
-    if (g_canvas_x_off > 0.001)
+    cairo_scale(cr, sc, sc);
+    if (g_canvas_x_off > 0.0001)
         cairo_translate(cr, g_canvas_x_off, 0.0);
 
     draw_capsule(cr, &bar_w, &bar_h, true);
