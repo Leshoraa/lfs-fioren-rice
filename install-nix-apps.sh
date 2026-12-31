@@ -158,7 +158,8 @@ if command -v gio >/dev/null 2>&1; then
     fi
 fi
 
-# Build lightweight symlink-only monochrome grey folder overlay over Papirus-Dark.
+# Build lightweight Papirus-Fioren icon overlay (155 base SVGs + relative aliases).
+# fioren-bar recolors .tpl -> places/ to the active wallpaper primary color in ~2 ms.
 build_papirus_fioren() {
     PAP_SRC=""
     for cand in "$HOME/.nix-profile/share/icons/Papirus" /usr/local/share/icons/Papirus /usr/share/icons/Papirus; do
@@ -171,26 +172,19 @@ build_papirus_fioren() {
 
     OUT="$HOME/.local/share/icons/Papirus-Fioren"
     rm -rf "$OUT"
-    mkdir -p "$OUT"
+    mkdir -p "$OUT/.tpl"
     cat > "$OUT/index.theme" <<'THEME_EOF'
 [Icon Theme]
 Name=Papirus-Fioren
-Comment=Fioren monochrome grey folder overlay over Papirus-Dark
+Comment=Fioren wallpaper-accented folder overlay over Papirus-Dark
 Inherits=Papirus-Dark,breeze-dark,hicolor
 Example=folder
 FollowsColorScheme=true
-Directories=16x16/places,22x22/places,24x24/places,32x32/places,48x48/places,64x64/places,96x96/places,128x128/places,22x22/apps,22x22/categories,24x24/apps,24x24/categories,32x32/apps,32x32/categories,48x48/apps,48x48/categories,64x64/apps,64x64/categories
-ScaledDirectories=16x16@2x/places,22x22@2x/places,24x24@2x/places,32x32@2x/places,48x48@2x/places,64x64@2x/places,22x22@2x/apps,22x22@2x/categories,24x24@2x/apps,24x24@2x/categories,32x32@2x/apps,32x32@2x/categories,48x48@2x/apps,48x48@2x/categories,64x64@2x/apps,64x64@2x/categories
+Directories=16x16/places,22x22/places,48x48/places,22x22/apps,22x22/categories,48x48/apps,48x48/categories
 
 [16x16/places]
 Context=Places
 Size=16
-Type=Fixed
-
-[16x16@2x/places]
-Context=Places
-Size=16
-Scale=2
 Type=Fixed
 
 [22x22/places]
@@ -198,75 +192,16 @@ Context=Places
 Size=22
 Type=Fixed
 
-[22x22@2x/places]
-Context=Places
-Size=22
-Scale=2
-Type=Fixed
-
-[24x24/places]
-Context=Places
-Size=24
-Type=Fixed
-
-[24x24@2x/places]
-Context=Places
-Size=24
-Scale=2
-Type=Fixed
-
-[32x32/places]
-Context=Places
-Size=32
-Type=Fixed
-
-[32x32@2x/places]
-Context=Places
-Size=32
-Scale=2
-Type=Fixed
-
 [48x48/places]
 Context=Places
 Size=48
-Type=Fixed
-
-[48x48@2x/places]
-Context=Places
-Size=48
-Scale=2
-Type=Fixed
-
-[64x64/places]
-Context=Places
-Size=64
-Type=Fixed
-
-[64x64@2x/places]
-Context=Places
-Size=64
-Scale=2
-Type=Fixed
-
-[96x96/places]
-Context=Places
-Size=96
-Type=Fixed
-
-[128x128/places]
-Context=Places
-Size=128
-Type=Fixed
+MinSize=23
+MaxSize=256
+Type=Scalable
 
 [22x22/apps]
 Context=Applications
 Size=22
-Type=Fixed
-
-[22x22@2x/apps]
-Context=Applications
-Size=22
-Scale=2
 Type=Fixed
 
 [22x22/categories]
@@ -274,108 +209,37 @@ Context=Categories
 Size=22
 Type=Fixed
 
-[22x22@2x/categories]
-Context=Categories
-Size=22
-Scale=2
-Type=Fixed
-
-[24x24/apps]
-Context=Applications
-Size=24
-Type=Fixed
-
-[24x24@2x/apps]
-Context=Applications
-Size=24
-Scale=2
-Type=Fixed
-
-[24x24/categories]
-Context=Categories
-Size=24
-Type=Fixed
-
-[24x24@2x/categories]
-Context=Categories
-Size=24
-Scale=2
-Type=Fixed
-
-[32x32/apps]
-Context=Applications
-Size=32
-Type=Fixed
-
-[32x32@2x/apps]
-Context=Applications
-Size=32
-Scale=2
-Type=Fixed
-
-[32x32/categories]
-Context=Categories
-Size=32
-Type=Fixed
-
-[32x32@2x/categories]
-Context=Categories
-Size=32
-Scale=2
-Type=Fixed
-
 [48x48/apps]
 Context=Applications
 Size=48
-Type=Fixed
-
-[48x48@2x/apps]
-Context=Applications
-Size=48
-Scale=2
-Type=Fixed
+MinSize=23
+MaxSize=256
+Type=Scalable
 
 [48x48/categories]
 Context=Categories
 Size=48
-Type=Fixed
-
-[48x48@2x/categories]
-Context=Categories
-Size=48
-Scale=2
-Type=Fixed
-
-[64x64/apps]
-Context=Applications
-Size=64
-Type=Fixed
-
-[64x64@2x/apps]
-Context=Applications
-Size=64
-Scale=2
-Type=Fixed
-
-[64x64/categories]
-Context=Categories
-Size=64
-Type=Fixed
-
-[64x64@2x/categories]
-Context=Categories
-Size=64
-Scale=2
-Type=Fixed
+MinSize=23
+MaxSize=256
+Type=Scalable
 THEME_EOF
 
-    for sz in 16x16 16x16@2x 22x22 22x22@2x 24x24 24x24@2x 32x32 32x32@2x 48x48 48x48@2x 64x64 64x64@2x 96x96 128x128; do
+    for sz in 16x16 22x22 48x48; do
         src_dir="$PAP_SRC/$sz/places"
+        tpl_dir="$OUT/.tpl/$sz"
         dst_dir="$OUT/$sz/places"
         [ -d "$src_dir" ] || continue
-        mkdir -p "$dst_dir"
-        if [ -e "$src_dir/folder-grey.svg" ]; then
-            ln -sfn "$src_dir/folder-grey.svg" "$dst_dir/folder.svg"
+        mkdir -p "$tpl_dir" "$dst_dir"
+        for f in "$src_dir"/folder-grey*.svg "$src_dir"/user-grey*.svg; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            name="${f##*/}"
+            cp -f "$f" "$tpl_dir/$name"
+            chmod 644 "$tpl_dir/$name"
+            cp -f "$f" "$dst_dir/$name"
+            chmod 644 "$dst_dir/$name"
+        done
+        if [ -e "$dst_dir/folder-grey.svg" ]; then
+            ln -sfn folder-grey.svg "$dst_dir/folder.svg"
             for alias in inode-directory.svg gtk-directory.svg stock_folder.svg; do
                 ln -sfn folder.svg "$dst_dir/$alias"
             done
@@ -390,8 +254,8 @@ THEME_EOF
             case "$tgt" in
                 *-blue*)
                     gtgt="$(printf '%s' "$tgt" | sed 's/-blue/-grey/g')"
-                    if [ -e "$src_dir/$gtgt" ]; then
-                        ln -sfn "$src_dir/$gtgt" "$dst_dir/$name"
+                    if [ -e "$dst_dir/$gtgt" ]; then
+                        ln -sfn "$gtgt" "$dst_dir/$name"
                     fi
                     ;;
             esac
@@ -409,20 +273,15 @@ THEME_EOF
                     ;;
             esac
         done
-        if [ -e "$src_dir/folder-grey-network.svg" ]; then
-            ln -sfn "$src_dir/folder-grey-network.svg" "$dst_dir/network-workgroup.svg"
+        if [ -e "$dst_dir/folder-grey-network.svg" ]; then
+            ln -sfn folder-grey-network.svg "$dst_dir/network-workgroup.svg"
         fi
-        case "$sz" in
-            96x96|128x128) ;;
-            *)
-                if [ -e "$src_dir/folder-grey-applications.svg" ]; then
-                    for cat in apps categories; do
-                        mkdir -p "$OUT/$sz/$cat"
-                        ln -sfn "$src_dir/folder-grey-applications.svg" "$OUT/$sz/$cat/system-software-install.svg"
-                    done
-                fi
-                ;;
-        esac
+        if [ "$sz" != "16x16" ] && [ -e "$dst_dir/folder-grey-applications.svg" ]; then
+            for cat in apps categories; do
+                mkdir -p "$OUT/$sz/$cat"
+                ln -sfn ../places/folder-grey-applications.svg "$OUT/$sz/$cat/system-software-install.svg"
+            done
+        fi
     done
 }
 build_papirus_fioren

@@ -543,9 +543,83 @@ static void pal_sync_qt6ct(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ans
     }
 }
 
+/* Recolor the 155 lightweight SVG templates in ~/.local/share/icons/Papirus-Fioren/.tpl
+ * to the current wallpaper primary (accent) color. Skips completely if unchanged (~0 ms). */
+static void pal_sync_papirus_fioren(PalRGB bg, PalRGB fg, PalRGB accent) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return;
+    char root[448], tpl_root[480], stamp_path[480];
+    snprintf(root, sizeof(root), "%s/.local/share/icons/Papirus-Fioren", home);
+    snprintf(tpl_root, sizeof(tpl_root), "%s/.tpl", root);
+    struct stat st;
+    if (stat(tpl_root, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+
+    PalRGB black = { 0x05, 0x05, 0x06 };
+    PalRGB dark = pal_mix(accent, bg, 0.28);
+    PalRGB glyph = pal_mix(bg, fg, 0.08);
+    if (pal_contrast(glyph, accent) < 3.6)
+        glyph = pal_mix(bg, black, 0.45);
+    PalRGB paper = pal_mix(fg, (PalRGB){ 255, 255, 255 }, 0.15);
+
+    char h_acc[8], h_dark[8], h_glyph[8], h_paper[8];
+    snprintf(h_acc,   sizeof(h_acc),   "#%02x%02x%02x", accent.r, accent.g, accent.b);
+    snprintf(h_dark,  sizeof(h_dark),  "#%02x%02x%02x", dark.r, dark.g, dark.b);
+    snprintf(h_glyph, sizeof(h_glyph), "#%02x%02x%02x", glyph.r, glyph.g, glyph.b);
+    snprintf(h_paper, sizeof(h_paper), "#%02x%02x%02x", paper.r, paper.g, paper.b);
+
+    char stamp[64];
+    int sn = snprintf(stamp, sizeof(stamp), "%s %s %s %s\n", h_acc, h_dark, h_glyph, h_paper);
+    if (sn <= 0 || sn >= (int)sizeof(stamp)) return;
+
+    snprintf(stamp_path, sizeof(stamp_path), "%s/.accent", root);
+    char old_stamp[64];
+    int sfd = open(stamp_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd >= 0) {
+        ssize_t got = read(sfd, old_stamp, sizeof(old_stamp) - 1);
+        close(sfd);
+        if (got == sn && memcmp(old_stamp, stamp, (size_t)sn) == 0) return;
+    }
+
+    static const char *const sizes[] = { "16x16", "22x22", "48x48" };
+    char buf[32768];
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+        char sdir[512], ddir[512];
+        snprintf(sdir, sizeof(sdir), "%s/%s", tpl_root, sizes[si]);
+        snprintf(ddir, sizeof(ddir), "%s/%s/places", root, sizes[si]);
+        DIR *dir = opendir(sdir);
+        if (!dir) continue;
+        struct dirent *de;
+        while ((de = readdir(dir)) != NULL) {
+            const char *name = de->d_name;
+            size_t nlen = strlen(name);
+            if (nlen < 5 || strcmp(name + nlen - 4, ".svg") != 0) continue;
+            char spath[768], dpath[768];
+            if (snprintf(spath, sizeof(spath), "%s/%s", sdir, name) >= (int)sizeof(spath)) continue;
+            if (snprintf(dpath, sizeof(dpath), "%s/%s", ddir, name) >= (int)sizeof(dpath)) continue;
+            int fd = open(spath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) continue;
+            ssize_t nr = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (nr <= 0 || nr >= (ssize_t)sizeof(buf) - 1) continue;
+            buf[nr] = 0;
+            for (ssize_t i = 0; i + 7 <= nr; i++) {
+                if (buf[i] != '#') continue;
+                if (!strncasecmp(buf + i, "#8e8e8e", 7))      { memcpy(buf + i, h_acc, 7);   i += 6; }
+                else if (!strncasecmp(buf + i, "#727272", 7)) { memcpy(buf + i, h_dark, 7);  i += 6; }
+                else if (!strncasecmp(buf + i, "#323232", 7)) { memcpy(buf + i, h_glyph, 7); i += 6; }
+                else if (!strncasecmp(buf + i, "#e4e4e4", 7)) { memcpy(buf + i, h_paper, 7); i += 6; }
+            }
+            pal_write_atomic(dpath, buf);
+        }
+        closedir(dir);
+    }
+    pal_write_atomic(stamp_path, stamp);
+}
+
 static void pal_export_files(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ansi[16]) {
     pal_sync_vscodium(bg, fg, accent, ansi);
     pal_sync_qt6ct(bg, fg, accent, ansi);
+    pal_sync_papirus_fioren(bg, fg, accent);
     char ut_path[384], css_path[384];
     cfg_resolve_theme_export(g_cfg.palette_export_underterm, "colors", ut_path, sizeof(ut_path));
     cfg_resolve_theme_export(g_cfg.palette_export_css, "colors-waybar.css", css_path, sizeof(css_path));
