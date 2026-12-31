@@ -143,6 +143,7 @@
 
         buildPhase = ''
           runHook preBuild
+          make clean
           make CC="$CC"
           runHook postBuild
         '';
@@ -181,6 +182,7 @@
 
         buildPhase = ''
           runHook preBuild
+          make clean
           make CC="$CC"
           runHook postBuild
         '';
@@ -213,6 +215,7 @@
 
         buildPhase = ''
           runHook preBuild
+          make clean
           make CC="$CC"
           runHook postBuild
         '';

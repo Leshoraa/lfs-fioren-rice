@@ -89,6 +89,11 @@ EOF
                 "$HOME/.nix-profile/share/applications/$app.desktop" \
                 > "$HOME/.local/share/applications/$app.desktop"
         fi
+        if [ "$app" = "codium" ] && [ -f "$HOME/.nix-profile/share/applications/codium-url-handler.desktop" ]; then
+            sed "s|^Exec=codium|Exec=$HOME/.local/bin/codium|g" \
+                "$HOME/.nix-profile/share/applications/codium-url-handler.desktop" \
+                > "$HOME/.local/share/applications/codium-url-handler.desktop"
+        fi
     fi
 done
 if [ -x "$HOME/.nix-profile/bin/firefox" ]; then
@@ -111,6 +116,30 @@ EOF
         sed "s|^Exec=firefox|Exec=$HOME/.local/bin/firefox|g" \
             "$HOME/.nix-profile/share/applications/firefox.desktop" \
             > "$HOME/.local/share/applications/firefox.desktop"
+    fi
+    # Remove raw Firefox userapp override if it bypasses the Wayland wrapper.
+    for ua in "$HOME/.local/share/applications"/userapp-Firefox-*.desktop; do
+        [ -f "$ua" ] || continue
+        if grep -q "\.nix-profile/bin/firefox" "$ua" 2>/dev/null; then
+            rm -f "$ua"
+        fi
+    done
+fi
+
+# Register default browser & OAuth URL scheme handlers so both App->Browser and
+# Browser->App OAuth callbacks work reliably even without update-desktop-database.
+mkdir -p "$HOME/.config"
+if command -v gio >/dev/null 2>&1; then
+    if [ -f "$HOME/.local/share/applications/firefox.desktop" ]; then
+        for mime in x-scheme-handler/http x-scheme-handler/https text/html application/xhtml+xml; do
+            gio mime "$mime" firefox.desktop >/dev/null 2>&1 || true
+        done
+    fi
+    if [ -f "$HOME/.local/share/applications/antigravity-hub.desktop" ]; then
+        gio mime x-scheme-handler/antigravity antigravity-hub.desktop >/dev/null 2>&1 || true
+    fi
+    if [ -f "$HOME/.local/share/applications/codium-url-handler.desktop" ]; then
+        gio mime x-scheme-handler/vscodium codium-url-handler.desktop >/dev/null 2>&1 || true
     fi
 fi
 

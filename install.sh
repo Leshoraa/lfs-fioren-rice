@@ -62,7 +62,6 @@ while [ $# -gt 0 ]; do
         --skip-progressive) SKIP_PG=1 ;;
         --skip-underterm)   SKIP_UT=1 ;;
         --skip-rec)         SKIP_REC=1 ;;
-        --all-walls)        ;;
         --user)
             shift
             TARGET_USER="${1:-}"
@@ -98,20 +97,10 @@ else
     TARGET=""
 fi
 
-PG_WORK="$TARGET/tmp/progressive-build"
-UT_WORK="$TARGET/tmp/underterm-build"
-BAR_WORK="$TARGET/tmp/fioren-bar-build"
-FM_WORK="$TARGET/tmp/fioren-fm-build"
-VIEW_WORK="$TARGET/tmp/fioren-view-build"
-PORTAL_WORK="$TARGET/tmp/fioren-portal-build"
-REC_WORK="$TARGET/tmp/fioren-rec-build"
-DOAS_WORK="$TARGET/tmp/opendoas-build"
-NIX_WORK="$TARGET/tmp/nix-install"
-FLAKE_WORK="$TARGET/tmp/fioren-flake"
-HWCTL_WORK="$TARGET/tmp/fioren-hwctl-build"
-WIFICTL_WORK="$TARGET/tmp/fioren-wifictl-build"
-LOCK_WORK="$TARGET/tmp/fioren-lock-build"
+WORK_ROOT=""
+WORK_IN_TARGET=""
 RES_BAK=""
+DNS_REPLACED=0
 DID_MOUNT=0
 
 run_in_target() {
@@ -123,33 +112,55 @@ run_in_target() {
 }
 
 ensure_target_dns() {
-    if [ "$HOST_MODE" -eq 1 ] && [ -z "$RES_BAK" ]; then
+    if [ "$HOST_MODE" -eq 1 ] && [ "$DNS_REPLACED" -eq 0 ]; then
         if [ -e "$TARGET/etc/resolv.conf" ] || [ -L "$TARGET/etc/resolv.conf" ]; then
             RES_BAK="$(mktemp)"
             cp -a "$TARGET/etc/resolv.conf" "$RES_BAK"
         fi
         rm -f "$TARGET/etc/resolv.conf"
         cp -L /etc/resolv.conf "$TARGET/etc/resolv.conf"
+        DNS_REPLACED=1
     fi
+}
+
+verify_ldd() {
+    local label="$1"
+    shift
+    run_in_target /bin/sh -c '
+        label="$1"; shift
+        out="$(ldd "$@" 2>&1)" || {
+            echo "ERROR: ldd failed for $label:" >&2
+            printf "%s\n" "$out" >&2
+            exit 1
+        }
+        if printf "%s\n" "$out" | grep -q "not found"; then
+            echo "ERROR: missing shared libraries for $label:" >&2
+            printf "%s\n" "$out" | grep "not found" >&2
+            exit 1
+        fi
+        echo "${label}_LDD_OK"
+    ' _ "$label" "$@"
 }
 
 cleanup() {
     set +e
-    if [ -n "$RES_BAK" ]; then
+    if [ "$DNS_REPLACED" -eq 1 ]; then
         rm -f "$TARGET/etc/resolv.conf"
-        if [ -e "$RES_BAK" ] || [ -L "$RES_BAK" ]; then
+        if [ -n "$RES_BAK" ] && { [ -e "$RES_BAK" ] || [ -L "$RES_BAK" ]; }; then
             cp -a "$RES_BAK" "$TARGET/etc/resolv.conf"
         fi
-        rm -f "$RES_BAK"
+        [ -n "$RES_BAK" ] && rm -f "$RES_BAK"
     fi
-    rm -rf "$PG_WORK" "$UT_WORK" "$BAR_WORK" "$FM_WORK" "$VIEW_WORK" "$PORTAL_WORK" "$REC_WORK" "$DOAS_WORK" "$NIX_WORK" "$FLAKE_WORK" "$HWCTL_WORK" "$LOCK_WORK"
+    [ -n "$WORK_ROOT" ] && rm -rf "$WORK_ROOT"
     if [ "$HOST_MODE" -eq 1 ]; then
         for d in dev/pts dev sys proc; do
-            mountpoint -q "$TARGET/$d" && umount "$TARGET/$d"
+            if mountpoint -q "$TARGET/$d"; then
+                umount "$TARGET/$d" || echo "WARN: failed to unmount $TARGET/$d" >&2
+            fi
         done
         if [ "$DID_MOUNT" -eq 1 ] && mountpoint -q "$TARGET"; then
             sync
-            umount "$TARGET"
+            umount "$TARGET" || echo "WARN: failed to unmount $TARGET" >&2
         fi
         rmdir "$TARGET" 2>/dev/null || true
     fi
@@ -168,9 +179,6 @@ if [ "$HOST_MODE" -eq 1 ]; then
     mount --bind /sys "$TARGET/sys"
     mount --bind /dev "$TARGET/dev"
     mount --bind /dev/pts "$TARGET/dev/pts"
-    echo "[mode] Host chroot install -> $DEV ($TARGET)"
-else
-    echo "[mode] Live LFS install -> / (user: $TARGET_USER)"
 fi
 
 # Auto-detect target user when not passed via --user, DOAS_USER, or SUDO_USER.
@@ -181,6 +189,32 @@ if [ -z "$TARGET_USER" ]; then
     echo "ERROR: could not detect target non-root user in ${TARGET:-/}/etc/passwd; pass --user <name>." >&2
     exit 1
 fi
+
+if [ "$HOST_MODE" -eq 1 ]; then
+    echo "[mode] Host chroot install -> $DEV ($TARGET, user: $TARGET_USER)"
+else
+    echo "[mode] Live LFS install -> / (user: $TARGET_USER)"
+fi
+
+# Create a private unpredictable staging root inside target /tmp so no build
+# directory can be pre-created or symlink-raced by unprivileged users.
+mkdir -p "$TARGET/tmp"
+WORK_ROOT="$(mktemp -d "$TARGET/tmp/fioren-install.XXXXXX")"
+chmod 0711 "$WORK_ROOT"
+WORK_IN_TARGET="${WORK_ROOT#"$TARGET"}"
+PG_WORK="$WORK_ROOT/progressive-build"
+UT_WORK="$WORK_ROOT/underterm-build"
+BAR_WORK="$WORK_ROOT/fioren-bar-build"
+FM_WORK="$WORK_ROOT/fioren-fm-build"
+VIEW_WORK="$WORK_ROOT/fioren-view-build"
+PORTAL_WORK="$WORK_ROOT/fioren-portal-build"
+REC_WORK="$WORK_ROOT/fioren-rec-build"
+DOAS_WORK="$WORK_ROOT/opendoas-build"
+NIX_WORK="$WORK_ROOT/nix-install"
+FLAKE_WORK="$WORK_ROOT/fioren-flake"
+HWCTL_WORK="$WORK_ROOT/fioren-hwctl-build"
+WIFICTL_WORK="$WORK_ROOT/fioren-wifictl-build"
+LOCK_WORK="$WORK_ROOT/fioren-lock-build"
 
 # Detect whether native BLFS build dependencies are present; fall back to flake.nix on pure LFS.
 echo "[1/8] Checking target prerequisites"
@@ -272,6 +306,7 @@ install -m 644 "$REPO/etc/fioren-templates/vscodium-settings.json" "$TARGET/etc/
 install -m 644 "$REPO/etc/nix/nix.conf"                 "$TARGET/etc/nix/nix.conf"
 install -m 755 "$REPO/etc/local.d/vivobook-sysfs.start" "$TARGET/etc/local.d/vivobook-sysfs.start"
 install -m 644 "$REPO/etc/modprobe.d/asus-wmi.conf"     "$TARGET/etc/modprobe.d/asus-wmi.conf"
+install -m 644 "$REPO/etc/modprobe.d/iwlwifi.conf"      "$TARGET/etc/modprobe.d/iwlwifi.conf"
 install -m 644 "$REPO/etc/udev/rules.d/50-amd-epp.rules"   "$TARGET/etc/udev/rules.d/50-amd-epp.rules"
 install -m 644 "$REPO/etc/udev/rules.d/80-uinput.rules"    "$TARGET/etc/udev/rules.d/80-uinput.rules"
 install -m 644 "$REPO/etc/udev/rules.d/90-backlight.rules" "$TARGET/etc/udev/rules.d/90-backlight.rules"
@@ -283,6 +318,9 @@ install -m 644 "$REPO/etc/udev/rules.d/98-usb-powersave.rules" "$TARGET/etc/udev
 install -m 644 "$REPO/etc/sysctl.d/99-fioren-tuning.conf" "$TARGET/etc/sysctl.d/99-fioren-tuning.conf"
 install -m 755 "$REPO/etc/init.d/fioren-numpad"           "$TARGET/etc/init.d/fioren-numpad"
 install -m 755 "$REPO/etc/init.d/fioren-keeper"           "$TARGET/etc/init.d/fioren-keeper"
+if [ -f "$REPO/etc/init.d/earlyoom" ]; then
+    install -m 755 "$REPO/etc/init.d/earlyoom"            "$TARGET/etc/init.d/earlyoom"
+fi
 install -m 644 "$REPO/etc/fioren-keeper.conf"             "$TARGET/etc/fioren-keeper.conf"
 install -d -m 755 "$TARGET/etc/default"
 install -m 644 "$REPO/etc/default/earlyoom"               "$TARGET/etc/default/earlyoom"
@@ -329,6 +367,7 @@ install -m 755 "$REPO/bin/fioren-shot"       "$TARGET/usr/local/bin/fioren-shot"
 install -m 755 "$REPO/bin/brightness"        "$TARGET/usr/local/bin/brightness"
 install -m 755 "$REPO/bin/volume"            "$TARGET/usr/local/bin/volume"
 install -m 755 "$REPO/bin/wl-run"            "$TARGET/usr/local/bin/wl-run"
+install -m 755 "$REPO/bin/xdg-open"          "$TARGET/usr/local/bin/xdg-open"
 install -m 755 "$REPO/install-nix-apps.sh"   "$TARGET/usr/local/bin/fioren-nix-apps"
 install -m 755 "$REPO/bin/wifi-tui"          "$TARGET/usr/local/sbin/wifi-tui"
 install -m 755 "$REPO/bin/fioren-suspend"    "$TARGET/usr/local/sbin/fioren-suspend"
@@ -341,16 +380,16 @@ cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,fioren-volume.c,fiore
 chown -R root:root "$TARGET/usr/src/fioren-hwctl"
 if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1'; then
     rm -rf "$HWCTL_WORK"
-    mkdir -p "$HWCTL_WORK"
+    mkdir -m 0700 -p "$HWCTL_WORK"
     cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,fioren-volume.c,fioren-brightness.c,Makefile} "$HWCTL_WORK/"
     run_in_target /bin/bash -c '
     set -euo pipefail
-    cd /tmp/fioren-hwctl-build
+    cd "$1"
     make clean && make
     make PREFIX=/usr/local install
     strip --strip-unneeded /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad /usr/local/bin/volume /usr/local/bin/brightness 2>/dev/null || true
-    ldd /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad /usr/local/bin/volume /usr/local/bin/brightness | grep "not found" && exit 1 || echo "HWCTL_LDD_OK"
-    '
+    ' _ "$WORK_IN_TARGET/fioren-hwctl-build"
+    verify_ldd HWCTL /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad /usr/local/bin/volume /usr/local/bin/brightness
 else
     echo "WARN: cc/make missing in target; skipping fioren-hwctl/fioren-numpad build"
 fi
@@ -360,38 +399,39 @@ cp -a "$REPO/fioren-wifictl"/{fioren-wifictl.c,Makefile} "$TARGET/usr/src/fioren
 chown -R root:root "$TARGET/usr/src/fioren-wifictl"
 if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1'; then
     rm -rf "$WIFICTL_WORK"
-    mkdir -p "$WIFICTL_WORK"
+    mkdir -m 0700 -p "$WIFICTL_WORK"
     cp -a "$REPO/fioren-wifictl"/{fioren-wifictl.c,Makefile} "$WIFICTL_WORK/"
     run_in_target /bin/bash -c '
     set -euo pipefail
-    cd /tmp/fioren-wifictl-build
+    cd "$1"
     make clean && make
     make PREFIX=/usr/local install
     strip --strip-unneeded /usr/local/sbin/fioren-wifictl 2>/dev/null || true
-    ldd /usr/local/sbin/fioren-wifictl | grep "not found" && exit 1 || echo "WIFICTL_LDD_OK"
-    '
+    ' _ "$WORK_IN_TARGET/fioren-wifictl-build"
+    verify_ldd WIFICTL /usr/local/sbin/fioren-wifictl
 else
     echo "WARN: cc/make missing in target; skipping fioren-wifictl build"
 fi
 
-echo "[2c/8] Building & installing fioren-lock & fioren-lock-auth (pure C)"
-cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile} "$TARGET/usr/src/fioren-lock/"
+echo "[2d/8] Building & installing fioren-lock & fioren-lock-auth (pure C)"
+cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile,wlr-output-power-management-unstable-v1.xml} "$TARGET/usr/src/fioren-lock/"
 chown -R root:root "$TARGET/usr/src/fioren-lock"
 if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && command -v wayland-scanner >/dev/null 2>&1 && for p in wayland-client wayland-protocols cairo pangocairo pango gobject-2.0 glib-2.0 xkbcommon libjpeg; do pkg-config --exists "$p" 2>/dev/null || exit 1; done'; then
     rm -rf "$LOCK_WORK"
+    mkdir -m 0700 -p "$LOCK_WORK"
     mkdir -p "$LOCK_WORK/fioren-lock" "$LOCK_WORK/fioren-bar"
-    cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile} "$LOCK_WORK/fioren-lock/"
+    cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile,wlr-output-power-management-unstable-v1.xml} "$LOCK_WORK/fioren-lock/"
     cp -a "$REPO/fioren-bar/stb_image.h" "$LOCK_WORK/fioren-bar/"
     run_in_target /bin/bash -c '
     set -euo pipefail
-    cd /tmp/fioren-lock-build/fioren-lock
+    cd "$1/fioren-lock"
     make clean && make
     make PREFIX=/usr/local install
     chown root:root /usr/local/libexec/fioren-lock-auth
     chmod 4755 /usr/local/libexec/fioren-lock-auth
     strip --strip-unneeded /usr/local/bin/fioren-lock /usr/local/libexec/fioren-lock-auth 2>/dev/null || true
-    ldd /usr/local/bin/fioren-lock /usr/local/libexec/fioren-lock-auth | grep "not found" && exit 1 || echo "LOCK_LDD_OK"
-    '
+    ' _ "$WORK_IN_TARGET/fioren-lock-build"
+    verify_ldd LOCK /usr/local/bin/fioren-lock /usr/local/libexec/fioren-lock-auth
 else
     echo "WARN: Wayland/Cairo/XKB dev packages missing in target; skipping fioren-lock build"
 fi
@@ -406,18 +446,20 @@ find "$TARGET/usr/share/wallpapers" -type f -exec chmod 644 {} +
 if [ "$WITH_DOAS" -eq 1 ]; then
     echo "[4/8] Building & installing OpenDoas v6.8.2"
     rm -rf "$DOAS_WORK"
-    mkdir -p "$DOAS_WORK"
+    mkdir -m 0700 -p "$DOAS_WORK"
+    DOAS_SHA="6192dedbbf66d8e9437c982864ce473ab662b7262a9fadf488cced12e830a466"
     curl -fL "https://github.com/Duncaen/OpenDoas/releases/download/v6.8.2/opendoas-6.8.2.tar.xz" -o "$DOAS_WORK/opendoas.tar.xz"
+    echo "$DOAS_SHA  $DOAS_WORK/opendoas.tar.xz" | sha256sum -c -
     tar -xJf "$DOAS_WORK/opendoas.tar.xz" -C "$DOAS_WORK"
     run_in_target /bin/bash -c '
     set -euo pipefail
-    cd /tmp/opendoas-build/opendoas-6.8.2
+    cd "$1/opendoas-6.8.2"
     ./configure --prefix=/usr --sysconfdir=/etc --with-shadow --with-timestamp
     make -j"$(nproc)"
     make install
     chown root:root /usr/bin/doas
     chmod 4755 /usr/bin/doas
-    '
+    ' _ "$WORK_IN_TARGET/opendoas-build"
     install -o root -g root -m 0400 "$REPO/etc/doas.conf" "$TARGET/etc/doas.conf"
     run_in_target /bin/sh -c 'doas -C /etc/doas.conf && echo "DOAS_OK"'
 else
@@ -445,11 +487,15 @@ if [ "$WITH_NIX" -eq 1 ]; then
     mkdir -p "$TARGET/nix"
     chown -R "$T_UID:$T_GID" "$TARGET/nix"
 
-    TARGET_USER="$TARGET_USER" run_in_target su - "$TARGET_USER" -c '
+    T_HOME="$(run_in_target getent passwd "$TARGET_USER" | cut -d: -f6)"
+    [ -n "$T_HOME" ] || T_HOME="/home/$TARGET_USER"
+    run_in_target env HOME="$T_HOME" USER="$TARGET_USER" LOGNAME="$TARGET_USER" \
+        NIX_WORK_DIR="$WORK_IN_TARGET/nix-install" \
+        su -s /bin/sh "$TARGET_USER" -c '
     set -eu
     export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
     export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-    INST="$(echo /tmp/nix-install/unpack/*/install)"
+    INST="$(echo "$NIX_WORK_DIR"/unpack/*/install)"
     EXTRA=""
     if grep -q -- "--no-channel-add" "$INST"; then EXTRA="--no-channel-add"; fi
     sh "$INST" --no-daemon --no-modify-profile $EXTRA
@@ -471,19 +517,27 @@ if [ "$VIA_NIX" -eq 1 ]; then
     cp -a "$REPO/flake.nix" "$FLAKE_WORK/"
     [ -f "$REPO/flake.lock" ] && cp -a "$REPO/flake.lock" "$FLAKE_WORK/"
     cp -a "$REPO/fioren-bar" "$REPO/fioren-fm" "$REPO/fioren-rec" "$REPO/progressive" "$FLAKE_WORK/"
+    # Strip any local pre-built binaries or generated files before feeding Nix.
+    rm -rf "$FLAKE_WORK/fioren-bar/gen" "$FLAKE_WORK/fioren-bar/fioren-bar" \
+           "$FLAKE_WORK/fioren-fm/gen" "$FLAKE_WORK/fioren-fm/fioren-fm" \
+           "$FLAKE_WORK/fioren-rec/gen" "$FLAKE_WORK/fioren-rec/fioren-rec" \
+           "$FLAKE_WORK/progressive/__pycache__"
     chmod -R a+rX "$FLAKE_WORK"
 
-    run_in_target su - "$TARGET_USER" -c '
+    T_HOME="$(run_in_target getent passwd "$TARGET_USER" | cut -d: -f6)"
+    [ -n "$T_HOME" ] || T_HOME="/home/$TARGET_USER"
+    run_in_target env HOME="$T_HOME" USER="$TARGET_USER" LOGNAME="$TARGET_USER" \
+        FLAKE_DIR="$WORK_IN_TARGET/fioren-flake" \
+        su -s /bin/sh "$TARGET_USER" -c '
     set -eu
     export PATH="$HOME/.nix-profile/bin:/usr/local/bin:/usr/bin:/bin"
     export NIX_CONF_DIR=/etc/nix
     export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
     export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
     nix profile remove fioren-desktop 2>/dev/null || true
-    nix profile add path:/tmp/fioren-flake#fioren-desktop
+    nix profile add "path:${FLAKE_DIR}#fioren-desktop"
     '
 
-    T_HOME="$(run_in_target sh -c "eval echo ~$TARGET_USER")"
     if [ -d "$TARGET$T_HOME/.nix-profile/share/fonts" ]; then
         ln -sfn "$T_HOME/.nix-profile/share/fonts" "$TARGET/usr/share/fonts/nix"
     fi
@@ -520,6 +574,7 @@ else
     if [ "$SKIP_PG" -eq 0 ]; then
         echo "[6a/8] Fetching, patching & building Progressive ($PROGRESSIVE_REF)"
         rm -rf "$PG_WORK" "$TARGET/usr/src/progressive"
+        mkdir -m 0700 -p "$PG_WORK"
         git clone "$PROGRESSIVE_REPO" "$PG_WORK"
         git -C "$PG_WORK" checkout --detach "$PROGRESSIVE_REF"
         rm -rf "$PG_WORK/.git"
@@ -528,11 +583,11 @@ else
         chown -R root:root "$TARGET/usr/src/progressive"
         run_in_target /bin/bash -c '
         set -euo pipefail
-        cd /tmp/progressive-build
+        cd "$1"
         make clean && make PREFIX=/usr SYSCONFDIR=/etc XWAYLAND= XLIBS=
         make PREFIX=/usr SYSCONFDIR=/etc XWAYLAND= XLIBS= install
-        ldd /usr/bin/progressive | grep "not found" || echo "PG_LDD_OK"
-        '
+        ' _ "$WORK_IN_TARGET/progressive-build"
+        verify_ldd PG /usr/bin/progressive
         install -m 644 "$REPO/progressive/config.py" "$TARGET/etc/progressive/config.py"
     else
         echo "[6a/8] Skipping Progressive build (--skip-progressive)"
@@ -541,6 +596,7 @@ else
     if [ "$SKIP_UT" -eq 0 ]; then
         echo "[6b/8] Fetching & building underterm ($UNDERTERM_REF, Wayland)"
         rm -rf "$UT_WORK" "$TARGET/usr/src/underterm"
+        mkdir -m 0700 -p "$UT_WORK"
         git clone "$UNDERTERM_REPO" "$UT_WORK"
         git -C "$UT_WORK" checkout --detach "$UNDERTERM_REF"
         rm -rf "$UT_WORK/.git"
@@ -548,57 +604,57 @@ else
         chown -R root:root "$TARGET/usr/src/underterm"
         run_in_target /bin/bash -c '
         set -euo pipefail
-        cd /tmp/underterm-build
+        cd "$1"
         make clean && make PREFIX=/usr wayland
         make PREFIX=/usr install
-        ldd /usr/bin/underterm | grep "not found" || echo "UT_LDD_OK"
-        '
+        ' _ "$WORK_IN_TARGET/underterm-build"
+        verify_ldd UT /usr/bin/underterm
     else
         echo "[6b/8] Skipping underterm build (--skip-underterm)"
     fi
 
     echo "[6c/8] Building & installing fioren-bar"
     rm -rf "$BAR_WORK"
-    mkdir -p "$BAR_WORK"
-    cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$BAR_WORK/"
-    cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$TARGET/usr/src/fioren-bar/"
+    mkdir -m 0700 -p "$BAR_WORK"
+    cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,wifi.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$BAR_WORK/"
+    cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,wifi.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$TARGET/usr/src/fioren-bar/"
     run_in_target /bin/bash -c '
     set -euo pipefail
-    cd /tmp/fioren-bar-build
+    cd "$1"
     make clean && make
     install -m 755 fioren-bar /usr/bin/fioren-bar
     strip --strip-unneeded /usr/bin/fioren-bar 2>/dev/null || true
-    ldd /usr/bin/fioren-bar | grep "not found" || echo "BAR_LDD_OK"
-    '
+    ' _ "$WORK_IN_TARGET/fioren-bar-build"
+    verify_ldd BAR /usr/bin/fioren-bar
 
     echo "[6d/8] Building & installing fioren-fm"
     rm -rf "$FM_WORK"
-    mkdir -p "$FM_WORK"
+    mkdir -m 0700 -p "$FM_WORK"
     cp -a "$REPO/fioren-fm"/{fioren-fm.c,config.h,fs_ops.h,zip_ops.h,img_ops.h,render.h,stb_image.h,Makefile} "$FM_WORK/"
     cp -a "$REPO/fioren-fm"/{fioren-fm.c,config.h,fs_ops.h,zip_ops.h,img_ops.h,render.h,stb_image.h,Makefile} "$TARGET/usr/src/fioren-fm/"
     run_in_target /bin/bash -c '
     set -euo pipefail
-    cd /tmp/fioren-fm-build
+    cd "$1"
     make clean && make
     install -m 755 fioren-fm /usr/bin/fioren-fm
     strip --strip-unneeded /usr/bin/fioren-fm 2>/dev/null || true
-    ldd /usr/bin/fioren-fm | grep "not found" || echo "FM_LDD_OK"
-    '
+    ' _ "$WORK_IN_TARGET/fioren-fm-build"
+    verify_ldd FM /usr/bin/fioren-fm
 
     if [ "$SKIP_REC" -eq 0 ]; then
         echo "[6e/8] Building & installing fioren-rec"
         rm -rf "$REC_WORK"
-        mkdir -p "$REC_WORK"
+        mkdir -m 0700 -p "$REC_WORK"
         cp -a "$REPO/fioren-rec"/{fioren-rec.c,Makefile,wlr-screencopy-unstable-v1.xml} "$REC_WORK/"
         cp -a "$REPO/fioren-rec"/{fioren-rec.c,Makefile,wlr-screencopy-unstable-v1.xml} "$TARGET/usr/src/fioren-rec/"
         run_in_target /bin/bash -c '
         set -euo pipefail
-        cd /tmp/fioren-rec-build
+        cd "$1"
         make clean && make
         install -m 755 fioren-rec /usr/bin/fioren-rec
         strip --strip-unneeded /usr/bin/fioren-rec 2>/dev/null || true
-        ldd /usr/bin/fioren-rec | grep "not found" || echo "REC_LDD_OK"
-        '
+        ' _ "$WORK_IN_TARGET/fioren-rec-build"
+        verify_ldd REC /usr/bin/fioren-rec
     else
         echo "[6e/8] Skipping fioren-rec build"
     fi
@@ -606,35 +662,36 @@ else
     echo "[6f/8] Building & installing fioren-view"
     if run_in_target /bin/sh -c 'for p in wayland-client pangocairo cairo gobject-2.0 xkbcommon libpng16 libjpeg libwebp libpipewire-0.3; do pkg-config --exists "$p" 2>/dev/null || exit 1; done'; then
         rm -rf "$VIEW_WORK"
+        mkdir -m 0700 -p "$VIEW_WORK"
         mkdir -p "$VIEW_WORK/fioren-view" "$VIEW_WORK/fioren-bar"
         cp -a "$REPO/fioren-view"/{fioren-view.c,view_render.h,Makefile} "$VIEW_WORK/fioren-view/"
         cp -a "$REPO/fioren-bar/stb_image.h" "$VIEW_WORK/fioren-bar/"
         cp -a "$REPO/fioren-view"/{fioren-view.c,view_render.h,Makefile} "$TARGET/usr/src/fioren-view/"
         run_in_target /bin/bash -c '
         set -euo pipefail
-        cd /tmp/fioren-view-build/fioren-view
+        cd "$1/fioren-view"
         make clean && make
         install -m 755 fioren-view /usr/bin/fioren-view
         strip --strip-unneeded /usr/bin/fioren-view 2>/dev/null || true
-        ldd /usr/bin/fioren-view | grep "not found" || echo "VIEW_LDD_OK"
-        '
+        ' _ "$WORK_IN_TARGET/fioren-view-build"
+        verify_ldd VIEW /usr/bin/fioren-view
     else
         echo "WARN: libwebp/libpipewire/Wayland dev packages missing; skipping fioren-view build"
     fi
 
-    echo "[6g/8] Building & installing fioren-portal (on-demand FileChooser)"
+    echo "[6g/8] Building & installing fioren-portal (on-demand FileChooser + OpenURI)"
     rm -rf "$PORTAL_WORK"
-    mkdir -p "$PORTAL_WORK"
+    mkdir -m 0700 -p "$PORTAL_WORK"
     cp -a "$REPO/fioren-portal"/{fioren-portal.c,Makefile,org.freedesktop.portal.Desktop.service} "$PORTAL_WORK/"
     cp -a "$REPO/fioren-portal"/{fioren-portal.c,Makefile,org.freedesktop.portal.Desktop.service} "$TARGET/usr/src/fioren-portal/"
     run_in_target /bin/bash -c '
     set -euo pipefail
-    cd /tmp/fioren-portal-build
+    cd "$1"
     make clean && make
     make PREFIX=/usr install
     strip --strip-unneeded /usr/bin/fioren-portal 2>/dev/null || true
-    ldd /usr/bin/fioren-portal | grep "not found" || echo "PORTAL_LDD_OK"
-    '
+    ' _ "$WORK_IN_TARGET/fioren-portal-build"
+    verify_ldd PORTAL /usr/bin/fioren-portal
 fi
 
 if [ "$WITH_APPS" -eq 1 ]; then
@@ -645,19 +702,12 @@ if [ "$WITH_APPS" -eq 1 ]; then
     fi
     ensure_target_dns
     run_in_target su - "$TARGET_USER" -c '/usr/local/bin/fioren-nix-apps'
-    T_HOME_APPS="$(run_in_target sh -c "eval echo ~$TARGET_USER")"
-    if [ -f "$TARGET$T_HOME_APPS/.nix-profile/bin/gsr-kms-server" ]; then
-        install -o root -g root -m 0755 "$TARGET$T_HOME_APPS/.nix-profile/bin/gsr-kms-server" "$TARGET/usr/local/bin/gsr-kms-server"
-        run_in_target /bin/sh -c '
-            SETCAP="$(command -v setcap 2>/dev/null || true)"
-            [ -n "$SETCAP" ] || [ ! -x /sbin/setcap ] || SETCAP=/sbin/setcap
-            if [ -n "$SETCAP" ]; then
-                "$SETCAP" cap_sys_admin+ep /usr/local/bin/gsr-kms-server && echo "GSR_KMS_SETCAP_OK"
-            else
-                echo "WARN: setcap not found; run: doas setcap cap_sys_admin+ep /usr/local/bin/gsr-kms-server"
-            fi
-        '
-    fi
+    # Security: NEVER copy a binary from user-owned ~/.nix-profile or run root ldd /
+    # setcap cap_sys_admin+ep on user-controlled ELF binaries (local root escalation).
+    # Remove any legacy privileged copy; fioren-rec uses wf-recorder/SHM safely unless
+    # a root-built system gsr-kms-server is installed separately.
+    rm -f "$TARGET/usr/local/bin/gsr-kms-server"
+    echo "NOTE: Skipping setcap on Nix gsr-kms-server for privilege isolation; fioren-rec uses wf-recorder/SHM fallback."
 else
     echo "[7/8] Skipping extra Nix apps (pass --with-apps or run fioren-nix-apps later)"
 fi
