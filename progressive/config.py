@@ -16,13 +16,13 @@
 
 
 def _fioren_initial_wall():
+    import os
     try:
         with open("/etc/fioren-wallpaper", "r", encoding="utf-8") as f:
-            p = f.readline().strip()
-        if p:
-            with open(p, "rb"):
-                return p
-    except Exception:
+            p = os.path.expanduser(f.readline().strip())
+        if p and os.path.isfile(p):
+            return p
+    except OSError:
         pass
     return "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"
 

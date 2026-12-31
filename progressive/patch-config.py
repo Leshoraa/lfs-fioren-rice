@@ -8,13 +8,13 @@ s = open(path, "r", encoding="utf-8").read()
 
 WALL_HELPER = (
     'def _fioren_initial_wall():\n'
+    '    import os\n'
     '    try:\n'
     '        with open("/etc/fioren-wallpaper", "r", encoding="utf-8") as f:\n'
-    '            p = f.readline().strip()\n'
-    '        if p:\n'
-    '            with open(p, "rb"):\n'
-    '                return p\n'
-    '    except Exception:\n'
+    '            p = os.path.expanduser(f.readline().strip())\n'
+    '        if p and os.path.isfile(p):\n'
+    '            return p\n'
+    '    except OSError:\n'
     '        pass\n'
     '    return "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"\n'
     '\n'
@@ -23,13 +23,13 @@ WALL_HELPER = (
 
 OLD_WALL_HELPER = (
     'def _fioren_initial_wall():\n'
-    '    import os\n'
     '    try:\n'
     '        with open("/etc/fioren-wallpaper", "r", encoding="utf-8") as f:\n'
-    '            p = os.path.expanduser(f.readline().strip())\n'
-    '        if p and os.path.isfile(p):\n'
-    '            return p\n'
-    '    except OSError:\n'
+    '            p = f.readline().strip()\n'
+    '        if p:\n'
+    '            with open(p, "rb"):\n'
+    '                return p\n'
+    '    except Exception:\n'
     '        pass\n'
     '    return "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"\n'
     '\n'
@@ -85,13 +85,16 @@ if anchor in s:
         ('["MODKEY", "e", "spawn", "fioren-fm"]', '    ["MODKEY", "e", "spawn", "fioren-fm"],\n'),
         ('    ["MODKEY", "b", "spawn",', '    ["MODKEY", "b", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/firefox\\" ]; then exec \\"$HOME/.local/bin/firefox\\"; fi; exec firefox\'"],\n'),
         ('["MODKEY", "c", "spawn",', '    ["MODKEY", "c", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/codium\\" ]; then exec \\"$HOME/.local/bin/codium\\"; fi; f=\\"\\"; [ -e /proc/self/ns/user ] || f=\\"--no-sandbox\\"; exec codium --ozone-platform-hint=auto $f\'"],\n'),
+        ('["MODKEY|ALT", "c", "orbitcenter", None]', '    ["MODKEY|ALT", "c", "orbitcenter", None],\n'),
         ("RTMIN+1", '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'),
         ("RTMIN+2", '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'),
         ("RTMIN+3", '    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],\n'),
         ("RTMIN+4", '    ["ALT", "p", "spawn", "pkill -RTMIN+4 -x fioren-bar"],\n'),
+        ("XF86PowerOff", '    ["NONE", "XF86PowerOff", "spawn", "pkill -RTMIN+7 -x fioren-bar"],\n'),
         ('["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"]', '    ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],\n'),
         ('["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"]', '    ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],\n'),
         ('["NONE", "Print", "spawn", "fioren-shot full"]', '    ["NONE", "Print", "spawn", "fioren-shot full"],\n'),
+        ('["MODKEY", "r", "spawn", "fioren-rec toggle"]', '    ["MODKEY", "r", "spawn", "fioren-rec toggle"],\n'),
         ('XF86MonBrightnessUp', '    ["NONE", "XF86MonBrightnessUp", "spawn", "/usr/local/bin/brightness up"],\n'),
         ('XF86MonBrightnessDown', '    ["NONE", "XF86MonBrightnessDown", "spawn", "/usr/local/bin/brightness down"],\n'),
         ('XF86AudioRaiseVolume', '    ["NONE", "XF86AudioRaiseVolume", "spawn", "/usr/local/bin/volume up"],\n'),
@@ -100,6 +103,9 @@ if anchor in s:
         ('XF86AudioMicMute', '    ["NONE", "XF86AudioMicMute", "spawn", "/usr/local/bin/volume micmute"],\n'),
         ('XF86KbdBrightnessUp', '    ["NONE", "XF86KbdBrightnessUp", "spawn", "/usr/local/bin/fioren-hwctl kbd up"],\n'),
         ('XF86KbdBrightnessDown', '    ["NONE", "XF86KbdBrightnessDown", "spawn", "/usr/local/bin/fioren-hwctl kbd down"],\n'),
+        ('XF86KbdLightOnOff', '    ["NONE", "XF86KbdLightOnOff", "spawn", "/usr/local/bin/fioren-hwctl kbd cycle"],\n'),
+        ('["MODKEY|SHIFT", "t", "toggletouch", None]', '    ["MODKEY|SHIFT", "t", "toggletouch", None],\n'),
+        ('["MODKEY|ALT", "n", "spawn", "/usr/local/bin/fioren-hwctl numpad toggle"]', '    ["MODKEY|ALT", "n", "spawn", "/usr/local/bin/fioren-hwctl numpad toggle"],\n'),
     ]:
         if key not in s:
             s = s.replace(ins_at, ins_at + line, 1)

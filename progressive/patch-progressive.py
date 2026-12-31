@@ -45,16 +45,23 @@ def main():
         ("\nXLIBS    = xcb xcb-icccm\n", "\n# XLIBS    = xcb xcb-icccm\n"),
     ])
 
-    # 0b. src/types.h: ignore NumLock (MOD2) in keybind mask & add smooth log-space zoom state
+    # 0b. src/types.h: ignore NumLock (MOD2), add smooth zoom, per-monitor occlusion/zorder/fan state
     patch_file(root, "src/types.h", [
         (
             "#define CLEANMASK(mask)         (mask & ~WLR_MODIFIER_CAPS)",
             "#define CLEANMASK(mask)         (mask & ~(WLR_MODIFIER_CAPS | WLR_MODIFIER_MOD2))"
         ),
         (
+            "\tbool enabled;\n\tdouble z_depth;",
+            "\tbool enabled;\n\tbool want_vis;\n\tbool occ_hidden;\n\tdouble z_depth;"
+        ),
+        (
             "\tdouble pan_vx, pan_vz, pan_vyaw, pan_vpitch, pan_last_ms;\n\tbool pan_coast;\n};",
             "\tdouble pan_vx, pan_vz, pan_vyaw, pan_vpitch, pan_last_ms;\n\tbool pan_coast;\n"
-            "\tdouble zoom_cur, zoom_target;\n\tbool zoom_smoothing;\n};"
+            "\tdouble zoom_cur, zoom_target;\n\tbool zoom_smoothing;\n"
+            "\tuint64_t zorder_hash;\n"
+            "\tbool occluded;\n"
+            "\tdouble fan_rpm, fan_last_ms;\n};"
         ),
     ])
 
@@ -564,7 +571,11 @@ def main():
             "static void *\n"
             "wp_worker_main(void *arg)\n"
             "{\n"
+            "\tsigset_t sigmask;\n\n"
             "\t(void)arg;\n"
+            "\t/* Keep process signals on the main Wayland event-loop thread. */\n"
+            "\tsigfillset(&sigmask);\n"
+            "\tpthread_sigmask(SIG_BLOCK, &sigmask, NULL);\n"
             "\tfor (;;) {\n"
             "\t\tWpJob job;\n"
             "\t\tWpResult res;\n"
@@ -601,7 +612,10 @@ def main():
             "\t\twp_res_ready = true;\n"
             "\t\tif (wp_pipe[1] >= 0) {\n"
             "\t\t\tchar sig = 1;\n"
-            "\t\t\tssize_t wr = write(wp_pipe[1], &sig, 1);\n"
+            "\t\t\tssize_t wr;\n"
+            "\t\t\tdo {\n"
+            "\t\t\t\twr = write(wp_pipe[1], &sig, 1);\n"
+            "\t\t\t} while (wr < 0 && errno == EINTR);\n"
             "\t\t\t(void)wr;\n"
             "\t\t}\n"
             "\t\tpthread_mutex_unlock(&wp_mtx);\n"
@@ -617,7 +631,14 @@ def main():
             "\tstruct wlr_buffer *nb;\n\n"
             "\t(void)mask;\n"
             "\t(void)data;\n"
-            "\twhile (read(fd, drain, sizeof(drain)) > 0) {}\n"
+            "\tfor (;;) {\n"
+            "\t\tssize_t rd = read(fd, drain, sizeof(drain));\n"
+            "\t\tif (rd > 0)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (rd < 0 && errno == EINTR)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tbreak;\n"
+            "\t}\n"
             "\tpthread_mutex_lock(&wp_mtx);\n"
             "\tif (wp_res_ready) {\n"
             "\t\tres = wp_res;\n"
@@ -626,8 +647,10 @@ def main():
             "\t\thave = (res.gen == wp_req_gen);\n"
             "\t}\n"
             "\tpthread_mutex_unlock(&wp_mtx);\n"
-            "\tif (!have)\n"
+            "\tif (!have) {\n"
+            "\t\tfree(res.img.px);\n"
             "\t\treturn 0;\n"
+            "\t}\n"
             "\tif (!res.ok) {\n"
             "\t\tfprintf(stderr, \"progressive: rootimage not applied: %s\\n\", res.err);\n"
             "\t\tif (res.source == WpConfig)\n"
@@ -760,6 +783,10 @@ def main():
             "\t\twallpaper_apply_config(now);\n"
             "\t\treturn true;\n"
             "\t}\n"
+            "\tif (strpbrk(arg, \"\\r\\n\")) {\n"
+            "\t\tsnprintf(err, errlen, \"invalid wallpaper path\");\n"
+            "\t\treturn false;\n"
+            "\t}\n"
             "\twp_expand(arg, path, sizeof(path));\n"
             "\tif (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || access(path, R_OK) != 0) {\n"
             "\t\tsnprintf(err, errlen, \"cannot open '%s'\", path);\n"
@@ -803,25 +830,173 @@ def main():
             "\twp_path = NULL;\n}"
         ),
         (
+            "static void\nwp_place(Monitor *m, struct wlr_scene_buffer *n, struct wlr_buffer *buf, double mag,\n"
+            "\t\tdouble raw_x, double raw_y, float alpha)\n"
+            "{\n"
+            "\tdouble W = m->m.width, H = m->m.height;\n"
+            "\tdouble iw = buf->width, ih = buf->height;\n"
+            "\tdouble s0 = MAX(W / iw, H / ih) * mag;          /* output pixels per image pixel */\n"
+            "\tstruct wlr_fbox box;",
+            "static void\nwp_place(Monitor *m, struct wlr_scene_buffer *n, struct wlr_buffer *buf, double mag,\n"
+            "\t\tdouble raw_x, double raw_y, float alpha)\n"
+            "{\n"
+            "\tdouble W = m->m.width, H = m->m.height;\n"
+            "\tdouble iw = buf ? buf->width : 0, ih = buf ? buf->height : 0;\n"
+            "\tdouble s0;\n"
+            "\tstruct wlr_fbox box;\n\n"
+            "\tif (W <= 0.0 || H <= 0.0 || iw <= 0.0 || ih <= 0.0)\n"
+            "\t\treturn;\n"
+            "\ts0 = MAX(W / iw, H / ih) * mag;          /* output pixels per image pixel */\n"
+            "\tif (s0 <= 1e-9)\n"
+            "\t\treturn;"
+        ),
+        (
             "\tbool fading = wp_t0 > 0.0, switching = false;\n\n"
             "\tif (!m->wp_tree || (!m->wp_new && !m->wp_old))\n"
             "\t\treturn false;\n",
             "\tbool fading = wp_t0 > 0.0, switching = false;\n\n"
             "\tif (!m->wp_tree || (!m->wp_new && !m->wp_old))\n"
             "\t\treturn false;\n"
-            "\tif (world_occluded_mon == m && !fading && !m->tag_anim &&\n"
+            "\tif (m->occluded && !fading && !m->tag_anim &&\n"
             "\t\t\t!(cfg.rootimage_animations && m->mode_dur > 0.0 && now >= m->mode_t0 && now - m->mode_t0 < m->mode_dur))\n"
             "\t\treturn false;\n"
         ),
     ])
 
-    # 1. orbit.h: only add last_parent_id (for re-attaching after detach)
+    # 1. orbit.h/orbit.c: last_parent_id/prev_w/prev_h + reusable roots buffer & safe realloc/remove
     patch_file(root, "src/core/orbit.h", [
+        (
+            "\tint *by_depth;\n\tint by_depth_cap;\n\tOrbitParams p;",
+            "\tint *by_depth;\n\tint by_depth_cap;\n\tBody **roots_tmp;\n\tint roots_cap;\n\tOrbitParams p;"
+        ),
         (
             "\tint probe_skip;            /* move2 started inside this system */\n};",
             "\tint probe_skip;            /* move2 started inside this system */\n"
             "\tint last_parent_id;        /* remembered parent for toggleattach re-attach */\n"
             "\tdouble prev_w, prev_h;     /* saved size for togglefill restore */\n};"
+        ),
+    ])
+    patch_file(root, "src/core/orbit.c", [
+        (
+            "\tfree(u->bodies);\n\tfree(u->by_depth);\n\tmemset(u, 0, sizeof(*u));",
+            "\tfree(u->bodies);\n\tfree(u->by_depth);\n\tfree(u->roots_tmp);\n\tmemset(u, 0, sizeof(*u));"
+        ),
+        (
+            "\t/* counting sort by depth */\n"
+            "\tif (u->by_depth_cap < u->n) {\n"
+            "\t\tu->by_depth_cap = u->n + 16;\n"
+            "\t\tu->by_depth = realloc(u->by_depth, sizeof(int) * (size_t)u->by_depth_cap);\n"
+            "\t}",
+            "\t/* counting sort by depth */\n"
+            "\tif (u->by_depth_cap < u->n) {\n"
+            "\t\tint ncap = u->n + 16;\n"
+            "\t\tint *tmp = realloc(u->by_depth, sizeof(int) * (size_t)ncap);\n"
+            "\t\tif (!tmp)\n"
+            "\t\t\treturn;\n"
+            "\t\tu->by_depth = tmp;\n"
+            "\t\tu->by_depth_cap = ncap;\n"
+            "\t}\n"
+            "\tif (!u->by_depth)\n"
+            "\t\treturn;"
+        ),
+        (
+            "void\nuni_remove(Universe *u, Body *b)\n{\n"
+            "\tBody *kids[256];\n"
+            "\tint n, i, k;\n\n"
+            "\tn = uni_children(u, b, kids, 256);\n"
+            "\tif (n > 0) {\n"
+            "\t\tif (b->parent) {\n"
+            "\t\t\tfor (k = 0; k < n; k++)\n"
+            "\t\t\t\treparent(u, kids[k], b->parent);\n"
+            "\t\t} else {\n"
+            "\t\t\tBody *heir = kids[0];\n"
+            "\t\t\tfor (k = 1; k < n; k++)\n"
+            "\t\t\t\tif (kids[k]->w * kids[k]->h > heir->w * heir->h)\n"
+            "\t\t\t\t\their = kids[k];\n"
+            "\t\t\tfor (k = 0; k < n; k++)\n"
+            "\t\t\t\tif (kids[k] != heir)\n"
+            "\t\t\t\t\treparent(u, kids[k], heir);\n"
+            "\t\t\their->vel = b->vel;\n"
+            "\t\t\treparent(u, heir, NULL);\n"
+            "\t\t\their->kind = b->kind;\n"
+            "\t\t\their->has_settle = true;\n"
+            "\t\t\their->settle_pos = b->pos;\n"
+            "\t\t\their->settle_age = 0.0;\n"
+            "\t\t\their->immune_until = u->time + 0.8;\n"
+            "\t\t}\n"
+            "\t}",
+            "void\nuni_remove(Universe *u, Body *b)\n{\n"
+            "\tBody *kids[256];\n"
+            "\tBody *heir = NULL;\n"
+            "\tint n, i, k;\n\n"
+            "\t/* Reparent in chunks so nodes with >256 direct children never orphan any. */\n"
+            "\tif (b->parent) {\n"
+            "\t\twhile ((n = uni_children(u, b, kids, 256)) > 0) {\n"
+            "\t\t\tfor (k = 0; k < n; k++)\n"
+            "\t\t\t\treparent(u, kids[k], b->parent);\n"
+            "\t\t}\n"
+            "\t} else {\n"
+            "\t\tdouble best_area = -1.0;\n"
+            "\t\tfor (i = 0; i < u->n; i++) {\n"
+            "\t\t\tBody *c = u->bodies[i];\n"
+            "\t\t\tif (c->parent == b) {\n"
+            "\t\t\t\tdouble area = c->w * c->h;\n"
+            "\t\t\t\tif (!heir || area > best_area) {\n"
+            "\t\t\t\t\their = c;\n"
+            "\t\t\t\t\tbest_area = area;\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\tif (heir) {\n"
+            "\t\t\their->vel = b->vel;\n"
+            "\t\t\treparent(u, heir, NULL);\n"
+            "\t\t\their->kind = b->kind;\n"
+            "\t\t\their->has_settle = true;\n"
+            "\t\t\their->settle_pos = b->pos;\n"
+            "\t\t\their->settle_age = 0.0;\n"
+            "\t\t\their->immune_until = u->time + 0.8;\n"
+            "\t\t\twhile ((n = uni_children(u, b, kids, 256)) > 0) {\n"
+            "\t\t\t\tfor (k = 0; k < n; k++)\n"
+            "\t\t\t\t\treparent(u, kids[k], heir);\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        (
+            "static void\ncollide_roots(Universe *u, double h)\n{\n"
+            "\tint i, j, nroots = 0;\n"
+            "\tBody **roots = malloc(sizeof(Body *) * (size_t)(u->n + 1));\n\n"
+            "\tif (!roots)\n"
+            "\t\treturn;\n",
+            "static void\ncollide_roots(Universe *u, double h)\n{\n"
+            "\tint i, j, nroots = 0;\n"
+            "\tBody **roots;\n\n"
+            "\tif (u->n < 2)\n"
+            "\t\treturn;\n"
+            "\tif (u->roots_cap < u->n) {\n"
+            "\t\tint ncap = u->n + 16;\n"
+            "\t\tBody **tmp = realloc(u->roots_tmp, sizeof(Body *) * (size_t)ncap);\n"
+            "\t\tif (!tmp)\n"
+            "\t\t\treturn;\n"
+            "\t\tu->roots_tmp = tmp;\n"
+            "\t\tu->roots_cap = ncap;\n"
+            "\t}\n"
+            "\troots = u->roots_tmp;\n"
+        ),
+        (
+            "\t\t\t\tpair_cool_start(u, a, b);\n"
+            "\t\t\t\tpush_event(u, a, b, point, n, speed, fa + fb);\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tfree(roots);\n"
+            "}",
+            "\t\t\t\tpair_cool_start(u, a, b);\n"
+            "\t\t\t\tpush_event(u, a, b, point, n, speed, fa + fb);\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}"
         ),
     ])
 
@@ -965,6 +1140,39 @@ def main():
             "\tcam_use_curve(m, cfg.animation_curve_camera);\n"
             "\tcam_follow(&m->cam, b, now, cfg.animation_duration_camera, &to);\n"
             "\twake_monitor(m);\n}\n\n"
+            "static bool\nclient_camera_locked_fit(Monitor *m, Client *sel)\n{\n"
+            "\tdouble cur_z, fit_z, bw, bh;\n\n"
+            "\tif (!m || !sel || client_is_unmanaged(sel))\n"
+            "\t\treturn false;\n"
+            "\tif (sel->mon != m || sel->tag != m->tag)\n"
+            "\t\treturn false;\n"
+            "\tif (!client_surface(sel) || !client_surface(sel)->mapped)\n"
+            "\t\treturn false;\n"
+            "\t/* Fullscreen windows always fill the monitor 1:1 regardless of canvas zoom */\n"
+            "\tif (sel->isfullscreen)\n"
+            "\t\treturn true;\n"
+            "\t/* Only canvas windows (normal or Shift+F fill), never role=\"float\" layers */\n"
+            "\tif (sel->isfloat || !sel->body || !uni_contains(m->uni, sel->body))\n"
+            "\t\treturn false;\n"
+            "\tif (m->overview || m->pan_coast)\n"
+            "\t\treturn false;\n"
+            "\tif (cursor_mode == CurPan && pan_mon == m)\n"
+            "\t\treturn false;\n"
+            "\t/* Camera must be locked onto this exact window */\n"
+            "\tif (m->cam.follow != sel->body)\n"
+            "\t\treturn false;\n"
+            "\tcur_z = m->zoom_smoothing ? m->zoom_target : cam_goal(m).zoom;\n"
+            "\tfit_z = window_fit_zoom(m, sel->body);\n"
+            "\tif (cur_z <= 1e-6 || fit_z <= 1e-6)\n"
+            "\t\treturn false;\n"
+            "\t/* ~8% symmetric log tolerance (< one 9% zoom step) catches any deliberate zoom in/out */\n"
+            "\tif (fabs(log(cur_z / fit_z)) <= 0.08)\n"
+            "\t\treturn true;\n"
+            "\tbw = sel->body->w > 1.0 ? sel->body->w : sel->body->hx * 2.0;\n"
+            "\tbh = sel->body->h > 1.0 ? sel->body->h : sel->body->hz * 2.0;\n"
+            "\tif (bw <= m->w.width && bh <= m->w.height && fabs(log(cur_z)) <= 0.08)\n"
+            "\t\treturn true;\n"
+            "\treturn false;\n}\n\n"
             "static void\nworld_fly_to(Monitor *m, Body *b, double now, bool refit)\n"
             "{\n\tCamState to = cam_goal(m);\n\tBody *f;\n\n"
             "\tif (!b || !uni_contains(m->uni, b))\n\t\treturn;\n"
@@ -983,25 +1191,147 @@ def main():
             "\twake_monitor(m);\n}"
         ),
         (
+            "static void\nworld_attach_client(Client *c, double now)\n{\n"
+            "\tMonitor *m = c->mon;\n"
+            "\tBody *parent = NULL, *b;\n"
+            "\tconst char *role = c->role_rule ? c->role_rule : \"auto\";\n"
+            "\tV3 pos = v3(0, 0, 0), target;\n"
+            "\tdouble w = c->geom.width, h = c->geom.height;\n"
+            "\tTagState *ts;\n"
+            "\tUniverse *u;\n"
+            "\tbool shown;\n\n"
+            "\tif (!m || c->body)\n"
+            "\t\treturn;\n"
+            "\tif (c->tag < 0 || c->tag >= CFG_MAX_TAGS)\n"
+            "\t\tc->tag = m->tag;\n"
+            "\tif (!(ts = tag_ensure(m, c->tag)))\n"
+            "\t\treturn;\n"
+            "\tu = ts->uni;\n"
+            "\tshown = c->tag == m->tag;\n"
+            "\ttarget = shown ? m->cam.cur.target : ts->cam.cur.target;\n"
+            "\ttarget.y = 0.0;\n"
+            "\tif (!strcmp(role, \"planet\") || !strcmp(role, \"star\")) {\n"
+            "\t\tparent = NULL;\n"
+            "\t} else if (shown && (cfg.follow_new_windows || !strcmp(role, \"satellite\"))) {\n"
+            "\t\t/* camera locked on a system: join it */\n"
             "\t\tif (m->cam.follow && uni_contains(u, m->cam.follow))\n"
-            "\t\t\tparent = m->cam.follow;\n",
+            "\t\t\tparent = m->cam.follow;\n"
+            "\t\telse\n"
+            "\t\t\tparent = world_pick_system(m);\n"
+            "\t} else if (!shown && ts->cam.follow && uni_contains(u, ts->cam.follow) &&\n"
+            "\t\t\t(cfg.follow_new_windows || !strcmp(role, \"satellite\"))) {\n"
+            "\t\tparent = ts->cam.follow;\n"
+            "\t}\n"
+            "\tif (!parent)\n"
+            "\t\tpos = uni_find_free_rect_spot(u, target, w, h);\n"
+            "\tb = uni_add(u, c, w, h, parent, pos);\n"
+            "\tif (!b)\n"
+            "\t\treturn;\n"
+            "\tc->body = b;\n"
+            "\tif (!strcmp(role, \"star\"))\n"
+            "\t\tuni_set_kind(u, b, BODY_STAR);\n"
+            "\tc->born_ms = shown ? now : 0.0;\n"
+            "\tc->k_dirty = true;\n"
+            "\tif (!shown)\n"
+            "\t\treturn;\n"
+            "\tif (!parent)\n"
+            "\t\tworld_fly_to(m, b, now, true);\n"
+            "\telse\n"
+            "\t\tworld_fly_to(m, parent, now, true);\n}",
+            "static void\nworld_attach_client_ex(Client *c, double now, bool fly_to_new, bool keep_cam)\n{\n"
+            "\tMonitor *m = c->mon;\n"
+            "\tBody *parent = NULL, *b;\n"
+            "\tconst char *role = c->role_rule ? c->role_rule : \"auto\";\n"
+            "\tV3 pos = v3(0, 0, 0), target;\n"
+            "\tdouble w = c->geom.width, h = c->geom.height;\n"
+            "\tTagState *ts;\n"
+            "\tUniverse *u;\n"
+            "\tbool shown;\n\n"
+            "\tif (!m || c->body)\n"
+            "\t\treturn;\n"
+            "\tif (c->tag < 0 || c->tag >= CFG_MAX_TAGS)\n"
+            "\t\tc->tag = m->tag;\n"
+            "\tif (!(ts = tag_ensure(m, c->tag)))\n"
+            "\t\treturn;\n"
+            "\tu = ts->uni;\n"
+            "\tshown = c->tag == m->tag;\n"
+            "\ttarget = shown ? m->cam.cur.target : ts->cam.cur.target;\n"
+            "\ttarget.y = 0.0;\n"
+            "\tif (!strcmp(role, \"planet\") || !strcmp(role, \"star\")) {\n"
+            "\t\tparent = NULL;\n"
+            "\t} else if (shown && (cfg.follow_new_windows || !strcmp(role, \"satellite\"))) {\n"
+            "\t\t/* camera locked on a system: join it */\n"
             "\t\tif (m->cam.follow && uni_contains(u, m->cam.follow))\n"
             "\t\t\tparent = follow_target(m, m->cam.follow);\n"
+            "\t\telse\n"
+            "\t\t\tparent = world_pick_system(m);\n"
+            "\t} else if (!shown && ts->cam.follow && uni_contains(u, ts->cam.follow) &&\n"
+            "\t\t\t(cfg.follow_new_windows || !strcmp(role, \"satellite\"))) {\n"
+            "\t\tparent = ts->cam.follow;\n"
+            "\t}\n"
+            "\tif (!parent)\n"
+            "\t\tpos = uni_find_free_rect_spot(u, target, w, h);\n"
+            "\tb = uni_add(u, c, w, h, parent, pos);\n"
+            "\tif (!b)\n"
+            "\t\treturn;\n"
+            "\tc->body = b;\n"
+            "\tif (!strcmp(role, \"star\"))\n"
+            "\t\tuni_set_kind(u, b, BODY_STAR);\n"
+            "\tc->born_ms = shown ? now : 0.0;\n"
+            "\tc->k_dirty = true;\n"
+            "\tif (!shown || keep_cam)\n"
+            "\t\treturn;\n"
+            "\tif (fly_to_new)\n"
+            "\t\tworld_fly_to_window(m, b, now);\n"
+            "\telse if (!parent)\n"
+            "\t\tworld_fly_to(m, b, now, true);\n"
+            "\telse\n"
+            "\t\tworld_fly_to(m, parent, now, true);\n}\n\n"
+            "static void\nworld_attach_client(Client *c, double now)\n{\n"
+            "\tworld_attach_client_ex(c, now, false, false);\n}"
         ),
         (
-            "\tif (!parent)\n"
-            "\t\tworld_fly_to(m, b, now, true);\n"
-            "\telse\n"
-            "\t\tworld_fly_to(m, parent, now, true);\n",
-            "\tif (!parent)\n"
-            "\t\tworld_fly_to(m, b, now, true);\n"
-            "\telse\n"
-            "\t\tworld_fly_to(m, parent, now, true);\n"
+            "\t\te = curve_eval(&cfg.animation_curve_impact, p);\n"
+            "\t\trad = 12.0 + reach * e;\n"
+            "\t\tfall = 0.55 + 0.45 * sqrt(12.0 / rad);\n"
+            "\t\tth = MAX(1, (int)lround(1.0 + 5.0 * s->strength * (1.0 - p)));\n"
+            "\t\ta1 = (float)(pow(1.0 - p, 1.5) * (0.35 + 0.65 * s->strength) * fall);\n"
+            "\t\tshock_ring_draw(m, s->ring, sx, sy, rad, th, a1);\n\n"
+            "\t\tp2 = (p - 0.14) / 0.86;\n"
+            "\t\tif (p2 > 0.0) {\n"
+            "\t\t\te2 = curve_eval(&cfg.animation_curve_impact, p2);\n"
+            "\t\t\trad2 = 8.0 + 0.7 * reach * e2;\n",
+            "\t\te = curve_eval(&cfg.animation_curve_impact, p);\n"
+            "\t\trad = MAX(1.0, 12.0 + reach * e);\n"
+            "\t\tfall = 0.55 + 0.45 * sqrt(12.0 / rad);\n"
+            "\t\tth = MAX(1, (int)lround(1.0 + 5.0 * s->strength * (1.0 - p)));\n"
+            "\t\ta1 = (float)(pow(1.0 - p, 1.5) * (0.35 + 0.65 * s->strength) * fall);\n"
+            "\t\tshock_ring_draw(m, s->ring, sx, sy, rad, th, a1);\n\n"
+            "\t\tp2 = (p - 0.14) / 0.86;\n"
+            "\t\tif (p2 > 0.0) {\n"
+            "\t\t\te2 = curve_eval(&cfg.animation_curve_impact, p2);\n"
+            "\t\t\trad2 = MAX(1.0, 8.0 + 0.7 * reach * e2);\n"
+        ),
+        (
+            "static bool\nworld_disband(Monitor *m, Body *b, double now)\n{\n"
+            "\tdouble reach = b->ext > b->r ? b->ext : b->r;\n\n"
+            "\tif (!uni_disband(m->uni, b))\n"
+            "\t\treturn false;\n"
+            "\tworld_burst(m, b, now, reach * 0.35, 0.3f);\n"
+            "\treturn true;\n}",
+            "static bool\nworld_disband(Monitor *m, Body *b, double now)\n{\n"
+            "\tClient *cb = b ? body_client(b) : NULL;\n"
+            "\tUniverse *u = cb ? client_uni(cb) : m->uni;\n"
+            "\tdouble reach = b->ext > b->r ? b->ext : b->r;\n\n"
+            "\tif (!u || !uni_disband(u, b))\n"
+            "\t\treturn false;\n"
+            "\tif (u == m->uni)\n"
+            "\t\tworld_burst(m, b, now, reach * 0.35, 0.3f);\n"
+            "\treturn true;\n}"
         ),
         (
             "static bool world_clients_moved;",
-            "static bool world_clients_moved;\n"
-            "static Monitor *world_occluded_mon;\n\n"
+            "static bool world_clients_moved;\n\n"
             "static int\n"
             "client_frustum_pad(void)\n"
             "{\n"
@@ -1027,50 +1357,45 @@ def main():
             "static bool\n"
             "world_cull_occluded(Monitor *m)\n"
             "{\n"
-            "\tbool was_occ = (world_occluded_mon == m);\n"
+            "\tbool was_occ = m->occluded;\n"
             "\tstruct wlr_box occ[32];\n"
             "\tint nocc = 0, pad = client_frustum_pad();\n"
             "\tbool fs_cover = false;\n"
             "\tstruct wlr_scene_node *node;\n"
             "\tClient *c;\n\n"
-            "\tif (m->tag_anim) {\n"
-            "\t\tif (was_occ)\n"
-            "\t\t\tworld_occluded_mon = NULL;\n"
-            "\t\treturn was_occ;\n"
-            "\t}\n"
-            "\tif (was_occ)\n"
-            "\t\tworld_occluded_mon = NULL;\n\n"
-            "\t/* Fullscreen opaque window in LyrFS hides all LyrWin and LyrFloat windows behind it */\n"
+            "\tm->occluded = false;\n"
             "\twl_list_for_each(c, &clients, link) {\n"
-            "\t\tif (c->mon == m && c->tag == m->tag && c->isfullscreen && c->enabled &&\n"
-            "\t\t\t\tc->scene && c->scene->node.enabled && client_is_full_opaque(c) &&\n"
-            "\t\t\t\twlr_box_contains_box(&c->geom, &m->m)) {\n"
+            "\t\tif (c->mon == m)\n"
+            "\t\t\tc->occ_hidden = false;\n"
+            "\t}\n"
+            "\tif (m->tag_anim)\n"
+            "\t\treturn was_occ;\n\n"
+            "\t/* Fullscreen opaque window in LyrFS hides all non-fullscreen windows behind it */\n"
+            "\twl_list_for_each(c, &clients, link) {\n"
+            "\t\tif (c->mon == m && c->tag == m->tag && c->isfullscreen && c->want_vis &&\n"
+            "\t\t\t\tclient_is_full_opaque(c) && wlr_box_contains_box(&c->geom, &m->m)) {\n"
             "\t\t\tfs_cover = true;\n"
             "\t\t\tbreak;\n"
             "\t\t}\n"
             "\t}\n"
             "\tif (fs_cover) {\n"
             "\t\twl_list_for_each(c, &clients, link) {\n"
-            "\t\t\tif (c->mon == m && c->tag == m->tag && !c->isfullscreen && c->enabled)\n"
-            "\t\t\t\tclient_hide_node(c);\n"
+            "\t\t\tif (c->mon == m && c->tag == m->tag && !c->isfullscreen)\n"
+            "\t\t\t\tc->occ_hidden = true;\n"
             "\t\t}\n"
-            "\t\tworld_occluded_mon = m;\n"
+            "\t\tm->occluded = true;\n"
             "\t\treturn false;\n"
             "\t}\n\n"
-            "\t/* Walk LyrWin front-to-back: cull windows fully hidden by opaque ones in front */\n"
+            "\t/* Walk LyrWin front-to-back in O(N) using node->data directly */\n"
             "\twl_list_for_each_reverse(node, &layers[LyrWin]->children, link) {\n"
-            "\t\tClient *hit = NULL;\n"
+            "\t\tClient *hit = node->data;\n"
             "\t\tstruct wlr_box cb, sb, vis;\n"
             "\t\tint j;\n"
             "\t\tbool hidden = false;\n\n"
-            "\t\twl_list_for_each(c, &clients, link) {\n"
-            "\t\t\tif (c->scene && &c->scene->node == node) {\n"
-            "\t\t\t\thit = c;\n"
-            "\t\t\t\tbreak;\n"
-            "\t\t\t}\n"
-            "\t\t}\n"
-            "\t\tif (!hit || hit->mon != m || hit->tag != m->tag || hit->isfullscreen || hit->isfloat ||\n"
-            "\t\t\t\t!hit->enabled || !node->enabled)\n"
+            "\t\tif (!hit || hit->type == LayerShell || !hit->scene || &hit->scene->node != node)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (hit->mon != m || hit->tag != m->tag || hit->isfullscreen || hit->isfloat ||\n"
+            "\t\t\t\t!hit->want_vis)\n"
             "\t\t\tcontinue;\n"
             "\t\tcb = (struct wlr_box){\n"
             "\t\t\thit->geom.x, hit->geom.y,\n"
@@ -1087,7 +1412,7 @@ def main():
             "\t\t\t}\n"
             "\t\t}\n"
             "\t\tif (hidden) {\n"
-            "\t\t\tclient_hide_node(hit);\n"
+            "\t\t\thit->occ_hidden = true;\n"
             "\t\t\tcontinue;\n"
             "\t\t}\n"
             "\t\tif (client_is_full_opaque(hit) && hit->cut_l == 0 && hit->cut_r == 0 && nocc < 32) {\n"
@@ -1099,12 +1424,122 @@ def main():
             "\t\t\tif (inner.width > 0 && inner.height > 0) {\n"
             "\t\t\t\tocc[nocc++] = inner;\n"
             "\t\t\t\tif (wlr_box_contains_box(&inner, &m->m))\n"
-            "\t\t\t\t\tworld_occluded_mon = m;\n"
+            "\t\t\t\t\tm->occluded = true;\n"
             "\t\t\t}\n"
             "\t\t}\n"
             "\t}\n"
-            "\treturn was_occ && world_occluded_mon != m;\n"
+            "\treturn was_occ && !m->occluded;\n"
             "}"
+        ),
+        (
+            "\t\tif (!r || r->k <= 0.0)\n"
+            "\t\t\tcontinue;       /* nothing to follow */\n"
+            "\t\tif (!r->scene->node.enabled) {\n"
+            "\t\t\tif (c->enabled) {\n"
+            "\t\t\t\tc->enabled = false;\n"
+            "\t\t\t\twlr_scene_node_set_enabled(&c->scene->node, false);\n"
+            "\t\t\t}\n"
+            "\t\t\tcontinue;\n"
+            "\t\t}",
+            "\t\tif (!r || r->k <= 0.0) {\n"
+            "\t\t\tc->want_vis = true;\n"
+            "\t\t\tcontinue;       /* standalone float: visibility applied after occlusion pass */\n"
+            "\t\t}\n"
+            "\t\tif (!r->want_vis) {\n"
+            "\t\t\tc->want_vis = false;\n"
+            "\t\t\tcontinue;\n"
+            "\t\t}"
+        ),
+        (
+            "\t\tif (vis != c->enabled) {\n"
+            "\t\t\tc->enabled = vis;\n"
+            "\t\t\twlr_scene_node_set_enabled(&c->scene->node, vis);\n"
+            "\t\t}\n"
+            "\t\tif (!vis)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tchanged = fabs(c->k - k) > 1e-6 || c->geom.x != m->m.x + x || c->geom.y != m->m.y + y;",
+            "\t\tc->want_vis = vis;\n"
+            "\t\tif (!vis)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tchanged = fabs(c->k - k) > 1e-6 || c->geom.x != m->m.x + x || c->geom.y != m->m.y + y;"
+        ),
+        (
+            "\t\tif (vis != c->enabled) {\n"
+            "\t\t\tc->enabled = vis;\n"
+            "\t\t\twlr_scene_node_set_enabled(&c->scene->node, vis);\n"
+            "\t\t}\n"
+            "\t\tif (!vis)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (fabs(c->k - k) > 1e-6)\n"
+            "\t\t\tworld_clients_moved = true;\n"
+            "\t\tc->cut_l = cut_l;\n"
+            "\t\tc->cut_r = cut_r;\n"
+            "\t\t{\n"
+            "\t\t\tPgScaleData d = { .client = c, .zoom = k, .scale_x = k, .scale_y = k };\n\n"
+            "\t\t\tclient_get_clip(c, &d.clip);\n"
+            "\t\t\twlr_scene_node_for_each_buffer(&c->scene_surface->node, pg_canvas_buffer_apply, &d);\n"
+            "\t\t\tpg_canvas_popups(c, k, k, (int)lround(c->bw * k));\n"
+            "\t\t\tif (c->k_dirty || decor_sig(c, k) != c->dsig) {\n"
+            "\t\t\t\tdecor_apply(c, k);\n"
+            "\t\t\t\tc->k = k;\n"
+            "\t\t\t\tc->k_dirty = false;\n"
+            "\t\t\t}\n"
+            "\t\t}",
+            "\t\tc->want_vis = vis;\n"
+            "\t\tif (!vis)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (fabs(c->k - k) > 1e-6)\n"
+            "\t\t\tworld_clients_moved = true;\n"
+            "\t\tc->cut_l = cut_l;\n"
+            "\t\tc->cut_r = cut_r;\n"
+            "\t\t{\n"
+            "\t\t\tPgScaleData d = { .client = c, .zoom = k, .scale_x = k, .scale_y = k };\n\n"
+            "\t\t\tclient_get_clip(c, &d.clip);\n"
+            "\t\t\twlr_scene_node_for_each_buffer(&c->scene_surface->node, pg_canvas_buffer_apply, &d);\n"
+            "\t\t\tpg_canvas_popups(c, k, k, (int)lround(c->bw * k));\n"
+            "\t\t\tif (c->k_dirty || decor_sig(c, k) != c->dsig) {\n"
+            "\t\t\t\tdecor_apply(c, k);\n"
+            "\t\t\t\tc->k_dirty = false;\n"
+            "\t\t\t}\n"
+            "\t\t\tc->k = k;\n"
+            "\t\t}"
+        ),
+        (
+            "\t\t\tif (c->k_dirty || decor_sig(c, k) != c->dsig) {\n"
+            "\t\t\t\tdecor_apply(c, k);\n"
+            "\t\t\t\tc->k = k;\n"
+            "\t\t\t\tc->k_dirty = false;\n"
+            "\t\t\t}",
+            "\t\t\tif (c->k_dirty || decor_sig(c, k) != c->dsig) {\n"
+            "\t\t\t\tdecor_apply(c, k);\n"
+            "\t\t\t\tc->k_dirty = false;\n"
+            "\t\t\t}\n"
+            "\t\t\tc->k = k;"
+        ),
+        (
+            "\tif (n > 1 || (n == 1 && m->tag_anim)) {\n"
+            "\t\tstatic uint64_t last_hash;\n"
+            "\t\tuint64_t hash = 1469598103934665603ull;\n\n"
+            "\t\tqsort(order, (size_t)n, sizeof(order[0]), zcmp);\n"
+            "\t\tfor (i = 0; i < n; i++)\n"
+            "\t\t\thash = (hash ^ (uint64_t)(uintptr_t)order[i]) * 1099511628211ull;\n"
+            "\t\tif (hash != last_hash || m->tag_anim) {\n"
+            "\t\t\tlast_hash = hash;\n"
+            "\t\t\tfor (i = 0; i < n; i++)\n"
+            "\t\t\t\twlr_scene_node_raise_to_top(&order[i]->scene->node);\n"
+            "\t\t}\n"
+            "\t}",
+            "\tif (n > 1 || (n == 1 && m->tag_anim)) {\n"
+            "\t\tuint64_t hash = 1469598103934665603ull;\n\n"
+            "\t\tqsort(order, (size_t)n, sizeof(order[0]), zcmp);\n"
+            "\t\tfor (i = 0; i < n; i++)\n"
+            "\t\t\thash = (hash ^ (uint64_t)(uintptr_t)order[i]) * 1099511628211ull;\n"
+            "\t\tif (hash != m->zorder_hash || m->tag_anim) {\n"
+            "\t\t\tm->zorder_hash = hash;\n"
+            "\t\t\tfor (i = 0; i < n; i++)\n"
+            "\t\t\t\twlr_scene_node_raise_to_top(&order[i]->scene->node);\n"
+            "\t\t}\n"
+            "\t}"
         ),
         (
             "\t\tvb = (struct wlr_box){ x - 120, y - 120, vw + 240, vh + 240 };\n"
@@ -1125,6 +1560,23 @@ def main():
             "\t\tvis = vis && wlr_box_intersection(&isect, &vb, &mon_box);"
         ),
         (
+            "\t\tif (!c->body || c->isfullscreen || !client_surface(c) || !client_surface(c)->mapped) {",
+            "\t\tif (!c->body || c->isfullscreen || !client_surface(c) || !client_surface(c)->mapped) {\n"
+            "\t\t\tc->want_vis = (c->tag == m->tag && c->isfullscreen && client_surface(c) && client_surface(c)->mapped);"
+        ),
+        (
+            "\t\tif (c->tag != m->tag && !leaving) {\n"
+            "\t\t\tclient_hide_node(c);\n"
+            "\t\t\tcontinue;\n"
+            "\t\t}",
+            "\t\tif (c->tag != m->tag && !leaving) {\n"
+            "\t\t\tc->want_vis = false;\n"
+            "\t\t\tc->occ_hidden = false;\n"
+            "\t\t\tclient_hide_node(c);\n"
+            "\t\t\tcontinue;\n"
+            "\t\t}"
+        ),
+        (
             "\tif (world_place_floats(m, now))\n"
             "\t\tmore = true;\n"
             "\tworld_place_unmanaged(m);\n"
@@ -1133,6 +1585,26 @@ def main():
             "\t\tmore = true;\n"
             "\tif (world_cull_occluded(m))\n"
             "\t\tmore = true;\n"
+            "\t/* Apply scene enable state exactly once per frame to avoid damage thrashing */\n"
+            "\twl_list_for_each(c, &clients, link) {\n"
+            "\t\tbool leaving = m->tag_anim && c->tag == m->tag_prev && c->tag != m->tag && tag_keeps_leaving(m);\n"
+            "\t\tbool fvis;\n\n"
+            "\t\tif (c->mon != m || !c->scene || client_is_unmanaged(c))\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (c->isfullscreen)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (c->tag != m->tag && !leaving)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (!client_surface(c) || !client_surface(c)->mapped)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (!c->isfloat && !c->body)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tfvis = c->want_vis && !c->occ_hidden;\n"
+            "\t\tif (fvis != c->enabled) {\n"
+            "\t\t\tc->enabled = fvis;\n"
+            "\t\t\twlr_scene_node_set_enabled(&c->scene->node, fvis);\n"
+            "\t\t}\n"
+            "\t}\n"
             "\tworld_place_unmanaged(m);\n"
             "\treturn more;"
         ),
@@ -1140,7 +1612,7 @@ def main():
             "\trings_frame(m, dt, now);\n"
             "\tif (m->rings_pending)\n"
             "\t\tmore = true;\n",
-            "\tif (world_occluded_mon != m || m->tag_anim) {\n"
+            "\tif (!m->occluded || m->tag_anim) {\n"
             "\t\trings_frame(m, dt, now);\n"
             "\t\tif (m->rings_pending)\n"
             "\t\t\tmore = true;\n"
@@ -1148,25 +1620,128 @@ def main():
         ),
         (
             "\tstars_update(m, now);\n",
-            "\tif (world_occluded_mon != m || m->tag_anim)\n"
+            "\tif (!m->occluded || m->tag_anim)\n"
             "\t\tstars_update(m, now);\n"
         ),
-        ('static void\nraster_segment(PixBuf *p, double x0, double y0, double x1, double y1, double half,\n\t\tconst float *rgb, float alpha)\n{\n\tint w = p->base.width, h = p->base.height;\n\tint minx = (int)floor(MIN(x0, x1) - half - 1), maxx = (int)ceil(MAX(x0, x1) + half + 1);\n\tint miny = (int)floor(MIN(y0, y1) - half - 1), maxy = (int)ceil(MAX(y0, y1) + half + 1);\n\tdouble dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy;\n\tint x, y;\n\n\tminx = MAX(minx, 0);\n\tminy = MAX(miny, 0);\n\tmaxx = MIN(maxx, w - 1);\n\tmaxy = MIN(maxy, h - 1);\n\tfor (y = miny; y <= maxy; y++) {\n\t\tfor (x = minx; x <= maxx; x++) {\n\t\t\tdouble px = x + 0.5 - x0, py = y + 0.5 - y0;\n\t\t\tdouble t = len2 > 1e-9 ? (px * dx + py * dy) / len2 : 0.0, d, cov;\n\t\t\tuint32_t *dst = &p->px[(size_t)y * (p->stride / 4) + (size_t)x];\n\t\t\tuint32_t a, r, g, b, old_a;\n\n\t\t\tt = t < 0 ? 0 : (t > 1 ? 1 : t);\n\t\t\t{\n\t\t\t\tdouble ex = px - t * dx, ey = py - t * dy;\n\n\t\t\t\td = sqrt(ex * ex + ey * ey);\n\t\t\t}\n\t\t\tcov = half + 0.5 - d;\n\t\t\tif (cov <= 0.0)\n\t\t\t\tcontinue;\n\t\t\tcov = cov > 1.0 ? 1.0 : cov;\n\t\t\ta = (uint32_t)(cov * alpha * 255.0 + 0.5);\n\t\t\told_a = *dst >> 24;\n\t\t\tif (a <= old_a)\n\t\t\t\tcontinue;\n\t\t\tr = (uint32_t)(rgb[0] * a + 0.5);\n\t\t\tg = (uint32_t)(rgb[1] * a + 0.5);\n\t\t\tb = (uint32_t)(rgb[2] * a + 0.5);\n\t\t\t*dst = (a << 24) | (r << 16) | (g << 8) | b;\n\t\t}\n\t}\n}', 'static inline void\nring_put_px(PixBuf *p, int x, int y, double cov, const float *rgb, float alpha)\n{\n\tuint32_t *dst = &p->px[(size_t)y * (p->stride / 4) + (size_t)x];\n\tuint32_t a, r, g, b;\n\n\tif (cov <= 0.0)\n\t\treturn;\n\tif (cov > 1.0)\n\t\tcov = 1.0;\n\ta = (uint32_t)(cov * alpha * 255.0 + 0.5);\n\tif (a <= (*dst >> 24))\n\t\treturn;\n\tr = (uint32_t)(rgb[0] * a + 0.5);\n\tg = (uint32_t)(rgb[1] * a + 0.5);\n\tb = (uint32_t)(rgb[2] * a + 0.5);\n\t*dst = (a << 24) | (r << 16) | (g << 8) | b;\n}\n\nstatic void\nraster_segment(PixBuf *p, double x0, double y0, double x1, double y1, double half,\n\t\tconst float *rgb, float alpha)\n{\n\tint w = p->base.width, h = p->base.height;\n\tdouble dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy;\n\tdouble pad = half + 0.75;\n\n\tif (len2 < 1e-6)\n\t\treturn;\n\tif (fabs(dx) >= fabs(dy)) {\n\t\tdouble slope = dy / dx;\n\t\tdouble py_span = pad * sqrt(len2) / fabs(dx) + 0.5;\n\t\tdouble lo_y = MIN(y0, y1) - pad, hi_y = MAX(y0, y1) + pad;\n\t\tint xstart = MAX(0, (int)floor(MIN(x0, x1) - pad));\n\t\tint xend = MIN(w - 1, (int)ceil(MAX(x0, x1) + pad));\n\t\tint x, y;\n\n\t\tfor (x = xstart; x <= xend; x++) {\n\t\t\tdouble px = x + 0.5 - x0;\n\t\t\tdouble yc = y0 + px * slope;\n\t\t\tint ystart = MAX(0, (int)floor(MAX(lo_y, yc - py_span)));\n\t\t\tint yend = MIN(h - 1, (int)ceil(MIN(hi_y, yc + py_span)));\n\n\t\t\tfor (y = ystart; y <= yend; y++) {\n\t\t\t\tdouble py = y + 0.5 - y0;\n\t\t\t\tdouble t = clampd((px * dx + py * dy) / len2, 0.0, 1.0);\n\t\t\t\tdouble ex = px - t * dx, ey = py - t * dy;\n\n\t\t\t\tring_put_px(p, x, y, half + 0.5 - sqrt(ex * ex + ey * ey), rgb, alpha);\n\t\t\t}\n\t\t}\n\t} else {\n\t\tdouble inv = dx / dy;\n\t\tdouble px_span = pad * sqrt(len2) / fabs(dy) + 0.5;\n\t\tdouble lo_x = MIN(x0, x1) - pad, hi_x = MAX(x0, x1) + pad;\n\t\tint ystart = MAX(0, (int)floor(MIN(y0, y1) - pad));\n\t\tint yend = MIN(h - 1, (int)ceil(MAX(y0, y1) + pad));\n\t\tint x, y;\n\n\t\tfor (y = ystart; y <= yend; y++) {\n\t\t\tdouble py = y + 0.5 - y0;\n\t\t\tdouble xc = x0 + py * inv;\n\t\t\tint xstart = MAX(0, (int)floor(MAX(lo_x, xc - px_span)));\n\t\t\tint xend = MIN(w - 1, (int)ceil(MIN(hi_x, xc + px_span)));\n\n\t\t\tfor (x = xstart; x <= xend; x++) {\n\t\t\t\tdouble px = x + 0.5 - x0;\n\t\t\t\tdouble t = clampd((px * dx + py * dy) / len2, 0.0, 1.0);\n\t\t\t\tdouble ex = px - t * dx, ey = py - t * dy;\n\n\t\t\t\tring_put_px(p, x, y, half + 0.5 - sqrt(ex * ex + ey * ey), rgb, alpha);\n\t\t\t}\n\t\t}\n\t}\n}\n\nstatic void\nraster_circle_aa(PixBuf *p, double cx, double cy, double rad, double half,\n\t\tconst float *rgb, float alpha)\n{\n\tint w = p->base.width, h = p->base.height;\n\tdouble pad = half + 0.75;\n\tdouble ro = rad + pad, ri = MAX(0.0, rad - pad);\n\tdouble ro2 = ro * ro, ri2 = ri * ri;\n\tint y0 = MAX(0, (int)floor(cy - ro)), y1 = MIN(h - 1, (int)ceil(cy + ro));\n\tint x, y;\n\n\tif (rad < 1.0)\n\t\treturn;\n\tfor (y = y0; y <= y1; y++) {\n\t\tdouble dy = y + 0.5 - cy, dy2 = dy * dy;\n\t\tdouble dxo, dxi;\n\t\tint xa, xb;\n\n\t\tif (dy2 >= ro2)\n\t\t\tcontinue;\n\t\tdxo = sqrt(ro2 - dy2);\n\t\tif (dy2 >= ri2) {\n\t\t\txa = MAX(0, (int)floor(cx - dxo));\n\t\t\txb = MIN(w - 1, (int)ceil(cx + dxo));\n\t\t\tfor (x = xa; x <= xb; x++) {\n\t\t\t\tdouble dx = x + 0.5 - cx;\n\t\t\t\tring_put_px(p, x, y, half + 0.5 - fabs(sqrt(dx * dx + dy2) - rad), rgb, alpha);\n\t\t\t}\n\t\t} else {\n\t\t\tdxi = sqrt(ri2 - dy2);\n\t\t\txa = MAX(0, (int)floor(cx - dxo));\n\t\t\txb = MIN(w - 1, (int)ceil(cx - dxi));\n\t\t\tfor (x = xa; x <= xb; x++) {\n\t\t\t\tdouble dx = x + 0.5 - cx;\n\t\t\t\tring_put_px(p, x, y, half + 0.5 - fabs(sqrt(dx * dx + dy2) - rad), rgb, alpha);\n\t\t\t}\n\t\t\txa = MAX(0, (int)floor(cx + dxi));\n\t\t\txb = MIN(w - 1, (int)ceil(cx + dxo));\n\t\t\tfor (x = xa; x <= xb; x++) {\n\t\t\t\tdouble dx = x + 0.5 - cx;\n\t\t\t\tring_put_px(p, x, y, half + 0.5 - fabs(sqrt(dx * dx + dy2) - rad), rgb, alpha);\n\t\t\t}\n\t\t}\n\t}\n}'),
-        ('static void\nrings_frame(Monitor *m, double dt, double now)\n{\n\tRing *r, *tmp;\n\tint i;\n\n\tring_cpu_budget = ring_force_cpu ? 1 << 20 : RING_CPU_BUDGET;\n\tring_instant = m->rings_born_full;\n\tm->rings_born_full = false;\n\tm->rings_pending = false;\n\twl_list_for_each(r, &m->rings, link)\n\t\tr->seen = false;\n\tif (m->orbits_visible && cfg.orbit_visible) {\n\t\tfor (i = 0; i < m->uni->n; i++) {\n\t\t\tBody *p = m->uni->bodies[i], *kids[256];\n\t\t\tint n, k;\n\n\t\t\tif (!(n = uni_children(m->uni, p, kids, 256)))\n\t\t\t\tcontinue;\n\t\t\tif (p->kind == BODY_STAR) {\n\t\t\t\tfor (k = 0; k < n; k++)\n\t\t\t\t\tring_update(m, p, kids[k], kids[k]->ring_r, dt, now);\n\t\t\t} else {\n\t\t\t\tring_update(m, p, NULL, kids[0]->ring_r, dt, now);\n\t\t\t}\n\t\t}\n\t}\n\twl_list_for_each_safe(r, tmp, &m->rings, link) {\n\t\tif (r->seen)\n\t\t\tcontinue;\n\t\tr->alpha -= (float)(dt * 1000.0 / MAX(60, cfg.animation_duration_orbit));\n\t\tif (r->alpha <= 0.0f) {\n\t\t\tring_destroy(r);\n\t\t\tcontinue;\n\t\t}\n\t\t/* fading out: keep the last geometry, only change opacity */\n\t\t{\n\t\t\tfloat a = (float)curve_eval(&cfg.animation_curve_opafadeout, r->alpha);\n\t\t\tfloat base[4] = { cfg.orbit_color[0], cfg.orbit_color[1], cfg.orbit_color[2], 1 };\n\t\t\tif (r->line)\n\t\t\t\trect_set_rgba(r->line, base, (float)cfg.orbit_opacity * a);\n\t\t\tif (r->glow)\n\t\t\t\trect_set_rgba(r->glow, base, (float)cfg.orbit_glow_opacity * a);\n\t\t\tif (r->cpu)\n\t\t\t\twlr_scene_buffer_set_opacity(r->cpu, a);\n\t\t}\n\t}\n}', 'static void\nring_raster_persp(PixBuf *pb, Monitor *m, Body *parent, double radius,\n\t\tdouble glow_w, double half, const float *rgb, float line_a, float glow_a)\n{\n\tstatic double vx[225], vy[225], vz[225];\n\tstatic double sx0[224], sy0[224], sx1[224], sy1[224], sz[224];\n\tstatic bool seg[224];\n\tdouble inc = DEG2RAD(m->uni->p.inclination);\n\tdouble zmin = 1e30, zmax = -1e30;\n\tdouble cx, cy, cs, depth, focal, znear;\n\tint i, n, pad = (int)ceil(glow_w / 2.0 + cfg.orbit_thickness) + 2;\n\tdouble vx0 = -pad, vy0 = -pad, vx1 = pb->base.width + pad, vy1 = pb->base.height + pad;\n\tV3 eye, br, bu, bf;\n\tbool have_center;\n\n\thave_center = world_project(m, parent->pos, &cx, &cy, &cs, &depth);\n\tn = have_center ? (int)clampd(ceil(2.0 * M_PI * radius * cs / 28.0), 48, 224) : 128;\n\tmon_center(m, &cx, &cy);\n\tcam_basis(&m->cam, &eye, &br, &bu, &bf);\n\tfocal = m->cam.cur.zoom * m->cam.cur.dist;\n\tznear = m->cam.cur.dist * 0.03 + 1.0;\n\tfor (i = 0; i <= n; i++) {\n\t\tdouble ang = 2.0 * M_PI * (i % n) / n;\n\t\tV3 p = v3_add(parent->pos, v3(radius * cos(ang), radius * sin(ang) * sin(inc),\n\t\t\tradius * sin(ang) * cos(inc)));\n\t\tV3 v = v3_sub(p, eye);\n\n\t\tvx[i] = v3_dot(v, br);\n\t\tvy[i] = v3_dot(v, bu);\n\t\tvz[i] = v3_dot(v, bf);\n\t}\n\tfor (i = 0; i < n; i++) {\n\t\tdouble ax = vx[i], ay = vy[i], az = vz[i], bx = vx[i + 1], by = vy[i + 1], bz = vz[i + 1];\n\t\tdouble x0, y0, x1, y1;\n\n\t\tseg[i] = false;\n\t\tif (!clip_near(&ax, &ay, &az, &bx, &by, &bz, znear))\n\t\t\tcontinue;\n\t\tx0 = cx + ax * focal / az;\n\t\ty0 = cy - ay * focal / az;\n\t\tx1 = cx + bx * focal / bz;\n\t\ty1 = cy - by * focal / bz;\n\t\tif (!clip_rect(&x0, &y0, &x1, &y1, vx0, vy0, vx1, vy1))\n\t\t\tcontinue;\n\t\tsx0[i] = x0; sy0[i] = y0; sx1[i] = x1; sy1[i] = y1;\n\t\tsz[i] = (az + bz) * 0.5;\n\t\tseg[i] = true;\n\t\tzmin = MIN(zmin, sz[i]);\n\t\tzmax = MAX(zmax, sz[i]);\n\t}\n\t{\n\t\tdouble zspan = zmax - zmin;\n\t\tint pass;\n\n\t\tfor (pass = (glow_w > 0.5 ? 0 : 1); pass < 2; pass++) {\n\t\t\tfor (i = 0; i < n; i++) {\n\t\t\t\tdouble nf = 1.0;\n\n\t\t\t\tif (!seg[i])\n\t\t\t\t\tcontinue;\n\t\t\t\tif (zspan > 1.0)\n\t\t\t\t\tnf = 0.4 + 0.6 * (1.0 - (sz[i] - zmin) / zspan);\n\t\t\t\traster_segment(pb, sx0[i], sy0[i], sx1[i], sy1[i],\n\t\t\t\t\tpass == 0 ? glow_w / 2.0 : half, rgb,\n\t\t\t\t\t(pass == 0 ? glow_a : line_a) * (float)nf);\n\t\t\t}\n\t\t}\n\t}\n}\n\nstatic void\nrings_frame(Monitor *m, double dt, double now)\n{\n\tRing *r, *tmp, *layer = NULL;\n\tstruct { Body *p; double rad; } items[512];\n\tint nitems = 0, i, W = m->m.width, H = m->m.height;\n\tbool topdown = fabs(m->cam.cur.pitch - M_PI / 2.0) < 0.004 &&\n\t\tfabs(m->uni->p.inclination) < 0.01;\n\tdouble glow_w = cfg.orbit_glow ? cfg.orbit_glow_width : 0.0;\n\tuint32_t key = 2166136261u;\n\n\t(void)now;\n\tring_instant = m->rings_born_full;\n\tm->rings_born_full = false;\n\tm->rings_pending = false;\n\twl_list_for_each(r, &m->rings, link)\n\t\tr->seen = false;\n\tif (m->orbits_visible && cfg.orbit_visible && W > 0 && H > 0) {\n\t\tfor (i = 0; i < m->uni->n && nitems < 512; i++) {\n\t\t\tBody *p = m->uni->bodies[i], *kids[256];\n\t\t\tint n, k;\n\n\t\t\tif (!(n = uni_children(m->uni, p, kids, 256)))\n\t\t\t\tcontinue;\n\t\t\tif (p->kind == BODY_STAR) {\n\t\t\t\tfor (k = 0; k < n && nitems < 512; k++) {\n\t\t\t\t\titems[nitems].p = p;\n\t\t\t\t\titems[nitems++].rad = kids[k]->ring_r;\n\t\t\t\t}\n\t\t\t} else {\n\t\t\t\titems[nitems].p = p;\n\t\t\t\titems[nitems++].rad = kids[0]->ring_r;\n\t\t\t}\n\t\t}\n\t}\n\tif (nitems > 0) {\n\t\tdouble step = dt * 1000.0 / MAX(60, cfg.animation_duration_orbit);\n\t\tfloat a;\n\t\tdouble cam_key[10] = { m->cam.cur.target.x, m->cam.cur.target.y, m->cam.cur.target.z,\n\t\t\tm->cam.cur.dist, m->cam.cur.yaw, m->cam.cur.pitch, m->cam.cur.zoom,\n\t\t\tm->uni->p.inclination, (double)W, (double)H };\n\t\tdouble style[8] = { cfg.orbit_color[0], cfg.orbit_color[1], cfg.orbit_color[2],\n\t\t\tcfg.orbit_color[3], cfg.orbit_opacity, cfg.orbit_thickness, glow_w,\n\t\t\tcfg.orbit_glow_opacity };\n\n\t\tlayer = ring_get(m, -1, 0);\n\t\tring_hide_gpu(layer);\n\t\tlayer->seen = true;\n\t\tif (ring_instant)\n\t\t\tlayer->alpha = 1.0f;\n\t\tlayer->alpha = (float)MIN(1.0, layer->alpha + step);\n\t\ta = (float)curve_eval(&cfg.animation_curve_opafadein, layer->alpha);\n\t\t#define HASH_F64(v) do { \\\n\t\t\tdouble _d = (v) == 0.0 ? 0.0 : (v); \\\n\t\t\tuint64_t _u; \\\n\t\t\tmemcpy(&_u, &_d, sizeof(_u)); \\\n\t\t\tkey = (key ^ (uint32_t)_u) * 16777619u; \\\n\t\t\tkey = (key ^ (uint32_t)(_u >> 32)) * 16777619u; \\\n\t\t} while (0)\n\t\tfor (i = 0; i < 10; i++)\n\t\t\tHASH_F64(cam_key[i]);\n\t\tfor (i = 0; i < 8; i++)\n\t\t\tHASH_F64(style[i]);\n\t\tkey = (key ^ (uint32_t)(topdown ? 1 : 2)) * 16777619u;\n\t\tfor (i = 0; i < nitems; i++) {\n\t\t\tHASH_F64(items[i].p->pos.x);\n\t\t\tHASH_F64(items[i].p->pos.z);\n\t\t\tHASH_F64(items[i].rad);\n\t\t}\n\t\t#undef HASH_F64\n\t\tif (!layer->cpu || key != (uint32_t)layer->cpu_serial) {\n\t\t\tPixBuf *pb = pixbuf_create(W, H);\n\t\t\tfloat rgb[3] = { cfg.orbit_color[0], cfg.orbit_color[1], cfg.orbit_color[2] };\n\t\t\tfloat line_a = (float)cfg.orbit_opacity * cfg.orbit_color[3];\n\t\t\tfloat glow_a = (float)cfg.orbit_glow_opacity * cfg.orbit_color[3];\n\t\t\tdouble half = MAX(0.5, cfg.orbit_thickness / 2.0);\n\n\t\t\tif (pb) {\n\t\t\t\tfor (i = 0; i < nitems; i++) {\n\t\t\t\t\tdouble sx, sy, sc, dp;\n\t\t\t\t\tif (topdown && world_project(m, items[i].p->pos, &sx, &sy, &sc, &dp)) {\n\t\t\t\t\t\tdouble rad = items[i].rad * sc;\n\t\t\t\t\t\tdouble nx = sx < 0 ? -sx : (sx > W ? sx - W : 0.0);\n\t\t\t\t\t\tdouble ny = sy < 0 ? -sy : (sy > H ? sy - H : 0.0);\n\t\t\t\t\t\tdouble fx = MAX(fabs(sx), fabs(sx - W)), fy = MAX(fabs(sy), fabs(sy - H));\n\t\t\t\t\t\tdouble mg = half + glow_w + 2.0;\n\n\t\t\t\t\t\tif (rad + mg < sqrt(nx * nx + ny * ny) || rad - mg > sqrt(fx * fx + fy * fy))\n\t\t\t\t\t\t\tcontinue;\n\t\t\t\t\t\tif (glow_w > 0.5)\n\t\t\t\t\t\t\traster_circle_aa(pb, sx, sy, rad, glow_w / 2.0, rgb, glow_a);\n\t\t\t\t\t\traster_circle_aa(pb, sx, sy, rad, half, rgb, line_a);\n\t\t\t\t\t} else {\n\t\t\t\t\t\tring_raster_persp(pb, m, items[i].p, items[i].rad,\n\t\t\t\t\t\t\tglow_w, half, rgb, line_a, glow_a);\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\tif (!layer->cpu)\n\t\t\t\t\tlayer->cpu = wlr_scene_buffer_create(m->space_tree, &pb->base);\n\t\t\t\telse\n\t\t\t\t\twlr_scene_buffer_set_buffer(layer->cpu, &pb->base);\n\t\t\t\twlr_buffer_drop(&pb->base);\n\t\t\t\tlayer->cpu_serial = (int)key;\n\t\t\t}\n\t\t}\n\t\tif (layer->cpu) {\n\t\t\twlr_scene_node_set_enabled(&layer->cpu->node, 1);\n\t\t\twlr_scene_node_set_position(&layer->cpu->node, 0, 0);\n\t\t\twlr_scene_buffer_set_dest_size(layer->cpu, W, H);\n\t\t\twlr_scene_buffer_set_opacity(layer->cpu, a);\n\t\t}\n\t}\n\twl_list_for_each_safe(r, tmp, &m->rings, link) {\n\t\tif (r->seen)\n\t\t\tcontinue;\n\t\tr->alpha -= (float)(dt * 1000.0 / MAX(60, cfg.animation_duration_orbit));\n\t\tif (r->alpha <= 0.0f) {\n\t\t\tring_destroy(r);\n\t\t\tcontinue;\n\t\t}\n\t\t{\n\t\t\tfloat a = (float)curve_eval(&cfg.animation_curve_opafadeout, r->alpha);\n\t\t\tfloat base[4] = { cfg.orbit_color[0], cfg.orbit_color[1], cfg.orbit_color[2], 1 };\n\t\t\tif (r->line)\n\t\t\t\trect_set_rgba(r->line, base, (float)cfg.orbit_opacity * a);\n\t\t\tif (r->glow)\n\t\t\t\trect_set_rgba(r->glow, base, (float)cfg.orbit_glow_opacity * a);\n\t\t\tif (r->cpu)\n\t\t\t\twlr_scene_buffer_set_opacity(r->cpu, a);\n\t\t}\n\t}\n}'),
         ('\t\t\tif (fabs(m->pan_vx) < 3.0 && fabs(m->pan_vz) < 3.0 &&\n\t\t\t\t\tfabs(m->pan_vyaw) < 0.015 && fabs(m->pan_vpitch) < 0.015)\n\t\t\t\tm->pan_coast = false;\n\t\t\telse\n\t\t\t\tmore = true;\n\t\t}\n\t}', '\t\t\tif (fabs(m->pan_vx) < 3.0 && fabs(m->pan_vz) < 3.0 &&\n\t\t\t\t\tfabs(m->pan_vyaw) < 0.015 && fabs(m->pan_vpitch) < 0.015)\n\t\t\t\tm->pan_coast = false;\n\t\t\telse\n\t\t\t\tmore = true;\n\t\t}\n\t} else if (mod_pan_active && m == pan_mon && cursor_mode == CurPan) {\n\t\tif (mod_pan_moved) {\n\t\t\tmod_pan_moved = false;\n\t\t} else if (cfg.pan_inertia && m->pan_last_ms > 0.0 &&\n\t\t\t\tnow - m->pan_last_ms < 240.0) {\n\t\t\tCamState s = m->cam.cur;\n\t\t\tdouble f = exp(-MAX(0.1, cfg.pan_friction) * dt);\n\n\t\t\tif (m->mode == ModeSpace) {\n\t\t\t\ts.target.x += m->pan_vx * dt;\n\t\t\t\ts.target.z += m->pan_vz * dt;\n\t\t\t} else {\n\t\t\t\ts.yaw += m->pan_vyaw * dt;\n\t\t\t\ts.pitch = clampd(s.pitch + m->pan_vpitch * dt, DEG2RAD(6.0), DEG2RAD(89.0));\n\t\t\t}\n\t\t\tm->cam.cur = m->cam.to = s;\n\t\t\tm->pan_vx *= f; m->pan_vz *= f; m->pan_vyaw *= f; m->pan_vpitch *= f;\n\t\t\tif (fabs(m->pan_vx) >= 3.0 || fabs(m->pan_vz) >= 3.0 ||\n\t\t\t\t\tfabs(m->pan_vyaw) >= 0.015 || fabs(m->pan_vpitch) >= 0.015)\n\t\t\t\tmore = true;\n\t\t}\n\t}'),
-        ('\tuni_step(m->uni, dt);', '\tif (fan_spin_active || fan_rpm > 0.0) {\n\t\tdouble fdt = fan_last_ms > 0.0 ? clampd((now - fan_last_ms) / 1000.0, 0.0, 0.1) : dt;\n\t\tdouble sign = cfg.orbit_speed < 0.0 ? -1.0 : 1.0;\n\t\tdouble want_speed;\n\n\t\tfan_last_ms = now;\n\t\tif (fan_spin_active) {\n\t\t\tdouble accel = 0.10 + 0.65 * fan_rpm;\n\t\t\tfan_rpm = clampd(fan_rpm + accel * fdt, 0.0, 1.0);\n\t\t} else {\n\t\t\tfan_rpm *= exp(-0.58 * fdt);\n\t\t\tif (fan_rpm < 0.002) {\n\t\t\t\tfan_rpm = 0.0;\n\t\t\t\tfan_last_ms = 0.0;\n\t\t\t}\n\t\t}\n\t\twant_speed = sign * (fabs(cfg.orbit_speed) + 600.0 * pow(fan_rpm, 1.6));\n\t\tif (fabs(m->uni->p.orbit_speed - want_speed) > 0.05) {\n\t\t\tm->uni->p.orbit_speed = want_speed;\n\t\t\tm->uni->layout_dirty = true;\n\t\t}\n\t\tmore = true;\n\t} else if (fabs(m->uni->p.orbit_speed - cfg.orbit_speed) > 0.05) {\n\t\tm->uni->p.orbit_speed = cfg.orbit_speed;\n\t\tm->uni->layout_dirty = true;\n\t}\n\tuni_step(m->uni, dt);'),
+        ('\tuni_step(m->uni, dt);',
+         '\tif (m->uni->n <= 1) {\n'
+         '\t\tm->fan_rpm = 0.0;\n'
+         '\t\tm->fan_last_ms = 0.0;\n'
+         '\t\tif (fabs(m->uni->p.orbit_speed - cfg.orbit_speed) > 0.05) {\n'
+         '\t\t\tm->uni->p.orbit_speed = cfg.orbit_speed;\n'
+         '\t\t\tm->uni->layout_dirty = true;\n'
+         '\t\t}\n'
+         '\t} else if ((fan_spin_active && m == selmon) || m->fan_rpm > 0.0) {\n'
+         '\t\tdouble fdt = m->fan_last_ms > 0.0 ? clampd((now - m->fan_last_ms) / 1000.0, 0.0, 0.1) : dt;\n'
+         '\t\tdouble sign = cfg.orbit_speed < 0.0 ? -1.0 : 1.0;\n'
+         '\t\tdouble want_speed;\n\n'
+         '\t\tm->fan_last_ms = now;\n'
+         '\t\tif (fan_spin_active && m == selmon) {\n'
+         '\t\t\tdouble accel = 0.10 + 0.65 * m->fan_rpm;\n'
+         '\t\t\tm->fan_rpm = clampd(m->fan_rpm + accel * fdt, 0.0, 1.0);\n'
+         '\t\t} else {\n'
+         '\t\t\tm->fan_rpm *= exp(-0.58 * fdt);\n'
+         '\t\t\tif (m->fan_rpm < 0.002) {\n'
+         '\t\t\t\tm->fan_rpm = 0.0;\n'
+         '\t\t\t\tm->fan_last_ms = 0.0;\n'
+         '\t\t\t}\n'
+         '\t\t}\n'
+         '\t\twant_speed = sign * (fabs(cfg.orbit_speed) + 600.0 * pow(m->fan_rpm, 1.6));\n'
+         '\t\tif (fabs(m->uni->p.orbit_speed - want_speed) > 0.05) {\n'
+         '\t\t\tm->uni->p.orbit_speed = want_speed;\n'
+         '\t\t\tm->uni->layout_dirty = true;\n'
+         '\t\t}\n'
+         '\t\tmore = true;\n'
+         '\t} else if (fabs(m->uni->p.orbit_speed - cfg.orbit_speed) > 0.05) {\n'
+         '\t\tm->uni->p.orbit_speed = cfg.orbit_speed;\n'
+         '\t\tm->uni->layout_dirty = true;\n'
+         '\t}\n'
+         '\tuni_step(m->uni, dt);'),
     ])
 
-    # 2b. tags.h: clear smooth zoom state across workspace switches
+    # 2b. tags.h: clear smooth zoom/fan state across switches, idle inhibitor, disabled-monitor migration
     patch_file(root, "src/orbital/tags.h", [
         (
+            "\tts->focus_body = m->focus_body;\n}",
+            "\tts->focus_body = m->focus_body;\n"
+            "\tm->fan_rpm = 0.0;\n"
+            "\tm->fan_last_ms = 0.0;\n"
+            "\tif (m->uni && fabs(m->uni->p.orbit_speed - cfg.orbit_speed) > 0.05) {\n"
+            "\t\tm->uni->p.orbit_speed = cfg.orbit_speed;\n"
+            "\t\tm->uni->layout_dirty = true;\n"
+            "\t}\n}"
+        ),
+        (
+            "\twlr_scene_node_set_enabled(&m->fullscreen_bg->node, fs != NULL && !m->tag_anim);\n}",
+            "\twlr_scene_node_set_enabled(&m->fullscreen_bg->node, fs != NULL && !m->tag_anim);\n"
+            "\tcheckidleinhibitor(NULL);\n}"
+        ),
+        (
             "\tif (!tag_load(m, t))\n\t\treturn;\n\tnt->seen = true;",
-            "\tif (!tag_load(m, t))\n\t\treturn;\n\tm->zoom_smoothing = false;\n\tnt->seen = true;"
+            "\tif (!tag_load(m, t))\n\t\treturn;\n"
+            "\tm->zoom_smoothing = false;\n"
+            "\tm->fan_rpm = 0.0;\n"
+            "\tm->fan_last_ms = 0.0;\n"
+            "\tif (m->uni && fabs(m->uni->p.orbit_speed - cfg.orbit_speed) > 0.05) {\n"
+            "\t\tm->uni->p.orbit_speed = cfg.orbit_speed;\n"
+            "\t\tm->uni->layout_dirty = true;\n"
+            "\t}\n"
+            "\tnt->seen = true;"
+        ),
+        (
+            "\t\tif (m->tag >= cfg.tags) {\n"
+            "\t\t\tif (m->tag_anim)\n"
+            "\t\t\t\ttag_anim_end(m);\n"
+            "\t\t\ttag_view(m, cfg.tags - 1, mono_ms());\n"
+            "\t\t}",
+            "\t\tif (m->tag >= cfg.tags) {\n"
+            "\t\t\tif (m->tag_anim)\n"
+            "\t\t\t\ttag_anim_end(m);\n"
+            "\t\t\tif (m->wlr_output->enabled) {\n"
+            "\t\t\t\ttag_view(m, cfg.tags - 1, mono_ms());\n"
+            "\t\t\t} else {\n"
+            "\t\t\t\ttag_save(m);\n"
+            "\t\t\t\ttag_load(m, cfg.tags - 1);\n"
+            "\t\t\t}\n"
+            "\t\t}"
         ),
     ])
 
-    # 2c. layer_shell.h: restore keyboard focus when a mapped layer drops keyboard_interactive to NONE
+    # 2c. layer_shell.h: EXCLUSIVE-only focus, pending.layer popups, clear surface->data, drop-to-NONE restore
     patch_file(root, "src/shell/layer_shell.h", [
+        (
+            "\tfor (i = 0; i < (int)LENGTH(layers_above_shell); i++) {\n"
+            "\t\twl_list_for_each_reverse(l, &m->layers[layers_above_shell[i]], link) {\n"
+            "\t\t\tif (locked || !l->layer_surface->current.keyboard_interactive || !l->mapped)\n"
+            "\t\t\t\tcontinue;\n"
+            "\t\t\tfocusclient(NULL, 0);\n"
+            "\t\t\texclusive_focus = l;\n"
+            "\t\t\tclient_notify_enter(l->layer_surface->surface, wlr_seat_get_keyboard(seat));\n"
+            "\t\t\treturn;\n"
+            "\t\t}\n"
+            "\t}",
+            "\tfor (i = 0; i < (int)LENGTH(layers_above_shell); i++) {\n"
+            "\t\twl_list_for_each_reverse(l, &m->layers[layers_above_shell[i]], link) {\n"
+            "\t\t\tif (locked || !l->mapped || l->layer_surface->current.keyboard_interactive\n"
+            "\t\t\t\t\t!= ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE)\n"
+            "\t\t\t\tcontinue;\n"
+            "\t\t\tfocusclient(NULL, 0);\n"
+            "\t\t\texclusive_focus = l;\n"
+            "\t\t\tclient_notify_enter(l->layer_surface->surface, wlr_seat_get_keyboard(seat));\n"
+            "\t\t\treturn;\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tif (exclusive_focus && ((LayerSurface *)exclusive_focus)->type == LayerShell) {\n"
+            "\t\tLayerSurface *ef = exclusive_focus;\n"
+            "\t\tif (ef->mon == m && (!ef->mapped || ef->layer_surface->current.keyboard_interactive\n"
+            "\t\t\t\t!= ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE)) {\n"
+            "\t\t\texclusive_focus = NULL;\n"
+            "\t\t\tif (!locked)\n"
+            "\t\t\t\tfocusclient(focustop(selmon), 1);\n"
+            "\t\t}\n"
+            "\t}"
+        ),
         (
             "\tarrangelayers(l->mon);\n}\n\nstatic void\ncreatelayersurface",
             "\tif (l == exclusive_focus &&\n"
@@ -1183,10 +1758,513 @@ def main():
             "\t}\n\n"
             "\tarrangelayers(l->mon);\n}\n\nstatic void\ncreatelayersurface"
         ),
+        (
+            "\tl->popups = surface->data = wlr_scene_tree_create(layer_surface->current.layer\n"
+            "\t\t\t< ZWLR_LAYER_SHELL_V1_LAYER_TOP ? layers[LyrTop] : scene_layer);",
+            "\tl->popups = surface->data = wlr_scene_tree_create(layer_surface->pending.layer\n"
+            "\t\t\t< ZWLR_LAYER_SHELL_V1_LAYER_TOP ? layers[LyrTop] : scene_layer);"
+        ),
+        (
+            "\twl_list_remove(&l->surface_commit.link);\n\twlr_scene_node_destroy(&l->scene->node);",
+            "\twl_list_remove(&l->surface_commit.link);\n"
+            "\tif (l->layer_surface && l->layer_surface->surface)\n"
+            "\t\tl->layer_surface->surface->data = NULL;\n"
+            "\twlr_scene_node_destroy(&l->scene->node);"
+        ),
     ])
 
-    # 3. pointer.h: enforce required mods while holding grab; keep 100% original pan_coast & fling glide!
+    # 2d. session_lock.h: NULL guard, clear surface->data, disarm repeat & release grab on lock
+    patch_file(root, "src/shell/session_lock.h", [
+        (
+            "\tstruct wlr_session_lock_surface_v1 *lock_surface = data;\n"
+            "\tMonitor *m = lock_surface->output->data;\n"
+            "\tstruct wlr_scene_tree *scene_tree = lock_surface->surface->data\n"
+            "\t\t\t= wlr_scene_subsurface_tree_create(lock->scene, lock_surface->surface);\n"
+            "\tm->lock_surface = lock_surface;",
+            "\tstruct wlr_session_lock_surface_v1 *lock_surface = data;\n"
+            "\tMonitor *m = lock_surface->output ? lock_surface->output->data : NULL;\n"
+            "\tstruct wlr_scene_tree *scene_tree;\n\n"
+            "\tif (!m)\n"
+            "\t\treturn;\n"
+            "\tscene_tree = lock_surface->surface->data\n"
+            "\t\t\t= wlr_scene_subsurface_tree_create(lock->scene, lock_surface->surface);\n"
+            "\tif (!scene_tree)\n"
+            "\t\treturn;\n"
+            "\tm->lock_surface = lock_surface;"
+        ),
+        (
+            "destroy:\n\twl_list_remove(&lock->new_surface.link);",
+            "destroy:\n"
+            "\t{\n"
+            "\t\tMonitor *m;\n\n"
+            "\t\twl_list_for_each(m, &mons, link) {\n"
+            "\t\t\tif (m->lock_surface && m->lock_surface->surface)\n"
+            "\t\t\t\tm->lock_surface->surface->data = NULL;\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\twl_list_remove(&lock->new_surface.link);"
+        ),
+        (
+            "\tm->lock_surface = NULL;\n\twl_list_remove(&m->destroy_lock_surface.link);\n\n"
+            "\tif (lock_surface->surface != seat->keyboard_state.focused_surface)",
+            "\tm->lock_surface = NULL;\n\twl_list_remove(&m->destroy_lock_surface.link);\n"
+            "\tif (!lock_surface || !lock_surface->surface)\n"
+            "\t\treturn;\n"
+            "\tlock_surface->surface->data = NULL;\n\n"
+            "\tif (lock_surface->surface != seat->keyboard_state.focused_surface)"
+        ),
+        (
+            "\tlock = session_lock->data = ecalloc(1, sizeof(*lock));\n"
+            "\texclusive_focus = NULL;\n"
+            "\tfocusclient(NULL, 0);\n\n"
+            "\tlock->scene = wlr_scene_tree_create(layers[LyrBlock]);\n"
+            "\tcur_lock = lock->lock = session_lock;\n"
+            "\tlocked = 1;",
+            "\tlock = session_lock->data = ecalloc(1, sizeof(*lock));\n"
+            "\tlocked = 1;\n"
+            "\texclusive_focus = NULL;\n"
+            "\tif (kb_group) {\n"
+            "\t\tif (kb_group->key_repeat_source)\n"
+            "\t\t\twl_event_source_timer_update(kb_group->key_repeat_source, 0);\n"
+            "\t\tkb_group->nsyms = 0;\n"
+            "\t\tkb_group->keysyms = NULL;\n"
+            "\t}\n"
+            "\tpointer_on_session_lock();\n"
+            "\tfocusclient(NULL, 0);\n\n"
+            "\tlock->scene = wlr_scene_tree_create(layers[LyrBlock]);\n"
+            "\tcur_lock = lock->lock = session_lock;"
+        ),
+    ])
+
+    # 2e. output/monitor.h: closemon iteration, blur_layer cleanup, pan_mon/mod_pan clear, NULL client_surface
+    patch_file(root, "src/output/monitor.h", [
+        (
+            "static void\nclosemon(Monitor *m)\n{\n"
+            "\tClient *c;\n"
+            "\tint i = 0, nmons = wl_list_length(&mons);\n\n"
+            "\tif (!nmons) {\n"
+            "\t\tselmon = NULL;\n"
+            "\t} else if (m == selmon) {\n"
+            "\t\tdo\n"
+            "\t\t\tselmon = wl_container_of(mons.next, selmon, link);\n"
+            "\t\twhile (!selmon->wlr_output->enabled && i++ < nmons);\n"
+            "\t\tif (!selmon->wlr_output->enabled)\n"
+            "\t\t\tselmon = NULL;\n"
+            "\t}",
+            "static void\nclosemon(Monitor *m)\n{\n"
+            "\tClient *c;\n"
+            "\tMonitor *it;\n\n"
+            "\tif (m == selmon) {\n"
+            "\t\tselmon = NULL;\n"
+            "\t\twl_list_for_each(it, &mons, link) {\n"
+            "\t\t\tif (it != m && it->wlr_output->enabled) {\n"
+            "\t\t\t\tselmon = it;\n"
+            "\t\t\t\tbreak;\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        (
+            "\tif (pan_mon == m)\n\t\tpan_mon = NULL;",
+            "\tif (pan_mon == m) {\n\t\tpan_mon = NULL;\n\t\tmod_pan_active = false;\n\t\tcursor_mode = CurNormal;\n\t}"
+        ),
+        (
+            "\tmonitor_tags_free(m);\n\twlr_scene_node_destroy(&m->fullscreen_bg->node);",
+            "\tmonitor_tags_free(m);\n"
+            "\tif (m->blur_layer) {\n"
+            "\t\twlr_scene_node_destroy(&m->blur_layer->node);\n"
+            "\t\tm->blur_layer = NULL;\n"
+            "\t}\n"
+            "\twlr_scene_node_destroy(&m->fullscreen_bg->node);"
+        ),
+        (
+            "\t\tif (m->lock_surface) {\n"
+            "\t\t\tstruct wlr_scene_tree *scene_tree = m->lock_surface->surface->data;\n\n"
+            "\t\t\twlr_scene_node_set_position(&scene_tree->node, m->m.x, m->m.y);\n"
+            "\t\t\twlr_session_lock_surface_v1_configure(m->lock_surface, m->m.width, m->m.height);\n"
+            "\t\t}",
+            "\t\tif (m->lock_surface && m->lock_surface->surface) {\n"
+            "\t\t\tstruct wlr_scene_tree *scene_tree = m->lock_surface->surface->data;\n\n"
+            "\t\t\tif (scene_tree)\n"
+            "\t\t\t\twlr_scene_node_set_position(&scene_tree->node, m->m.x, m->m.y);\n"
+            "\t\t\twlr_session_lock_surface_v1_configure(m->lock_surface, m->m.width, m->m.height);\n"
+            "\t\t}"
+        ),
+        (
+            "\t\twl_list_for_each(c, &clients, link) {\n\t\t\tif (!c->mon && client_surface(c)->mapped) {",
+            "\t\twl_list_for_each(c, &clients, link) {\n\t\t\tif (!c->mon && client_surface(c) && client_surface(c)->mapped) {"
+        ),
+    ])
+
+    # 2f. orbital/scale.h: clear popup cache slot on popup destroy (prevents ABA reuse)
+    patch_file(root, "src/orbital/scale.h", [
+        (
+            "\tslot = &pg_popup_slots[pg_popup_next++ % PG_POPUP_SLOTS];\n"
+            "\tmemset(slot, 0, sizeof(*slot));\n"
+            "\tslot->tree = tree;\n"
+            "\treturn slot;\n}",
+            "\tslot = &pg_popup_slots[pg_popup_next++ % PG_POPUP_SLOTS];\n"
+            "\tmemset(slot, 0, sizeof(*slot));\n"
+            "\tslot->tree = tree;\n"
+            "\treturn slot;\n}\n\n"
+            "static void\npg_popup_slot_forget(struct wlr_scene_tree *tree)\n{\n"
+            "\tunsigned int i;\n\n"
+            "\tif (!tree)\n\t\treturn;\n"
+            "\tfor (i = 0; i < PG_POPUP_SLOTS; i++) {\n"
+            "\t\tif (pg_popup_slots[i].tree == tree)\n"
+            "\t\t\tmemset(&pg_popup_slots[i], 0, sizeof(pg_popup_slots[i]));\n"
+            "\t}\n}"
+        ),
+    ])
+
+    # 2g. ext_workspace.h: free wrapper nodes when manager is destroyed
+    patch_file(root, "src/ext_workspace/ext_workspace.h", [
+        (
+            "static void\nhandle_ext_destroy(struct wl_listener *listener, void *data)\n{\n"
+            "\t(void)listener;\n\t(void)data;\n"
+            "\twl_list_remove(&ext_commit_listener.link);\n"
+            "\twl_list_remove(&ext_destroy_listener.link);\n"
+            "\text_workspace_manager = NULL;\n}",
+            "static void\nhandle_ext_destroy(struct wl_listener *listener, void *data)\n{\n"
+            "\tstruct ext_workspace *ws, *tmp;\n\n"
+            "\t(void)listener;\n\t(void)data;\n"
+            "\twl_list_remove(&ext_commit_listener.link);\n"
+            "\twl_list_remove(&ext_destroy_listener.link);\n"
+            "\twl_list_for_each_safe(ws, tmp, &ext_workspaces, link) {\n"
+            "\t\twl_list_remove(&ws->link);\n"
+            "\t\tfree(ws);\n"
+            "\t}\n"
+            "\text_workspace_manager = NULL;\n}"
+        ),
+    ])
+
+    # 2h. config/config.c: reject NaN/Inf, fix Py refcount leaks and GROW OOM leak, propagate bool
+    patch_file(root, "src/config/config.c", [
+        (
+            "\t\t\td = PyFloat_AsDouble(it);\n\t\t\tPy_DECREF(it);\n"
+            "\t\t\tif (PyErr_Occurred()) {\n\t\t\t\tPyErr_Clear();\n\t\t\t\treturn false;\n\t\t\t}",
+            "\t\t\td = PyFloat_AsDouble(it);\n\t\t\tPy_DECREF(it);\n"
+            "\t\t\tif (PyErr_Occurred() || !isfinite(d)) {\n\t\t\t\tPyErr_Clear();\n\t\t\t\treturn false;\n\t\t\t}"
+        ),
+        (
+            "\tif (d[0] < 0 || d[0] > 1 || d[2] < 0 || d[2] > 1)\n\t\treturn false;",
+            "\tfor (i = 0; i < 4; i++)\n\t\tif (!isfinite(d[i]))\n\t\t\treturn false;\n"
+            "\tif (d[0] < 0 || d[0] > 1 || d[2] < 0 || d[2] > 1)\n\t\treturn false;"
+        ),
+        (
+            "\t\td = PyFloat_AsDouble(v);\n\t\tif (PyErr_Occurred()) {\n\t\t\tPyErr_Clear();\n\t\t\treturn false;\n\t\t}\n\t\t*(int *)base = (int)(d < 0 ? d - 0.5 : d + 0.5);",
+            "\t\td = PyFloat_AsDouble(v);\n\t\tif (PyErr_Occurred() || !isfinite(d)) {\n\t\t\tPyErr_Clear();\n\t\t\treturn false;\n\t\t}\n\t\t*(int *)base = (int)(d < 0 ? d - 0.5 : d + 0.5);"
+        ),
+        (
+            "\t\td = PyFloat_AsDouble(v);\n\t\tif (PyErr_Occurred()) {\n\t\t\tPyErr_Clear();\n\t\t\treturn false;\n\t\t}\n\t\tif (f->type == T_FLOAT)",
+            "\t\td = PyFloat_AsDouble(v);\n\t\tif (PyErr_Occurred() || !isfinite(d)) {\n\t\t\tPyErr_Clear();\n\t\t\treturn false;\n\t\t}\n\t\tif (f->type == T_FLOAT)"
+        ),
+        (
+            "#define GROW(arr, n) do { \\\n"
+            "\tvoid *tmp_ = realloc((arr), sizeof(*(arr)) * ((n) + 1)); \\\n"
+            "\tif (!tmp_) goto oom; \\\n"
+            "\t(arr) = tmp_; memset(&(arr)[(n)], 0, sizeof(*(arr))); } while (0)",
+            "#define GROW(arr, n, obj) do { \\\n"
+            "\tvoid *tmp_ = realloc((arr), sizeof(*(arr)) * ((n) + 1)); \\\n"
+            "\tif (!tmp_) { Py_XDECREF(obj); goto oom; } \\\n"
+            "\t(arr) = tmp_; memset(&(arr)[(n)], 0, sizeof(*(arr))); } while (0)"
+        ),
+        ("\t\tGROW(c->keys, c->nkeys);", "\t\tGROW(c->keys, c->nkeys, row);"),
+        ("\t\tGROW(c->buttons, c->nbuttons);", "\t\tGROW(c->buttons, c->nbuttons, row);"),
+        ("\t\tGROW(c->gestures, c->ngestures);", "\t\tGROW(c->gestures, c->ngestures, row);"),
+        ("\t\tGROW(c->rules, c->nrules);", "\t\tGROW(c->rules, c->nrules, d);"),
+        (
+            "\t\tGROW(c->monrules, c->nmonrules);\n"
+            "\t\tm = &c->monrules[c->nmonrules++];\n"
+            "\t\tm->name = item_str(row, 0);\n"
+            "\t\tscale = item_str(row, 1);\n"
+            "\t\tm->scale = scale ? strtod(scale, NULL) : 1.0;\n"
+            "\t\tif (m->scale <= 0.0)\n"
+            "\t\t\tm->scale = 1.0;",
+            "\t\tGROW(c->monrules, c->nmonrules, row);\n"
+            "\t\tm = &c->monrules[c->nmonrules++];\n"
+            "\t\tm->name = item_str(row, 0);\n"
+            "\t\tscale = item_str(row, 1);\n"
+            "\t\tm->scale = scale ? strtod(scale, NULL) : 1.0;\n"
+            "\t\tif (!isfinite(m->scale) || m->scale <= 0.0)\n"
+            "\t\t\tm->scale = 1.0;"
+        ),
+        ("\t\t\tGROW(c->autostart, c->nautostart);", "\t\t\tGROW(c->autostart, c->nautostart, it);"),
+        (
+            "static void\napply_globals(Config *c, PyObject *globals, void (*warn)(const char *))",
+            "static bool\napply_globals(Config *c, PyObject *globals, void (*warn)(const char *))"
+        ),
+        (
+            "\tload_keys(c, PyDict_GetItemString(globals, \"keys\"), warn);\n"
+            "\tload_buttons(c, PyDict_GetItemString(globals, \"buttons\"), warn);\n"
+            "\tload_gestures(c, PyDict_GetItemString(globals, \"gestures\"), warn);\n"
+            "\tload_rules(c, PyDict_GetItemString(globals, \"rules\"));\n"
+            "\tload_monrules(c, PyDict_GetItemString(globals, \"monrules\"));\n"
+            "\tload_autostart(c, PyDict_GetItemString(globals, \"autostart\"));\n}",
+            "\treturn load_keys(c, PyDict_GetItemString(globals, \"keys\"), warn) &&\n"
+            "\t\tload_buttons(c, PyDict_GetItemString(globals, \"buttons\"), warn) &&\n"
+            "\t\tload_gestures(c, PyDict_GetItemString(globals, \"gestures\"), warn) &&\n"
+            "\t\tload_rules(c, PyDict_GetItemString(globals, \"rules\")) &&\n"
+            "\t\tload_monrules(c, PyDict_GetItemString(globals, \"monrules\")) &&\n"
+            "\t\tload_autostart(c, PyDict_GetItemString(globals, \"autostart\"));\n}"
+        ),
+        (
+            "\tPyDict_SetItemString(globals, \"__name__\", PyUnicode_FromString(\"progressive_config\"));\n\n"
+            "\tif (default_path && access(default_path, R_OK) == 0) {\n"
+            "\t\tif (!run_file(default_path, globals, err, errlen)) {\n"
+            "\t\t\tok = false;\n"
+            "\t\t\tgoto out;\n"
+            "\t\t}\n"
+            "\t\tapply_globals(&tmp, globals, warn);\n"
+            "\t}\n"
+            "\tif (user_path && (!default_path || strcmp(default_path, user_path)) &&\n"
+            "\t\t\taccess(user_path, R_OK) == 0) {\n"
+            "\t\tPyObject *g2 = PyDict_Copy(globals);\n"
+            "\t\tif (!g2) {\n"
+            "\t\t\tok = false;\n"
+            "\t\t\tsnprintf(err, errlen, \"out of memory\");\n"
+            "\t\t\tgoto out;\n"
+            "\t\t}\n"
+            "\t\tif (!run_file(user_path, g2, err, errlen)) {\n"
+            "\t\t\tPy_DECREF(g2);\n"
+            "\t\t\tok = false;\n"
+            "\t\t\tgoto out;\n"
+            "\t\t}\n"
+            "\t\tapply_globals(&tmp, g2, warn);\n"
+            "\t\tPy_DECREF(g2);\n"
+            "\t}",
+            "\t{\n"
+            "\t\tPyObject *modname = PyUnicode_FromString(\"progressive_config\");\n"
+            "\t\tif (modname) {\n"
+            "\t\t\tPyDict_SetItemString(globals, \"__name__\", modname);\n"
+            "\t\t\tPy_DECREF(modname);\n"
+            "\t\t}\n"
+            "\t}\n\n"
+            "\tif (default_path && access(default_path, R_OK) == 0) {\n"
+            "\t\tif (!run_file(default_path, globals, err, errlen)) {\n"
+            "\t\t\tok = false;\n"
+            "\t\t\tgoto out;\n"
+            "\t\t}\n"
+            "\t\tif (!apply_globals(&tmp, globals, warn)) {\n"
+            "\t\t\tok = false;\n"
+            "\t\t\tsnprintf(err, errlen, \"out of memory\");\n"
+            "\t\t\tgoto out;\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tif (user_path && (!default_path || strcmp(default_path, user_path)) &&\n"
+            "\t\t\taccess(user_path, R_OK) == 0) {\n"
+            "\t\tPyObject *g2 = PyDict_Copy(globals);\n"
+            "\t\tif (!g2) {\n"
+            "\t\t\tok = false;\n"
+            "\t\t\tsnprintf(err, errlen, \"out of memory\");\n"
+            "\t\t\tgoto out;\n"
+            "\t\t}\n"
+            "\t\tif (!run_file(user_path, g2, err, errlen)) {\n"
+            "\t\t\tPy_DECREF(g2);\n"
+            "\t\t\tok = false;\n"
+            "\t\t\tgoto out;\n"
+            "\t\t}\n"
+            "\t\tif (!apply_globals(&tmp, g2, warn)) {\n"
+            "\t\t\tPy_DECREF(g2);\n"
+            "\t\t\tok = false;\n"
+            "\t\t\tsnprintf(err, errlen, \"out of memory\");\n"
+            "\t\t\tgoto out;\n"
+            "\t\t}\n"
+            "\t\tPy_DECREF(g2);\n"
+            "\t}"
+        ),
+    ])
+
+    # 2i. ipc/proto.h & ipc/wl_ipc.h: string-aware JSON parser & lockscreen/privileged action guard
+    patch_file(root, "src/ipc/proto.h", [
+        (
+            "static inline int\npipc_json_get(const char *json, const char *key, char *out, size_t cap)\n{\n"
+            "\tchar pat[96];\n\tconst char *p;\n\tsize_t o = 0;\n\n"
+            "\tif (!cap)\n\t\treturn 0;\n\tout[0] = 0;\n"
+            "\tif (!json || !key || snprintf(pat, sizeof(pat), \"\\\"%s\\\":\", key) >= (int)sizeof(pat))\n"
+            "\t\treturn 0;\n"
+            "\tif (!(p = strstr(json, pat)))\n\t\treturn 0;\n"
+            "\tp += strlen(pat);\n\twhile (*p == ' ')\n\t\tp++;\n"
+            "\tif (*p == '\"') {\n"
+            "\t\tfor (p++; *p && *p != '\"' && o + 1 < cap; p++) {\n"
+            "\t\t\tif (*p != '\\\\' || !p[1]) {\n"
+            "\t\t\t\tout[o++] = *p;\n"
+            "\t\t\t\tcontinue;\n"
+            "\t\t\t}\n"
+            "\t\t\tp++;\n"
+            "\t\t\tswitch (*p) {\n"
+            "\t\t\tcase 'n': out[o++] = '\\n'; break;\n"
+            "\t\t\tcase 't': out[o++] = '\\t'; break;\n"
+            "\t\t\tcase 'r': out[o++] = '\\r'; break;\n"
+            "\t\t\tcase 'b': out[o++] = '\\b'; break;\n"
+            "\t\t\tcase 'f': out[o++] = '\\f'; break;\n"
+            "\t\t\tcase 'u': {\n"
+            "\t\t\t\tchar hex[5] = { 0 };\n\t\t\t\tunsigned cp;\n\n"
+            "\t\t\t\tif (p[1] && p[2] && p[3] && p[4]) {\n"
+            "\t\t\t\t\tmemcpy(hex, p + 1, 4);\n"
+            "\t\t\t\t\tcp = (unsigned)strtoul(hex, NULL, 16);\n"
+            "\t\t\t\t\to = pipc_put_utf8(out, o, cap, cp);\n"
+            "\t\t\t\t\tp += 4;\n"
+            "\t\t\t\t}\n\t\t\t\tbreak;\n\t\t\t}\n"
+            "\t\t\tdefault: out[o++] = *p; break;\n\t\t\t}\n\t\t}\n"
+            "\t} else if (!strncmp(p, \"null\", 4)) {\n\t\t/* empty value */\n"
+            "\t} else {\n"
+            "\t\twhile (*p && *p != ',' && *p != '}' && *p != ' ' && o + 1 < cap)\n"
+            "\t\t\tout[o++] = *p++;\n\t}\n"
+            "\tout[o] = 0;\n\treturn 1;\n}",
+            "static inline int\npipc_json_get(const char *json, const char *key, char *out, size_t cap)\n{\n"
+            "\tsize_t klen, o = 0;\n\tconst char *p;\n\n"
+            "\tif (!cap)\n\t\treturn 0;\n\tout[0] = 0;\n"
+            "\tif (!json || !key || !key[0])\n\t\treturn 0;\n"
+            "\tklen = strlen(key);\n\tp = json;\n"
+            "\twhile (*p) {\n"
+            "\t\tif (*p != '\"') { p++; continue; }\n"
+            "\t\tconst char *ks = p + 1;\n\t\tp++;\n"
+            "\t\twhile (*p && *p != '\"') { p += (*p == '\\\\' && p[1]) ? 2 : 1; }\n"
+            "\t\tif (*p != '\"')\n\t\t\treturn 0;\n"
+            "\t\tconst char *ke = p;\n\t\tp++;\n"
+            "\t\tconst char *q = p;\n"
+            "\t\twhile (*q == ' ' || *q == '\\t' || *q == '\\r' || *q == '\\n') q++;\n"
+            "\t\tif (*q == ':' && (size_t)(ke - ks) == klen && memcmp(ks, key, klen) == 0) {\n"
+            "\t\t\tp = q + 1;\n"
+            "\t\t\twhile (*p == ' ' || *p == '\\t' || *p == '\\r' || *p == '\\n') p++;\n"
+            "\t\t\tif (*p == '\"') {\n"
+            "\t\t\t\tfor (p++; *p && *p != '\"' && o + 1 < cap; p++) {\n"
+            "\t\t\t\t\tif (*p != '\\\\' || !p[1]) { out[o++] = *p; continue; }\n"
+            "\t\t\t\t\tp++;\n"
+            "\t\t\t\t\tswitch (*p) {\n"
+            "\t\t\t\t\tcase 'n': out[o++] = '\\n'; break;\n"
+            "\t\t\t\t\tcase 't': out[o++] = '\\t'; break;\n"
+            "\t\t\t\t\tcase 'r': out[o++] = '\\r'; break;\n"
+            "\t\t\t\t\tcase 'b': out[o++] = '\\b'; break;\n"
+            "\t\t\t\t\tcase 'f': out[o++] = '\\f'; break;\n"
+            "\t\t\t\t\tcase 'u': {\n"
+            "\t\t\t\t\t\tchar hex[5] = { 0 };\n\t\t\t\t\t\tunsigned cp;\n"
+            "\t\t\t\t\t\tif (p[1] && p[2] && p[3] && p[4]) {\n"
+            "\t\t\t\t\t\t\tmemcpy(hex, p + 1, 4);\n"
+            "\t\t\t\t\t\t\tcp = (unsigned)strtoul(hex, NULL, 16);\n"
+            "\t\t\t\t\t\t\to = pipc_put_utf8(out, o, cap, cp);\n"
+            "\t\t\t\t\t\t\tp += 4;\n"
+            "\t\t\t\t\t\t}\n"
+            "\t\t\t\t\t\tbreak;\n"
+            "\t\t\t\t\t}\n"
+            "\t\t\t\t\tdefault: out[o++] = *p; break;\n"
+            "\t\t\t\t\t}\n\t\t\t\t}\n"
+            "\t\t\t} else if (!strncmp(p, \"null\", 4) &&\n"
+            "\t\t\t           (p[4] == '\\0' || p[4] == ',' || p[4] == '}' || p[4] == ']' ||\n"
+            "\t\t\t            p[4] == ' ' || p[4] == '\\t' || p[4] == '\\r' || p[4] == '\\n')) {\n"
+            "\t\t\t\t/* empty value */\n"
+            "\t\t\t} else {\n"
+            "\t\t\t\twhile (*p && *p != ',' && *p != '}' && *p != ']' &&\n"
+            "\t\t\t\t       *p != ' ' && *p != '\\t' && *p != '\\r' && *p != '\\n' && o + 1 < cap)\n"
+            "\t\t\t\t\tout[o++] = *p++;\n\t\t\t}\n"
+            "\t\t\tout[o] = 0;\n\t\t\treturn 1;\n\t\t}\n\t}\n\treturn 0;\n}"
+        ),
+    ])
+
+    patch_file(root, "src/ipc/wl_ipc.h", [
+        (
+            "\tif (!name || !*name || !strcmp(name, \"spawn\") || !strcmp(name, \"quit\") ||\n"
+            "\t\t\t!strcmp(name, \"moveresize\") || !strcmp(name, \"move2\") ||\n"
+            "\t\t\t!strcmp(name, \"camerapan\") || !strcmp(name, \"canvasdrag\"))\n"
+            "\t\treturn;",
+            "\tif (!name || !*name || !strcmp(name, \"spawn\") || !strcmp(name, \"quit\") ||\n"
+            "\t\t\t!strcmp(name, \"chvt\") || !strcmp(name, \"killclient\") ||\n"
+            "\t\t\t!strcmp(name, \"moveresize\") || !strcmp(name, \"move2\") ||\n"
+            "\t\t\t!strcmp(name, \"camerapan\") || !strcmp(name, \"canvasdrag\"))\n"
+            "\t\treturn;\n"
+            "\tif (locked && strcmp(name, \"kblayout\") != 0)\n"
+            "\t\treturn;"
+        ),
+    ])
+
+    # 3. pointer.h: single idempotent hunk per block + lockscreen/LayerShell/border/constraint/tablet fixes
     patch_file(root, "src/input/pointer.h", [
+        (
+            "static void\nxytonode(double x, double y, struct wlr_surface **psurface, Client **pc, LayerSurface **pl,\n"
+            "\t\tdouble *nx, double *ny)\n{\n"
+            "\tstruct wlr_scene_node *node, *pnode;\n"
+            "\tstruct wlr_surface *surface = NULL;\n"
+            "\tstruct wlr_scene_surface *scene_surface;\n"
+            "\tClient *c = NULL;\n"
+            "\tLayerSurface *l = NULL;\n"
+            "\tdouble lx, ly;\n"
+            "\tint layer;\n\n"
+            "\tfor (layer = NUM_LAYERS - 1; !surface && layer >= 0; layer--) {\n"
+            "\t\tif (layer == LyrFade || !layers[layer]->node.enabled)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (!(node = wlr_scene_node_at(&layers[layer]->node, x, y, &lx, &ly)))\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (node->type == WLR_SCENE_NODE_BUFFER) {\n"
+            "\t\t\tscene_surface = wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));\n"
+            "\t\t\tif (!scene_surface)\n"
+            "\t\t\t\tcontinue;\n"
+            "\t\t\tsurface = scene_surface->surface;\n"
+            "\t\t\tnode_to_surface_coords(node, surface, &lx, &ly);\n"
+            "\t\t}\n"
+            "\t\tfor (pnode = node; pnode && !c; pnode = &pnode->parent->node)\n"
+            "\t\t\tc = pnode->data;\n"
+            "\t\tif (c && c->type == LayerShell) {\n"
+            "\t\t\tc = NULL;\n"
+            "\t\t\tl = pnode ? pnode->data : NULL;\n"
+            "\t\t}\n"
+            "\t\t/* a window of the leaving tag (tag switch animation) cannot be picked */\n"
+            "\t\tif (c && c->mon && !client_is_unmanaged(c) && c->tag != c->mon->tag) {\n"
+            "\t\t\tc = NULL;\n"
+            "\t\t\tsurface = NULL;\n"
+            "\t\t\tcontinue;\n"
+            "\t\t}\n"
+            "\t\tif (nx)\n\t\t\t*nx = lx;\n"
+            "\t\tif (ny)\n\t\t\t*ny = ly;\n"
+            "\t}",
+            "static void\nxytonode(double x, double y, struct wlr_surface **psurface, Client **pc, LayerSurface **pl,\n"
+            "\t\tdouble *nx, double *ny)\n{\n"
+            "\tstruct wlr_scene_node *node, *pnode;\n"
+            "\tstruct wlr_surface *surface = NULL;\n"
+            "\tstruct wlr_scene_surface *scene_surface;\n"
+            "\tClient *c = NULL;\n"
+            "\tLayerSurface *l = NULL;\n"
+            "\tdouble lx = 0, ly = 0;\n"
+            "\tint layer;\n\n"
+            "\tfor (layer = NUM_LAYERS - 1; !surface && layer >= (locked ? LyrBlock : 0); layer--) {\n"
+            "\t\tvoid *found = NULL;\n\n"
+            "\t\tif (layer == LyrFade || !layers[layer]->node.enabled)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (!(node = wlr_scene_node_at(&layers[layer]->node, x, y, &lx, &ly)))\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (node->type == WLR_SCENE_NODE_BUFFER) {\n"
+            "\t\t\tscene_surface = wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));\n"
+            "\t\t\tif (!scene_surface)\n"
+            "\t\t\t\tcontinue;\n"
+            "\t\t\tsurface = scene_surface->surface;\n"
+            "\t\t\tnode_to_surface_coords(node, surface, &lx, &ly);\n"
+            "\t\t} else if (locked) {\n"
+            "\t\t\tbreak;\n"
+            "\t\t}\n"
+            "\t\tfor (pnode = node; pnode && !found; pnode = pnode->parent ? &pnode->parent->node : NULL)\n"
+            "\t\t\tfound = pnode->data;\n"
+            "\t\tif (found) {\n"
+            "\t\t\tif (((Client *)found)->type == LayerShell) { l = found; c = NULL; }\n"
+            "\t\t\telse { c = found; l = NULL; }\n"
+            "\t\t}\n"
+            "\t\t/* a window of the leaving tag (tag switch animation) cannot be picked */\n"
+            "\t\tif (c && c->mon && !client_is_unmanaged(c) && c->tag != c->mon->tag) {\n"
+            "\t\t\tc = NULL; l = NULL; surface = NULL;\n"
+            "\t\t\tcontinue;\n"
+            "\t\t}\n"
+            "\t\tif (nx)\n\t\t\t*nx = lx;\n"
+            "\t\tif (ny)\n\t\t\t*ny = ly;\n"
+            "\t\tif (node->type != WLR_SCENE_NODE_BUFFER && (c || l))\n"
+            "\t\t\tbreak;\n"
+            "\t}"
+        ),
+        (
+            "\tif (c && active_constraint->current.cursor_hint.enabled) {\n"
+            "\t\twlr_cursor_warp(cursor, NULL, sx + c->geom.x + c->bw, sy + c->geom.y + c->bw);",
+            "\tif (c && active_constraint->current.cursor_hint.enabled) {\n"
+            "\t\tdouble ck = c->k > 0.01 ? c->k : 1.0;\n"
+            "\t\twlr_cursor_warp(cursor, NULL, c->geom.x + (sx + c->bw) * ck, c->geom.y + (sy + c->bw) * ck);"
+        ),
         (
             "\t\t\tif (b->scroll == dir && CLEANMASK(mods) == CLEANMASK(resolve_mods(b->mods)) &&\n"
             "\t\t\t\t\tbutton_region_matches(b, c, s || l ? s : NULL)) {\n"
@@ -1197,8 +2275,7 @@ def main():
             "\t\t\t\t\tbutton_region_matches(b, c, s || l ? s : NULL)) {\n"
             "\t\t\t\tif (event->delta_discrete == 0 && b->action &&\n"
             "\t\t\t\t\t\t(!strcmp(b->action, \"zoomin\") || !strcmp(b->action, \"zoomout\")) && selmon) {\n"
-            "\t\t\t\t\tdouble ad = fabs(event->delta);\n"
-            "\t\t\t\t\tdouble f;\n"
+            "\t\t\t\t\tdouble ad = fabs(event->delta), f;\n"
             "\t\t\t\t\tif (ad > 60.0) ad = 60.0;\n"
             "\t\t\t\t\tf = exp(0.015 * sqrt(ad));\n"
             "\t\t\t\t\tif (!selmon->zoom_smoothing) {\n"
@@ -1217,18 +2294,180 @@ def main():
             "\t\t\t}"
         ),
         (
-            "\t\t\tif (pan_mon->pan_last_ms <= 0.0 || dts > 0.12 || dts < 0.0005) {\n"
-            "\t\t\t\tif (pan_mon->pan_last_ms <= 0.0 || dts > 0.12)\n"
-            "\t\t\t\t\tpan_mon->pan_vx = pan_mon->pan_vz = pan_mon->pan_vyaw = pan_mon->pan_vpitch = 0.0;",
-            "\t\t\tif (pan_mon->pan_last_ms <= 0.0 || dts > 0.25 || dts < 0.0005) {\n"
-            "\t\t\t\tif (pan_mon->pan_last_ms <= 0.0 || dts > 0.25)\n"
-            "\t\t\t\t\tpan_mon->pan_vx = pan_mon->pan_vz = pan_mon->pan_vyaw = pan_mon->pan_vpitch = 0.0;"
+            "static void\nmotionnotify(uint32_t time, struct wlr_input_device *device, double dx, double dy,",
+            "static bool mod_pan_armed = false;\nstatic double mod_pan_sx = 0.0, mod_pan_sy = 0.0;\n"
+            "static double mod_pan_block_until = 0.0;\nstatic struct wl_event_source *mod_pan_idle_src = NULL;\n"
+            "static void begin_pan(Monitor *m);\nstatic void grab_release(void);\n\n"
+            "static int\nmod_pan_idle_cb(void *data)\n{\n\t(void)data;\n"
+            "\tif (mod_pan_active && cursor_mode == CurPan)\n\t\tgrab_release();\n\treturn 0;\n}\n\n"
+            "static void\nmotionnotify(uint32_t time, struct wlr_input_device *device, double dx, double dy,"
         ),
         (
-            "\t\tif (cfg.pan_inertia && mono_ms() - pan_mon->pan_last_ms < 90.0 &&\n"
-            "\t\t\t\tpan_mon->pan_last_ms > 0.0) {",
-            "\t\tif (cfg.pan_inertia && mono_ms() - pan_mon->pan_last_ms < 240.0 &&\n"
-            "\t\t\t\tpan_mon->pan_last_ms > 0.0) {"
+            "\t\twlr_relative_pointer_manager_v1_send_relative_motion(relative_pointer_mgr, seat,\n"
+            "\t\t\t(uint64_t)time * 1000, dx, dy, dx_unaccel, dy_unaccel);\n"
+            "\t\twl_list_for_each(constraint, &pointer_constraints->constraints, link)\n"
+            "\t\t\tcursorconstrain(constraint);",
+            "\t\tstruct wlr_pointer_constraint_v1 *matched = NULL;\n"
+            "\t\tif (!locked) {\n"
+            "\t\t\twlr_relative_pointer_manager_v1_send_relative_motion(relative_pointer_mgr, seat,\n"
+            "\t\t\t\t(uint64_t)time * 1000, dx, dy, dx_unaccel, dy_unaccel);\n"
+            "\t\t\twl_list_for_each(constraint, &pointer_constraints->constraints, link) {\n"
+            "\t\t\t\tif (constraint->surface == seat->pointer_state.focused_surface) {\n"
+            "\t\t\t\t\tmatched = constraint;\n"
+            "\t\t\t\t\tbreak;\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\tif (matched)\n"
+            "\t\t\tcursorconstrain(matched);\n"
+            "\t\telse if (active_constraint) {\n"
+            "\t\t\twlr_pointer_constraint_v1_send_deactivated(active_constraint);\n"
+            "\t\t\tactive_constraint = NULL;\n"
+            "\t\t}"
+        ),
+        (
+            "\twlr_scene_node_set_position(&drag_icon->node, (int)round(cursor->x), (int)round(cursor->y));\n\n"
+            "\tif (cursor_mode == CurPan && pan_mon) {\n"
+            "\t\tCamState s = pan_mon->cam.cur;\n"
+            "\t\tdouble ddx = cursor->x - pan_last_x, ddy = cursor->y - pan_last_y;\n\n"
+            "\t\t{\n"
+            "\t\t\t/* smoothed velocity for the glide after release */\n"
+            "\t\t\tdouble now = mono_ms(), dts = (now - pan_mon->pan_last_ms) / 1000.0;\n"
+            "\t\t\tdouble vx, vz, vy, vp, a;\n\n"
+            "\t\t\tif (pan_mon->pan_last_ms <= 0.0 || dts > 0.12 || dts < 0.0005) {\n"
+            "\t\t\t\tif (pan_mon->pan_last_ms <= 0.0 || dts > 0.12)\n"
+            "\t\t\t\t\tpan_mon->pan_vx = pan_mon->pan_vz = pan_mon->pan_vyaw = pan_mon->pan_vpitch = 0.0;\n"
+            "\t\t\t} else {\n"
+            "\t\t\t\ta = 1.0 - exp(-dts / 0.04);\n"
+            "\t\t\t\tvx = -ddx / MAX(0.01, s.zoom) / dts;\n"
+            "\t\t\t\tvz = -ddy / MAX(0.01, s.zoom) / dts;\n"
+            "\t\t\t\tvy = -ddx * 0.005 / dts;\n"
+            "\t\t\t\tvp = ddy * 0.004 / dts;\n"
+            "\t\t\t\tpan_mon->pan_vx += (clampd(vx, -9000, 9000) - pan_mon->pan_vx) * a;\n"
+            "\t\t\t\tpan_mon->pan_vz += (clampd(vz, -9000, 9000) - pan_mon->pan_vz) * a;\n"
+            "\t\t\t\tpan_mon->pan_vyaw += (clampd(vy, -12, 12) - pan_mon->pan_vyaw) * a;\n"
+            "\t\t\t\tpan_mon->pan_vpitch += (clampd(vp, -12, 12) - pan_mon->pan_vpitch) * a;\n"
+            "\t\t\t}\n"
+            "\t\t\tpan_mon->pan_last_ms = now;\n"
+            "\t\t}\n"
+            "\t\tpan_last_x = cursor->x;\n"
+            "\t\tpan_last_y = cursor->y;\n"
+            "\t\tif (pan_mon->mode == ModeSpace) {\n"
+            "\t\t\ts.target.x -= ddx / MAX(0.01, s.zoom);\n"
+            "\t\t\ts.target.z -= ddy / MAX(0.01, s.zoom);\n"
+            "\t\t} else {\n"
+            "\t\t\ts.yaw -= ddx * 0.005;\n"
+            "\t\t\ts.pitch = clampd(s.pitch + ddy * 0.004, DEG2RAD(6.0), DEG2RAD(89.0));\n"
+            "\t\t}\n"
+            "\t\tpan_mon->cam.cur = pan_mon->cam.to = s;\n"
+            "\t\twake_monitor(pan_mon);\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "\tif (cursor_mode == CurMove && grabc) {\n"
+            "\t\tworld_drag_move(grabc, cursor->x, cursor->y, mono_ms());\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "\tif (cursor_mode == CurResize && grabc && grabc->mon) {\n"
+            "\t\tdouble k = grabc->k > 0.01 ? grabc->k : 1.0;\n"
+            "\t\tint nw = (int)lround(resize_start_w + (cursor->x - resize_cx) / k);\n"
+            "\t\tint nh = (int)lround(resize_start_h + (cursor->y - resize_cy) / k);\n\n"
+            "\t\tnw = MIN(MAX_WINDOW_WIDTH, MAX(MIN_WINDOW_WIDTH, nw));\n"
+            "\t\tnh = MIN(MAX_WINDOW_HEIGHT, MAX(MIN_WINDOW_HEIGHT, nh));\n"
+            "\t\tgrabc->resize = client_set_size(grabc, nw - 2 * (int)grabc->bw, nh - 2 * (int)grabc->bw);\n"
+            "\t\treturn;\n"
+            "\t}",
+            "\twlr_scene_node_set_position(&drag_icon->node, (int)round(cursor->x), (int)round(cursor->y));\n\n"
+            "\t{\n"
+            "\t\tuint32_t pan_mods = modkey_mask | WLR_MODIFIER_ALT;\n"
+            "\t\tstruct wlr_keyboard *pkb = wlr_seat_get_keyboard(seat);\n"
+            "\t\tuint32_t pmods = pkb ? wlr_keyboard_get_modifiers(pkb) : 0;\n"
+            "\t\tbool has_pan = !locked && selmon &&\n"
+            "\t\t\t((CLEANMASK(pmods) & CLEANMASK(pan_mods)) == CLEANMASK(pan_mods));\n\n"
+            "\t\tif (mod_pan_active && cursor_mode == CurPan && !has_pan) {\n"
+            "\t\t\tgrab_release();\n"
+            "\t\t} else if (cursor_mode == CurNormal || cursor_mode == CurPressed) {\n"
+            "\t\t\tdouble now_ms = mono_ms();\n"
+            "\t\t\tbool exact_pan = has_pan && (CLEANMASK(pmods) == CLEANMASK(pan_mods));\n"
+            "\t\t\tif (!exact_pan) {\n"
+            "\t\t\t\tmod_pan_armed = false;\n"
+            "\t\t\t} else if (now_ms >= mod_pan_block_until) {\n"
+            "\t\t\t\tif (!mod_pan_armed) {\n"
+            "\t\t\t\t\tmod_pan_armed = true;\n"
+            "\t\t\t\t\tmod_pan_sx = cursor->x;\n"
+            "\t\t\t\t\tmod_pan_sy = cursor->y;\n"
+            "\t\t\t\t} else {\n"
+            "\t\t\t\t\tdouble mx = cursor->x - mod_pan_sx, my = cursor->y - mod_pan_sy;\n"
+            "\t\t\t\t\tif (mx * mx + my * my > 64.0) {\n"
+            "\t\t\t\t\t\tmod_pan_armed = false;\n"
+            "\t\t\t\t\t\tmod_pan_active = true;\n"
+            "\t\t\t\t\t\tbegin_pan(selmon);\n"
+            "\t\t\t\t\t}\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n\n"
+            "\tif (!locked && cursor_mode == CurPan && pan_mon) {\n"
+            "\t\tCamState s = pan_mon->cam.cur;\n"
+            "\t\tdouble ddx = cursor->x - pan_last_x, ddy = cursor->y - pan_last_y;\n\n"
+            "\t\tif (time) {\n"
+            "\t\t\tdouble now = mono_ms();\n"
+            "\t\t\tif (pan_mon->pan_last_ms <= 0.0 || now - pan_mon->pan_last_ms > 250.0) {\n"
+            "\t\t\t\tpan_mon->pan_vx = pan_mon->pan_vz = pan_mon->pan_vyaw = pan_mon->pan_vpitch = 0.0;\n"
+            "\t\t\t\tpan_vel_dx = pan_vel_dy = 0.0;\n"
+            "\t\t\t\tpan_vel_t0 = now;\n"
+            "\t\t\t} else {\n"
+            "\t\t\t\tdouble dts = (now - pan_vel_t0) / 1000.0;\n"
+            "\t\t\t\tpan_vel_dx += ddx; pan_vel_dy += ddy;\n"
+            "\t\t\t\tif (dts >= 0.005) {\n"
+            "\t\t\t\t\tdouble a = 1.0 - exp(-dts / 0.022);\n"
+            "\t\t\t\t\tdouble vx = -pan_vel_dx / MAX(0.01, s.zoom) / dts;\n"
+            "\t\t\t\t\tdouble vz = -pan_vel_dy / MAX(0.01, s.zoom) / dts;\n"
+            "\t\t\t\t\tdouble vy = -pan_vel_dx * 0.005 / dts;\n"
+            "\t\t\t\t\tdouble vp = pan_vel_dy * 0.004 / dts;\n"
+            "\t\t\t\t\tpan_mon->pan_vx += (clampd(vx, -9000, 9000) - pan_mon->pan_vx) * a;\n"
+            "\t\t\t\t\tpan_mon->pan_vz += (clampd(vz, -9000, 9000) - pan_mon->pan_vz) * a;\n"
+            "\t\t\t\t\tpan_mon->pan_vyaw += (clampd(vy, -12, 12) - pan_mon->pan_vyaw) * a;\n"
+            "\t\t\t\t\tpan_mon->pan_vpitch += (clampd(vp, -12, 12) - pan_mon->pan_vpitch) * a;\n"
+            "\t\t\t\t\tpan_vel_dx = pan_vel_dy = 0.0;\n"
+            "\t\t\t\t\tpan_vel_t0 = now;\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t\tpan_mon->pan_last_ms = now;\n"
+            "\t\t\tmod_pan_moved = true;\n"
+            "\t\t}\n"
+            "\t\tpan_last_x = cursor->x;\n"
+            "\t\tpan_last_y = cursor->y;\n"
+            "\t\tif (pan_mon->mode == ModeSpace) {\n"
+            "\t\t\ts.target.x -= ddx / MAX(0.01, s.zoom);\n"
+            "\t\t\ts.target.z -= ddy / MAX(0.01, s.zoom);\n"
+            "\t\t} else {\n"
+            "\t\t\ts.yaw -= ddx * 0.005;\n"
+            "\t\t\ts.pitch = clampd(s.pitch + ddy * 0.004, DEG2RAD(6.0), DEG2RAD(89.0));\n"
+            "\t\t}\n"
+            "\t\tpan_mon->cam.cur = pan_mon->cam.to = s;\n"
+            "\t\tif (mod_pan_active && time) {\n"
+            "\t\t\tif (!mod_pan_idle_src)\n"
+            "\t\t\t\tmod_pan_idle_src = wl_event_loop_add_timer(event_loop, mod_pan_idle_cb, NULL);\n"
+            "\t\t\tif (mod_pan_idle_src)\n"
+            "\t\t\t\twl_event_source_timer_update(mod_pan_idle_src, 48);\n"
+            "\t\t}\n"
+            "\t\twake_monitor(pan_mon);\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "\tif (!locked && cursor_mode == CurMove && grabc) {\n"
+            "\t\tworld_drag_move(grabc, cursor->x, cursor->y, mono_ms());\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "\tif (!locked && cursor_mode == CurResize && grabc && grabc->mon) {\n"
+            "\t\tdouble k = grabc->k > 0.01 ? grabc->k : 1.0;\n"
+            "\t\tint nw = (int)lround(resize_start_w + (cursor->x - resize_cx) / k);\n"
+            "\t\tint nh = (int)lround(resize_start_h + (cursor->y - resize_cy) / k);\n\n"
+            "\t\tnw = MIN(MAX_WINDOW_WIDTH, MAX(MIN_WINDOW_WIDTH, nw));\n"
+            "\t\tnh = MIN(MAX_WINDOW_HEIGHT, MAX(MIN_WINDOW_HEIGHT, nh));\n"
+            "\t\tgrabc->resize = client_set_size(grabc,\n"
+            "\t\t\tMAX(1, nw - 2 * (int)grabc->bw), MAX(1, nh - 2 * (int)grabc->bw));\n"
+            "\t\treturn;\n"
+            "\t}"
         ),
         (
             "static void\nbegin_moveresize(Client *c, const char *mode)\n{",
@@ -1248,27 +2487,89 @@ def main():
             "\t\twlr_cursor_set_xcursor(cursor, cursor_mgr, \"all-scroll\");"
         ),
         (
+            "\tm->pan_vx = m->pan_vz = m->pan_vyaw = m->pan_vpitch = 0.0;\n"
+            "\tm->pan_last_ms = 0.0;\n"
             "\tpan_mon = m;\n\tpan_last_x = cursor->x;\n\tpan_last_y = cursor->y;\n\tcursor_mode = CurPan;",
+            "\tm->pan_vx = m->pan_vz = m->pan_vyaw = m->pan_vpitch = 0.0;\n"
+            "\tm->pan_last_ms = 0.0;\n"
+            "\tpan_vel_dx = pan_vel_dy = 0.0;\n"
+            "\tpan_vel_t0 = 0.0;\n"
+            "\tmod_pan_moved = true;\n"
             "\t{ struct wlr_keyboard *kb = wlr_seat_get_keyboard(seat);\n"
             "\t  grab_req_mods = kb ? wlr_keyboard_get_modifiers(kb) : 0; }\n"
             "\tpan_mon = m;\n\tpan_last_x = cursor->x;\n\tpan_last_y = cursor->y;\n\tcursor_mode = CurPan;"
         ),
         (
-            "\tcursor_mode = CurNormal;\n\tgrabc = NULL;\n\tpan_mon = NULL;\n\tcursor_after_grab();",
-            "\tgrab_req_mods = 0;\n\tcursor_mode = CurNormal;\n\tgrabc = NULL;\n\tpan_mon = NULL;\n\tcursor_after_grab();\n"
-            "}\n\nstatic void\ngrab_check_mods(uint32_t cur_mods)\n{\n"
+            "static void\ngrab_release(void)\n{\n"
+            "\tif (cursor_mode == CurMove && grabc)\n"
+            "\t\tworld_drag_end(grabc, mono_ms());\n"
+            "\tif (cursor_mode == CurPan && pan_mon) {\n"
+            "\t\tif (cfg.pan_inertia && mono_ms() - pan_mon->pan_last_ms < 90.0 &&\n"
+            "\t\t\t\tpan_mon->pan_last_ms > 0.0) {\n"
+            "\t\t\tpan_mon->pan_coast = true;\n"
+            "\t\t\twake_monitor(pan_mon);\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tcursor_mode = CurNormal;\n"
+            "\tgrabc = NULL;\n"
+            "\tpan_mon = NULL;\n"
+            "\tcursor_after_grab();\n}",
+            "static void\ngrab_release(void)\n{\n"
+            "\tif (cursor_mode == CurMove && grabc)\n"
+            "\t\tworld_drag_end(grabc, mono_ms());\n"
+            "\tif (mod_pan_idle_src)\n"
+            "\t\twl_event_source_timer_update(mod_pan_idle_src, 0);\n"
+            "\tif (!locked && cursor_mode == CurPan && pan_mon) {\n"
+            "\t\tif (cfg.pan_inertia && mono_ms() - pan_mon->pan_last_ms < 240.0 &&\n"
+            "\t\t\t\tpan_mon->pan_last_ms > 0.0) {\n"
+            "\t\t\tpan_mon->pan_coast = true;\n"
+            "\t\t\twake_monitor(pan_mon);\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tgrab_req_mods = 0;\n"
+            "\tmod_pan_armed = false;\n"
+            "\tmod_pan_active = false;\n"
+            "\tmod_pan_moved = false;\n"
+            "\tpan_vel_dx = pan_vel_dy = 0.0;\n"
+            "\tpan_vel_t0 = 0.0;\n"
+            "\tcursor_mode = CurNormal;\n"
+            "\tgrabc = NULL;\n"
+            "\tpan_mon = NULL;\n"
+            "\tcursor_after_grab();\n}\n\n"
+            "static void\nfan_spin_start(uint32_t keycode)\n{\n"
+            "\tif (fan_spin_active || !selmon || !selmon->uni || selmon->uni->n <= 1)\n"
+            "\t\treturn;\n"
+            "\tfan_spin_active = true;\n"
+            "\tfan_spin_keycode = keycode;\n"
+            "\twake_monitor(selmon);\n}\n\n"
+            "static void\nfan_spin_stop(void)\n{\n"
+            "\tif (!fan_spin_active)\n"
+            "\t\treturn;\n"
+            "\tfan_spin_active = false;\n"
+            "\tfan_spin_keycode = 0;\n"
+            "\tif (selmon)\n"
+            "\t\twake_monitor(selmon);\n}\n\n"
+            "static void\nmod_pan_rearm_if_held(void)\n{\n"
+            "\tmod_pan_armed = false;\n"
+            "\tmod_pan_block_until = mono_ms() + 450.0;\n}\n\n"
+            "static void\ngrab_check_mods(uint32_t cur_mods)\n{\n"
+            "\tuint32_t pan_mods = modkey_mask | WLR_MODIFIER_ALT;\n"
+            "\tbool has_pan_mods = (CLEANMASK(cur_mods) & CLEANMASK(pan_mods)) == CLEANMASK(pan_mods);\n"
+            "\tbool want_pan = !locked && selmon && (CLEANMASK(cur_mods) == CLEANMASK(pan_mods));\n\n"
+            "\tif (fan_spin_active && !has_pan_mods)\n"
+            "\t\tfan_spin_stop();\n"
             "\tif ((cursor_mode == CurMove || cursor_mode == CurPan) && grab_req_mods != 0) {\n"
             "\t\tif ((CLEANMASK(cur_mods) & CLEANMASK(grab_req_mods)) != CLEANMASK(grab_req_mods))\n"
             "\t\t\tgrab_release();\n"
-            "\t}"
+            "\t}\n"
+            "\tif (!want_pan) { mod_pan_armed = false; return; }\n"
+            "\tif ((cursor_mode == CurNormal || cursor_mode == CurPressed) &&\n"
+            "\t\t\t!mod_pan_armed && mono_ms() >= mod_pan_block_until) {\n"
+            "\t\tmod_pan_armed = true;\n"
+            "\t\tmod_pan_sx = cursor->x;\n"
+            "\t\tmod_pan_sy = cursor->y;\n"
+            "\t}\n}"
         ),
-        ('static void\nmotionnotify(uint32_t time, struct wlr_input_device *device, double dx, double dy,', 'static bool mod_pan_armed = false;\nstatic double mod_pan_sx = 0.0, mod_pan_sy = 0.0;\nstatic double mod_pan_block_until = 0.0;\nstatic struct wl_event_source *mod_pan_idle_src = NULL;\nstatic void begin_pan(Monitor *m);\nstatic void grab_release(void);\n\nstatic int\nmod_pan_idle_cb(void *data)\n{\n\t(void)data;\n\tif (mod_pan_active && cursor_mode == CurPan)\n\t\tgrab_release();\n\treturn 0;\n}\n\nstatic void\nmotionnotify(uint32_t time, struct wlr_input_device *device, double dx, double dy,'),
-        ('\twlr_scene_node_set_position(&drag_icon->node, (int)round(cursor->x), (int)round(cursor->y));\n\n\tif (cursor_mode == CurPan && pan_mon) {', '\twlr_scene_node_set_position(&drag_icon->node, (int)round(cursor->x), (int)round(cursor->y));\n\n\t{\n\t\tuint32_t pan_mods = modkey_mask | WLR_MODIFIER_ALT;\n\t\tstruct wlr_keyboard *pkb = wlr_seat_get_keyboard(seat);\n\t\tuint32_t pmods = pkb ? wlr_keyboard_get_modifiers(pkb) : 0;\n\t\tbool has_pan = !locked && selmon &&\n\t\t\t((CLEANMASK(pmods) & CLEANMASK(pan_mods)) == CLEANMASK(pan_mods));\n\n\t\tif (mod_pan_active && cursor_mode == CurPan && !has_pan) {\n\t\t\tgrab_release();\n\t\t} else if (cursor_mode == CurNormal || cursor_mode == CurPressed) {\n\t\t\tdouble now_ms = mono_ms();\n\t\t\tbool exact_pan = has_pan && (CLEANMASK(pmods) == CLEANMASK(pan_mods));\n\t\t\tif (!exact_pan) {\n\t\t\t\tmod_pan_armed = false;\n\t\t\t} else if (now_ms >= mod_pan_block_until) {\n\t\t\t\tif (!mod_pan_armed) {\n\t\t\t\t\tmod_pan_armed = true;\n\t\t\t\t\tmod_pan_sx = cursor->x;\n\t\t\t\t\tmod_pan_sy = cursor->y;\n\t\t\t\t} else {\n\t\t\t\t\tdouble mx = cursor->x - mod_pan_sx, my = cursor->y - mod_pan_sy;\n\t\t\t\t\tif (mx * mx + my * my > 64.0) {\n\t\t\t\t\t\tmod_pan_armed = false;\n\t\t\t\t\t\tmod_pan_active = true;\n\t\t\t\t\t\tbegin_pan(selmon);\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\n\tif (cursor_mode == CurPan && pan_mon) {'),
-        ('\t\t{\n\t\t\t/* smoothed velocity for the glide after release */\n\t\t\tdouble now = mono_ms(), dts = (now - pan_mon->pan_last_ms) / 1000.0;\n\t\t\tdouble vx, vz, vy, vp, a;\n\n\t\t\tif (pan_mon->pan_last_ms <= 0.0 || dts > 0.25 || dts < 0.0005) {\n\t\t\t\tif (pan_mon->pan_last_ms <= 0.0 || dts > 0.25)\n\t\t\t\t\tpan_mon->pan_vx = pan_mon->pan_vz = pan_mon->pan_vyaw = pan_mon->pan_vpitch = 0.0;\n\t\t\t} else {\n\t\t\t\ta = 1.0 - exp(-dts / 0.04);\n\t\t\t\tvx = -ddx / MAX(0.01, s.zoom) / dts;\n\t\t\t\tvz = -ddy / MAX(0.01, s.zoom) / dts;\n\t\t\t\tvy = -ddx * 0.005 / dts;\n\t\t\t\tvp = ddy * 0.004 / dts;\n\t\t\t\tpan_mon->pan_vx += (clampd(vx, -9000, 9000) - pan_mon->pan_vx) * a;\n\t\t\t\tpan_mon->pan_vz += (clampd(vz, -9000, 9000) - pan_mon->pan_vz) * a;\n\t\t\t\tpan_mon->pan_vyaw += (clampd(vy, -12, 12) - pan_mon->pan_vyaw) * a;\n\t\t\t\tpan_mon->pan_vpitch += (clampd(vp, -12, 12) - pan_mon->pan_vpitch) * a;\n\t\t\t}\n\t\t\tpan_mon->pan_last_ms = now;\n\t\t}', '\t\tif (time) {\n\t\t\t/* accumulate sub-5ms bursts and track recent velocity (tau=22ms) */\n\t\t\tdouble now = mono_ms();\n\n\t\t\tif (pan_mon->pan_last_ms <= 0.0 || now - pan_mon->pan_last_ms > 250.0) {\n\t\t\t\tpan_mon->pan_vx = pan_mon->pan_vz = pan_mon->pan_vyaw = pan_mon->pan_vpitch = 0.0;\n\t\t\t\tpan_vel_dx = pan_vel_dy = 0.0;\n\t\t\t\tpan_vel_t0 = now;\n\t\t\t} else {\n\t\t\t\tdouble dts = (now - pan_vel_t0) / 1000.0;\n\n\t\t\t\tpan_vel_dx += ddx;\n\t\t\t\tpan_vel_dy += ddy;\n\t\t\t\tif (dts >= 0.005) {\n\t\t\t\t\tdouble a = 1.0 - exp(-dts / 0.022);\n\t\t\t\t\tdouble vx = -pan_vel_dx / MAX(0.01, s.zoom) / dts;\n\t\t\t\t\tdouble vz = -pan_vel_dy / MAX(0.01, s.zoom) / dts;\n\t\t\t\t\tdouble vy = -pan_vel_dx * 0.005 / dts;\n\t\t\t\t\tdouble vp = pan_vel_dy * 0.004 / dts;\n\n\t\t\t\t\tpan_mon->pan_vx += (clampd(vx, -9000, 9000) - pan_mon->pan_vx) * a;\n\t\t\t\t\tpan_mon->pan_vz += (clampd(vz, -9000, 9000) - pan_mon->pan_vz) * a;\n\t\t\t\t\tpan_mon->pan_vyaw += (clampd(vy, -12, 12) - pan_mon->pan_vyaw) * a;\n\t\t\t\t\tpan_mon->pan_vpitch += (clampd(vp, -12, 12) - pan_mon->pan_vpitch) * a;\n\t\t\t\t\tpan_vel_dx = pan_vel_dy = 0.0;\n\t\t\t\t\tpan_vel_t0 = now;\n\t\t\t\t}\n\t\t\t}\n\t\t\tpan_mon->pan_last_ms = now;\n\t\t\tmod_pan_moved = true;\n\t\t}'),
-        ('\t\tpan_mon->cam.cur = pan_mon->cam.to = s;\n\t\twake_monitor(pan_mon);', '\t\tpan_mon->cam.cur = pan_mon->cam.to = s;\n\t\tif (mod_pan_active && time) {\n\t\t\tif (!mod_pan_idle_src)\n\t\t\t\tmod_pan_idle_src = wl_event_loop_add_timer(event_loop, mod_pan_idle_cb, NULL);\n\t\t\tif (mod_pan_idle_src)\n\t\t\t\twl_event_source_timer_update(mod_pan_idle_src, 48);\n\t\t}\n\t\twake_monitor(pan_mon);'),
-        ('\tm->pan_vx = m->pan_vz = m->pan_vyaw = m->pan_vpitch = 0.0;\n\tm->pan_last_ms = 0.0;', '\tm->pan_vx = m->pan_vz = m->pan_vyaw = m->pan_vpitch = 0.0;\n\tm->pan_last_ms = 0.0;\n\tpan_vel_dx = pan_vel_dy = 0.0;\n\tpan_vel_t0 = 0.0;\n\tmod_pan_moved = true;'),
-        ('\tif (cursor_mode == CurMove && grabc)\n\t\tworld_drag_end(grabc, mono_ms());\n\tif (cursor_mode == CurPan && pan_mon) {', '\tif (cursor_mode == CurMove && grabc)\n\t\tworld_drag_end(grabc, mono_ms());\n\tif (mod_pan_idle_src)\n\t\twl_event_source_timer_update(mod_pan_idle_src, 0);\n\tif (cursor_mode == CurPan && pan_mon) {'),
-        ('\tgrab_req_mods = 0;\n\tcursor_mode = CurNormal;\n\tgrabc = NULL;\n\tpan_mon = NULL;\n\tcursor_after_grab();\n}\n\nstatic void\ngrab_check_mods(uint32_t cur_mods)\n{\n\tif ((cursor_mode == CurMove || cursor_mode == CurPan) && grab_req_mods != 0) {\n\t\tif ((CLEANMASK(cur_mods) & CLEANMASK(grab_req_mods)) != CLEANMASK(grab_req_mods))\n\t\t\tgrab_release();\n\t}', '\tgrab_req_mods = 0;\n\tmod_pan_armed = false;\n\tmod_pan_active = false;\n\tmod_pan_moved = false;\n\tpan_vel_dx = pan_vel_dy = 0.0;\n\tpan_vel_t0 = 0.0;\n\tcursor_mode = CurNormal;\n\tgrabc = NULL;\n\tpan_mon = NULL;\n\tcursor_after_grab();\n}\n\nstatic void\nfan_spin_start(uint32_t keycode)\n{\n\tif (fan_spin_active)\n\t\treturn;\n\tfan_spin_active = true;\n\tfan_spin_keycode = keycode;\n\twake_all();\n}\n\nstatic void\nfan_spin_stop(void)\n{\n\tif (!fan_spin_active)\n\t\treturn;\n\tfan_spin_active = false;\n\tfan_spin_keycode = 0;\n\twake_all();\n}\n\nstatic void\nmod_pan_rearm_if_held(void)\n{\n\tmod_pan_armed = false;\n\tmod_pan_block_until = mono_ms() + 450.0;\n}\n\nstatic void\ngrab_check_mods(uint32_t cur_mods)\n{\n\tuint32_t pan_mods = modkey_mask | WLR_MODIFIER_ALT;\n\tbool has_pan_mods = (CLEANMASK(cur_mods) & CLEANMASK(pan_mods)) == CLEANMASK(pan_mods);\n\tbool want_pan = !locked && selmon &&\n\t\t(CLEANMASK(cur_mods) == CLEANMASK(pan_mods));\n\n\tif (fan_spin_active && !has_pan_mods)\n\t\tfan_spin_stop();\n\tif ((cursor_mode == CurMove || cursor_mode == CurPan) && grab_req_mods != 0) {\n\t\tif ((CLEANMASK(cur_mods) & CLEANMASK(grab_req_mods)) != CLEANMASK(grab_req_mods))\n\t\t\tgrab_release();\n\t}\n\tif (!want_pan) {\n\t\tmod_pan_armed = false;\n\t\treturn;\n\t}\n\tif ((cursor_mode == CurNormal || cursor_mode == CurPressed) &&\n\t\t\t!mod_pan_armed && mono_ms() >= mod_pan_block_until) {\n\t\tmod_pan_armed = true;\n\t\tmod_pan_sx = cursor->x;\n\t\tmod_pan_sy = cursor->y;\n\t}'),
         ('\tcase WL_POINTER_BUTTON_STATE_PRESSED:\n\t\tcursor_mode = CurPressed;', '\tcase WL_POINTER_BUTTON_STATE_PRESSED:\n\t\tmod_pan_armed = false;\n\t\tcursor_mode = CurPressed;'),
         (
             "\telse if (!strcmp(action, \"focusfly\")) {\n"
@@ -1281,6 +2582,154 @@ def main():
             "\t\tif (c && c->body && c->mon && (c->body != c->mon->cam.follow || c->mon->overview))\n"
             "\t\t\tworld_fly_to_window(c->mon, c->body, mono_ms());\n"
             "\t}"
+        ),
+        (
+            "typedef struct {\n"
+            "\tstruct wlr_tablet_v2_tablet_tool *tool;\n"
+            "\tstruct wl_listener destroy;\n"
+            "\tstruct wl_listener set_cursor;\n"
+            "\tdouble tilt_x, tilt_y;\n"
+            "} TabletTool;\n\n"
+            "static struct wlr_tablet_manager_v2 *tablet_mgr;\n"
+            "static struct wlr_tablet_v2_tablet *tablet_dev;\n"
+            "static struct wlr_tablet_v2_tablet_pad *tablet_pad;\n"
+            "static struct wlr_surface *tablet_surface;\n"
+            "static bool tablet_fake_click;\n\n"
+            "static void tablet_surface_gone(struct wl_listener *listener, void *data);\n"
+            "static struct wl_listener tablet_surface_destroy_l = {.notify = tablet_surface_gone};\n\n"
+            "static void\ntablet_surface_gone(struct wl_listener *listener, void *data)\n{\n"
+            "\t(void)listener; (void)data;\n"
+            "\twl_list_remove(&tablet_surface_destroy_l.link);\n"
+            "\ttablet_surface = NULL;\n}\n\n"
+            "static void\ntablet_set_surface(struct wlr_surface *surface)\n{\n"
+            "\tif (tablet_surface == surface)\n\t\treturn;\n"
+            "\tif (tablet_surface)\n\t\twl_list_remove(&tablet_surface_destroy_l.link);\n"
+            "\ttablet_surface = surface;\n"
+            "\tif (surface)\n\t\twl_signal_add(&surface->events.destroy, &tablet_surface_destroy_l);\n}\n\n"
+            "static void\ntablet_tool_gone(struct wl_listener *listener, void *data)\n{\n"
+            "\tTabletTool *t = wl_container_of(listener, t, destroy);\n\n"
+            "\t(void)data;\n"
+            "\twl_list_remove(&t->destroy.link);\n"
+            "\twl_list_remove(&t->set_cursor.link);\n"
+            "\ttablet_set_surface(NULL);\n"
+            "\tfree(t);\n}",
+            "typedef struct {\n"
+            "\tstruct wl_list link;\n"
+            "\tstruct wlr_tablet_v2_tablet_tool *tool;\n"
+            "\tstruct wlr_surface *surface;\n"
+            "\tstruct wl_listener surface_destroy;\n"
+            "\tstruct wl_listener destroy;\n"
+            "\tstruct wl_listener set_cursor;\n"
+            "\tdouble tilt_x, tilt_y;\n"
+            "} TabletTool;\n\n"
+            "static struct wlr_tablet_manager_v2 *tablet_mgr;\n"
+            "static struct wlr_tablet_v2_tablet *tablet_dev;\n"
+            "static struct wlr_tablet_v2_tablet_pad *tablet_pad;\n"
+            "static bool tablet_fake_click;\n\n"
+            "static void\ntablet_tool_surface_gone(struct wl_listener *listener, void *data)\n{\n"
+            "\tTabletTool *t = wl_container_of(listener, t, surface_destroy);\n\n"
+            "\t(void)data;\n"
+            "\twl_list_remove(&t->surface_destroy.link);\n"
+            "\tt->surface = NULL;\n}\n\n"
+            "static void\ntablet_tool_set_surface(TabletTool *t, struct wlr_surface *surface)\n{\n"
+            "\tif (!t || t->surface == surface)\n\t\treturn;\n"
+            "\tif (t->surface)\n\t\twl_list_remove(&t->surface_destroy.link);\n"
+            "\tt->surface = surface;\n"
+            "\tif (surface) {\n"
+            "\t\tt->surface_destroy.notify = tablet_tool_surface_gone;\n"
+            "\t\twl_signal_add(&surface->events.destroy, &t->surface_destroy);\n"
+            "\t}\n}\n\n"
+            "static void\ntablet_tool_gone(struct wl_listener *listener, void *data)\n{\n"
+            "\tTabletTool *t = wl_container_of(listener, t, destroy);\n\n"
+            "\t(void)data;\n"
+            "\twl_list_remove(&t->link);\n"
+            "\twl_list_remove(&t->destroy.link);\n"
+            "\twl_list_remove(&t->set_cursor.link);\n"
+            "\ttablet_tool_set_surface(t, NULL);\n"
+            "\tfree(t);\n}"
+        ),
+        (
+            "\tLISTEN(&t->tool->events.set_cursor, &t->set_cursor, tablet_tool_set_cursor);\n\twt->data = t;",
+            "\tLISTEN(&t->tool->events.set_cursor, &t->set_cursor, tablet_tool_set_cursor);\n"
+            "\twl_list_insert(&tablet_tools, &t->link);\n\twt->data = t;"
+        ),
+        (
+            "\tif (surface != tablet_surface) {\n"
+            "\t\tif (tablet_surface) {\n"
+            "\t\t\twlr_tablet_v2_tablet_tool_notify_proximity_out(t->tool);\n"
+            "\t\t\tif (tablet_pad)\n"
+            "\t\t\t\twlr_tablet_v2_tablet_pad_notify_leave(tablet_pad, tablet_surface);\n"
+            "\t\t}\n"
+            "\t\tif (surface) {\n"
+            "\t\t\tif (tablet_pad)\n"
+            "\t\t\t\twlr_tablet_v2_tablet_pad_notify_enter(tablet_pad, tablet_dev, surface);\n"
+            "\t\t\twlr_tablet_v2_tablet_tool_notify_proximity_in(t->tool, tablet_dev, surface);\n"
+            "\t\t}\n"
+            "\t\ttablet_set_surface(surface);\n"
+            "\t}",
+            "\tif (surface != t->surface) {\n"
+            "\t\tif (t->surface) {\n"
+            "\t\t\twlr_tablet_v2_tablet_tool_notify_proximity_out(t->tool);\n"
+            "\t\t\tif (tablet_pad)\n"
+            "\t\t\t\twlr_tablet_v2_tablet_pad_notify_leave(tablet_pad, t->surface);\n"
+            "\t\t}\n"
+            "\t\tif (surface) {\n"
+            "\t\t\tif (tablet_pad && !locked)\n"
+            "\t\t\t\twlr_tablet_v2_tablet_pad_notify_enter(tablet_pad, tablet_dev, surface);\n"
+            "\t\t\twlr_tablet_v2_tablet_tool_notify_proximity_in(t->tool, tablet_dev, surface);\n"
+            "\t\t}\n"
+            "\t\ttablet_tool_set_surface(t, surface);\n"
+            "\t}"
+        ),
+        (
+            "\tcase WLR_TABLET_TOOL_PROXIMITY_OUT:\n"
+            "\t\tif (tablet_surface) {\n"
+            "\t\t\twlr_tablet_v2_tablet_tool_notify_proximity_out(t->tool);\n"
+            "\t\t\tif (tablet_pad)\n"
+            "\t\t\t\twlr_tablet_v2_tablet_pad_notify_leave(tablet_pad, tablet_surface);\n"
+            "\t\t}\n"
+            "\t\ttablet_set_surface(NULL);\n"
+            "\t\tbreak;",
+            "\tcase WLR_TABLET_TOOL_PROXIMITY_OUT:\n"
+            "\t\tif (t->surface) {\n"
+            "\t\t\twlr_tablet_v2_tablet_tool_notify_proximity_out(t->tool);\n"
+            "\t\t\tif (tablet_pad)\n"
+            "\t\t\t\twlr_tablet_v2_tablet_pad_notify_leave(tablet_pad, t->surface);\n"
+            "\t\t}\n"
+            "\t\ttablet_tool_set_surface(t, NULL);\n"
+            "\t\tbreak;"
+        ),
+        (
+            "\tif (down)\n\t\ttablet_fake_click = !tablet_surface;",
+            "\tif (down)\n\t\ttablet_fake_click = !t->surface;"
+        ),
+        (
+            "\t(void)listener;\n\tif (tablet_pad)\n"
+            "\t\twlr_tablet_v2_tablet_pad_notify_button(tablet_pad, event->button, event->time_msec,\n"
+            "\t\t\t(enum zwp_tablet_pad_v2_button_state)event->state);\n}\n\n"
+            "static struct wl_listener tablet_pad_button_l = {.notify = tabletpadbutton};\n"
+            "static struct wl_listener tablet_device_destroy_l;\n"
+            "static struct wl_listener tablet_pad_destroy_l;\n\n"
+            "static void\ndestroytablet(struct wl_listener *listener, void *data)\n{\n"
+            "\t(void)listener; (void)data;\n"
+            "\twl_list_remove(&tablet_device_destroy_l.link);\n"
+            "\ttablet_set_surface(NULL);\n"
+            "\ttablet_fake_click = false;\n"
+            "\ttablet_dev = NULL;\n}",
+            "\t(void)listener;\n\tif (!locked && tablet_pad)\n"
+            "\t\twlr_tablet_v2_tablet_pad_notify_button(tablet_pad, event->button, event->time_msec,\n"
+            "\t\t\t(enum zwp_tablet_pad_v2_button_state)event->state);\n}\n\n"
+            "static struct wl_listener tablet_pad_button_l = {.notify = tabletpadbutton};\n"
+            "static struct wl_listener tablet_device_destroy_l;\n"
+            "static struct wl_listener tablet_pad_destroy_l;\n\n"
+            "static void\ndestroytablet(struct wl_listener *listener, void *data)\n{\n"
+            "\tTabletTool *t;\n\n"
+            "\t(void)listener; (void)data;\n"
+            "\twl_list_remove(&tablet_device_destroy_l.link);\n"
+            "\twl_list_for_each(t, &tablet_tools, link)\n"
+            "\t\ttablet_tool_set_surface(t, NULL);\n"
+            "\ttablet_fake_click = false;\n"
+            "\ttablet_dev = NULL;\n}"
         ),
         (
             "static void\ntablettoolproximity(struct wl_listener *listener, void *data)\n"
@@ -1348,6 +2797,7 @@ def main():
             "static void\ntouch_set_enabled(bool enable, bool notify)\n{\n"
             "\tif (!enable && seat) {\n"
             "\t\tint guard = 0;\n"
+            "\t\tTabletTool *tt;\n"
             "\t\twhile (!wl_list_empty(&seat->touch_state.touch_points) && guard++ < 64) {\n"
             "\t\t\tstruct wlr_touch_point *pt = wl_container_of(\n"
             "\t\t\t\tseat->touch_state.touch_points.next, pt, link);\n"
@@ -1355,8 +2805,9 @@ def main():
             "\t\t}\n"
             "\t\tmemset(touch_pts, 0, sizeof(touch_pts));\n"
             "\t\tif (tablet_dev && tablet_dev->wlr_device && tablet_dev->wlr_device->name &&\n"
-            "\t\t\t\tstrstr(tablet_dev->wlr_device->name, \"WDHT\") && tablet_surface) {\n"
-            "\t\t\ttablet_set_surface(NULL);\n"
+            "\t\t\t\tstrstr(tablet_dev->wlr_device->name, \"WDHT\")) {\n"
+            "\t\t\twl_list_for_each(tt, &tablet_tools, link)\n"
+            "\t\t\t\ttablet_tool_set_surface(tt, NULL);\n"
             "\t\t\ttablet_fake_click = false;\n"
             "\t\t}\n"
             "\t}\n"
@@ -1405,10 +2856,7 @@ def main():
             "\twlr_seat_touch_notify_down(seat, surface, event->time_msec, event->touch_id, sx, sy);\n"
             "\tslot = touch_slot_alloc(event->touch_id);\n"
             "\tif (slot) {\n"
-            "\t\tslot->lx = lx;\n"
-            "\t\tslot->ly = ly;\n"
-            "\t\tslot->sx = sx;\n"
-            "\t\tslot->sy = sy;\n"
+            "\t\tslot->lx = lx; slot->ly = ly; slot->sx = sx; slot->sy = sy;\n"
             "\t}\n"
             "}\n\n"
             "static void\ntouchmotion(struct wl_listener *listener, void *data)\n{\n"
@@ -1431,27 +2879,25 @@ def main():
             "\tslot = touch_slot_find(event->touch_id);\n"
             "\tif (surface == pt->surface) {\n"
             "\t\tif (slot) {\n"
-            "\t\t\tslot->lx = lx;\n"
-            "\t\t\tslot->ly = ly;\n"
-            "\t\t\tslot->sx = sx;\n"
-            "\t\t\tslot->sy = sy;\n"
+            "\t\t\tslot->lx = lx; slot->ly = ly; slot->sx = sx; slot->sy = sy;\n"
             "\t\t}\n"
             "\t\twlr_seat_touch_notify_motion(seat, event->time_msec, event->touch_id, sx, sy);\n"
             "\t} else if (slot) {\n"
-            "\t\tdouble nsx = slot->sx + (lx - slot->lx);\n"
-            "\t\tdouble nsy = slot->sy + (ly - slot->ly);\n"
-            "\t\tslot->lx = lx;\n"
-            "\t\tslot->ly = ly;\n"
-            "\t\tslot->sx = nsx;\n"
-            "\t\tslot->sy = nsy;\n"
+            "\t\tClient *tc = NULL;\n"
+            "\t\tdouble ck = 1.0;\n"
+            "\t\ttoplevel_from_wlr_surface(pt->surface, &tc, NULL);\n"
+            "\t\tif (tc && tc->k > 0.01)\n"
+            "\t\t\tck = tc->k;\n"
+            "\t\tdouble nsx = slot->sx + (lx - slot->lx) / ck;\n"
+            "\t\tdouble nsy = slot->sy + (ly - slot->ly) / ck;\n"
+            "\t\tslot->lx = lx; slot->ly = ly; slot->sx = nsx; slot->sy = nsy;\n"
             "\t\twlr_seat_touch_notify_motion(seat, event->time_msec, event->touch_id, nsx, nsy);\n"
             "\t}\n"
             "}\n\n"
             "static void\ntouchup(struct wl_listener *listener, void *data)\n{\n"
             "\tstruct wlr_touch_up_event *event = data;\n\n"
             "\t(void)listener;\n"
-            "\tif (!event)\n"
-            "\t\treturn;\n"
+            "\tif (!event)\n\t\treturn;\n"
             "\ttouch_slot_clear(event->touch_id);\n"
             "\tif (wlr_seat_touch_get_point(seat, event->touch_id))\n"
             "\t\twlr_seat_touch_notify_up(seat, event->time_msec, event->touch_id);\n"
@@ -1460,18 +2906,15 @@ def main():
             "\tstruct wlr_touch_cancel_event *event = data;\n"
             "\tstruct wlr_touch_point *pt;\n\n"
             "\t(void)listener;\n"
-            "\tif (!event)\n"
-            "\t\treturn;\n"
+            "\tif (!event)\n\t\treturn;\n"
             "\ttouch_slot_clear(event->touch_id);\n"
             "\tpt = wlr_seat_touch_get_point(seat, event->touch_id);\n"
             "\tif (pt && pt->client)\n"
             "\t\twlr_seat_touch_notify_cancel(seat, pt->client);\n"
             "}\n\n"
             "static void\ntouchframe(struct wl_listener *listener, void *data)\n{\n"
-            "\t(void)listener;\n"
-            "\t(void)data;\n"
-            "\tif (touch_enabled)\n"
-            "\t\twlr_seat_touch_notify_frame(seat);\n"
+            "\t(void)listener; (void)data;\n"
+            "\tif (touch_enabled)\n\t\twlr_seat_touch_notify_frame(seat);\n"
             "}\n\n"
             "static struct wl_listener cursor_touch_down = {.notify = touchdown};\n"
             "static struct wl_listener cursor_touch_up = {.notify = touchup};\n"
@@ -1485,7 +2928,7 @@ def main():
             "\t(void)listener;\n"
             "\tif (!t || !tablet_dev)\n"
             "\t\treturn;\n"
-            "\tif (event->state == WLR_TABLET_TOOL_PROXIMITY_IN && touch_tablet_blocked())\n"
+            "\tif (event->state == WLR_TABLET_TOOL_PROXIMITY_IN && (locked || touch_tablet_blocked()))\n"
             "\t\treturn;\n"
         ),
         (
@@ -1501,7 +2944,7 @@ def main():
             "\tstruct wlr_tablet_tool_axis_event *event = data;\n"
             "\tTabletTool *t = tablet_tool_get(event->tool);\n\n"
             "\t(void)listener;\n"
-            "\tif (!t || !tablet_dev || touch_tablet_blocked())\n"
+            "\tif (!t || !tablet_dev || locked || touch_tablet_blocked())\n"
             "\t\treturn;\n"
         ),
         (
@@ -1517,7 +2960,7 @@ def main():
             "\tstruct wlr_tablet_tool_button_event *event = data;\n"
             "\tTabletTool *t = tablet_tool_get(event->tool);\n\n"
             "\t(void)listener;\n"
-            "\tif (!t || touch_tablet_blocked())\n"
+            "\tif (!t || locked || touch_tablet_blocked())\n"
             "\t\treturn;\n"
         ),
         (
@@ -1535,8 +2978,47 @@ def main():
             "\tTabletTool *t = tablet_tool_get(event->tool);\n"
             "\tbool down = event->state == WLR_TABLET_TOOL_TIP_DOWN;\n\n"
             "\t(void)listener;\n"
-            "\tif (!t || touch_tablet_blocked())\n"
+            "\tif (!t || locked || touch_tablet_blocked())\n"
             "\t\treturn;\n"
+        ),
+        (
+            "\tif (cursor_mode == CurPressed && !seat->drag &&",
+            "\tif (!locked && cursor_mode == CurPressed && !seat->drag &&"
+        ),
+        (
+            "\tif (event->seat_client == seat->pointer_state.focused_client)\n"
+            "\t\twlr_cursor_set_xcursor(cursor, cursor_mgr, wlr_cursor_shape_v1_name(event->shape));\n}",
+            "\tif (event->seat_client == seat->pointer_state.focused_client)\n"
+            "\t\twlr_cursor_set_xcursor(cursor, cursor_mgr, wlr_cursor_shape_v1_name(event->shape));\n}\n\n"
+            "static void\npointer_on_session_lock(void)\n{\n"
+            "\tTabletTool *t;\n"
+            "\tint guard = 0;\n\n"
+            "\tfan_spin_stop();\n"
+            "\tif (cursor_mode != CurNormal)\n"
+            "\t\tgrab_release();\n"
+            "\tcursor_mode = CurNormal;\n"
+            "\tif (active_constraint) {\n"
+            "\t\twlr_pointer_constraint_v1_send_deactivated(active_constraint);\n"
+            "\t\tactive_constraint = NULL;\n"
+            "\t}\n"
+            "\twl_list_for_each(t, &tablet_tools, link) {\n"
+            "\t\tif (t->surface) {\n"
+            "\t\t\twlr_tablet_v2_tablet_tool_notify_proximity_out(t->tool);\n"
+            "\t\t\tif (tablet_pad)\n"
+            "\t\t\t\twlr_tablet_v2_tablet_pad_notify_leave(tablet_pad, t->surface);\n"
+            "\t\t\ttablet_tool_set_surface(t, NULL);\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\ttablet_fake_click = false;\n"
+            "\tif (seat) {\n"
+            "\t\twhile (!wl_list_empty(&seat->touch_state.touch_points) && guard++ < 64) {\n"
+            "\t\t\tstruct wlr_touch_point *pt = wl_container_of(\n"
+            "\t\t\t\tseat->touch_state.touch_points.next, pt, link);\n"
+            "\t\t\twlr_seat_touch_notify_cancel(seat, pt->client);\n"
+            "\t\t}\n"
+            "\t\tmemset(touch_pts, 0, sizeof(touch_pts));\n"
+            "\t\twlr_seat_pointer_notify_clear_focus(seat);\n"
+            "\t}\n}"
         ),
         (
             "\tcase WLR_INPUT_DEVICE_TABLET_PAD:\n"
@@ -1563,8 +3045,28 @@ def main():
         ),
     ])
 
-    # 4. keyboard.h: release grab on modifier drop and handle Super+Alt+Space fan spin
+    # 4. keyboard.h: disarm repeat on reload/lock, release grab on modifier drop, Super+Alt+Space fan spin
     patch_file(root, "src/input/keyboard.h", [
+        (
+            "\tKbDev *d;\n\n\tassignkeymap(k);",
+            "\tKbDev *d;\n\n"
+            "\tif (kb_group->key_repeat_source)\n"
+            "\t\twl_event_source_timer_update(kb_group->key_repeat_source, 0);\n"
+            "\tkb_group->nsyms = 0;\n"
+            "\tkb_group->keysyms = NULL;\n\n"
+            "\tassignkeymap(k);"
+        ),
+        (
+            "\tif (!group->nsyms || group->wlr_group->keyboard.repeat_info.rate <= 0)\n\t\treturn 0;",
+            "\tif (locked || !group->nsyms || !group->keysyms ||\n"
+            "\t\t\tgroup->wlr_group->keyboard.repeat_info.rate <= 0) {\n"
+            "\t\tgroup->nsyms = 0;\n"
+            "\t\tgroup->keysyms = NULL;\n"
+            "\t\tif (group->key_repeat_source)\n"
+            "\t\t\twl_event_source_timer_update(group->key_repeat_source, 0);\n"
+            "\t\treturn 0;\n"
+            "\t}"
+        ),
         (
             "\twlr_seat_keyboard_notify_modifiers(seat, &group->wlr_group->keyboard.modifiers);\n\tkblayout_notify(group);",
             "\twlr_seat_keyboard_notify_modifiers(seat, &group->wlr_group->keyboard.modifiers);\n"
@@ -1615,6 +3117,16 @@ def main():
     ])
 
     patch_file(root, "src/ipc/ipc.c", [
+        (
+            "\tif (connect(s->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {\n"
+            "\t\tclose(s->listen_fd);\n\t\ts->listen_fd = -1;\n\t\treturn -1;\n\t}\n"
+            "\tunlink(path);",
+            "\tif (connect(s->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {\n"
+            "\t\tclose(s->listen_fd);\n\t\ts->listen_fd = -1;\n\t\treturn -1;\n\t}\n"
+            "\tif (errno != ECONNREFUSED && errno != ENOENT) {\n"
+            "\t\tclose(s->listen_fd);\n\t\ts->listen_fd = -1;\n\t\treturn -1;\n\t}\n"
+            "\tif (errno == ECONNREFUSED)\n\t\tunlink(path);"
+        ),
         (
             "\ts->out[0] = 0;\n"
             "\ts->handle(s->ud, p, s->out, sizeof(s->out));\n"
@@ -1780,7 +3292,11 @@ world_resize_client(Client *c, int dw, int dh)
 \t\treturn;
 \tnw = MIN(MAX_WINDOW_WIDTH, MAX(MIN_WINDOW_WIDTH, c->geom.width + dw));
 \tnh = MIN(MAX_WINDOW_HEIGHT, MAX(MIN_WINDOW_HEIGHT, c->geom.height + dh));
-\tc->resize = client_set_size(c, nw - 2 * (int)c->bw, nh - 2 * (int)c->bw);
+\tif (c->body) {
+\t\tc->body->prev_w = 0.0;
+\t\tc->body->prev_h = 0.0;
+\t}
+\tc->resize = client_set_size(c, MAX(1, nw - 2 * (int)c->bw), MAX(1, nh - 2 * (int)c->bw));
 \twake_monitor(c->mon);
 }
 
@@ -1804,14 +3320,14 @@ action_togglefill(Client *sel)
 \t\tnh = MIN(MAX_WINDOW_HEIGHT, MAX(MIN_WINDOW_HEIGHT, (int)lround(b->prev_h)));
 \t\tb->prev_w = 0.0;
 \t\tb->prev_h = 0.0;
-\t\tsel->resize = client_set_size(sel, nw - 2 * (int)sel->bw, nh - 2 * (int)sel->bw);
+\t\tsel->resize = client_set_size(sel, MAX(1, nw - 2 * (int)sel->bw), MAX(1, nh - 2 * (int)sel->bw));
 \t\tworld_fly_to_window(m, b, mono_ms());
 \t} else {
 \t\tif (abs(sel->geom.width - tw) > 12 || abs(sel->geom.height - th) > 12) {
 \t\t\tb->prev_w = sel->geom.width;
 \t\t\tb->prev_h = sel->geom.height;
 \t\t}
-\t\tsel->resize = client_set_size(sel, tw - 2 * (int)sel->bw, th - 2 * (int)sel->bw);
+\t\tsel->resize = client_set_size(sel, MAX(1, tw - 2 * (int)sel->bw), MAX(1, th - 2 * (int)sel->bw));
 \t\tworld_fly_to_exact(m, b, mono_ms());
 \t}
 \twake_monitor(m);
@@ -1862,12 +3378,562 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
 """
     patch_file(root, "src/progressive.c", [
         (
+            "\tMonitor *mon;\n\tdouble start_ms;\n\tint x, y, w, h, base_x, base_y;\n} FadeClient;",
+            "\tMonitor *mon;\n\tdouble start_ms;\n\tdouble k;\n\tint x, y, w, h, base_x, base_y;\n} FadeClient;"
+        ),
+        (
+            "static pid_t child_pid = -1;",
+            "static volatile sig_atomic_t child_pid = -1;"
+        ),
+        (
+            "static struct wl_list clients, fstack, mons, pointer_devices, fades, unmanaged_list;\n"
+            "static IpcServer ipc;\n"
+            "static struct wl_event_source *ipc_listen_src;",
+            "static struct wl_list clients, fstack, mons, pointer_devices, tablet_tools, touch_devices, fades, unmanaged_list;\n"
+            "static IpcServer ipc;\n"
+            "static struct wl_event_source *ipc_listen_src, *sigint_src, *sigterm_src;"
+        ),
+        (
+            "\tc->type = XDGShell;\n\tc->id = ++client_serial;\n\tc->mon = selmon;",
+            "\tc->type = XDGShell;\n\tc->id = ++client_serial;\n\tc->mon = selmon;\n"
+            "\twl_list_init(&c->link);\n\twl_list_init(&c->flink);\n"
+            "\twl_list_init(&c->ulink);\n\twl_list_init(&c->commit_scale.link);"
+        ),
+        (
+            "\t(void)data;\n\twl_list_remove(&c->destroy.link);",
+            "\t(void)data;\n"
+            "\tif (c->decoration) {\n"
+            "\t\twl_list_remove(&c->destroy_decoration.link);\n"
+            "\t\twl_list_remove(&c->set_decoration_mode.link);\n"
+            "\t\tc->decoration = NULL;\n"
+            "\t}\n"
+            "\twl_list_remove(&c->destroy.link);"
+        ),
+        (
+            "\tif (!m || !c->scene || !client_surface(c)->mapped)",
+            "\tif (!m || !c->scene || !client_surface(c) || !client_surface(c)->mapped)"
+        ),
+        (
+            "\twlr_scene_buffer_set_corner_radius(dst, cfg.scenefx_corner_radius);",
+            "\twlr_scene_buffer_set_corner_radius(dst, MAX(0, (int)lround(cfg.scenefx_corner_radius * f->k)));"
+        ),
+        (
+            "\tapplyrules(c);\n"
+            "\tm = c->mon ? c->mon : selmon;\n"
+            "\tif (!m) {\n"
+            "\t\tclient_send_close(c);\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "\tc->mon = m;\n"
+            "\twl_list_for_each(o, &clients, link)\n"
+            "\t\tif (o != c && o->mon == m && o->tag == c->tag && o->isfullscreen)\n"
+            "\t\t\tsetfullscreen(o, 0);\n"
+            "\tc->opacity_applied = -1.0f;\n"
+            "\tc->base_opa = cfg.scenefx_opacity_active;\n"
+            "\tc->enabled = false;\n"
+            "\tc->k = 0.0;\n"
+            "\tc->k_dirty = true;\n"
+            "\tdecor_init(c);\n"
+            "\tcreateforeigntoplevel(c);\n"
+            "\tclient_set_tiled(c, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);\n"
+            "\tc->geom.width = MAX(MIN_WINDOW_WIDTH, c->geom.width) + 2 * (int)c->bw;\n"
+            "\tc->geom.height = MAX(MIN_WINDOW_HEIGHT, c->geom.height) + 2 * (int)c->bw;\n\n"
+            "\twl_list_insert(clients.prev, &c->link);\n"
+            "\twl_list_insert(&fstack, &c->flink);\n"
+            "\tupdate_foreign_toplevel(c);\n"
+            "\twlr_foreign_toplevel_handle_v1_output_enter(c->foreign_toplevel, m->wlr_output);\n\n"
+            "\trule = find_rule(c);\n"
+            "\tif (c->isfloat) {\n"
+            "\t\twlr_scene_node_reparent(&c->scene->node, layers[LyrFloat]);\n"
+            "\t\twlr_scene_node_set_enabled(&c->scene->node, 1);\n"
+            "\t\tc->enabled = true;\n"
+            "\t\tplace_float(c);\n"
+            "\t\tclient_apply_scale(c, 1.0);\n"
+            "\t\tclient_set_opacity(c, cfg.scenefx_opacity_active);\n"
+            "\t} else {\n"
+            "\t\tworld_attach_client(c, mono_ms());\n"
+            "\t}\n"
+            "\tif (rule && rule->fullscreen > 0)\n"
+            "\t\tsetfullscreen(c, 1);\n"
+            "\telse if (client_wants_fullscreen(c))\n"
+            "\t\tsetfullscreen(c, 1);\n"
+            "\tif (c->tag == m->tag)\n"
+            "\t\tfocusclient(c, 1);\n"
+            "\telse\n"
+            "\t\tclient_hide_node(c);        /* opened on another tag (window rule) */",
+            "\tapplyrules(c);\n"
+            "\tm = c->mon ? c->mon : selmon;\n"
+            "\tif (!m) {\n"
+            "\t\tclient_send_close(c);\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "\tc->mon = m;\n"
+            "\t{\n"
+            "\t\tClient *prev_sel = (c->tag == m->tag) ? focustop(m) : NULL;\n"
+            "\t\tbool child_dialog = c->isfloat && prev_sel && client_get_parent(c) == prev_sel;\n"
+            "\t\t/* Keep camera & keyboard focus on prev_sel when already locked-fit on it\n"
+            "\t\t * (fullscreen, Shift+F fill, or normal canvas window at exact fit zoom).\n"
+            "\t\t * Otherwise (unfocused, panned away, overview, or zoomed further in/out),\n"
+            "\t\t * switch focus and fly camera cleanly onto the newly opened window. */\n"
+            "\t\tbool preserve_focus = (c->tag == m->tag) && !child_dialog &&\n"
+            "\t\t\tclient_camera_locked_fit(m, prev_sel);\n\n"
+            "\t\tif (!preserve_focus) {\n"
+            "\t\t\twl_list_for_each(o, &clients, link)\n"
+            "\t\t\t\tif (o != c && o->mon == m && o->tag == c->tag && o->isfullscreen)\n"
+            "\t\t\t\t\tsetfullscreen(o, 0);\n"
+            "\t\t}\n"
+            "\t\tc->opacity_applied = -1.0f;\n"
+            "\t\tc->base_opa = preserve_focus ? cfg.scenefx_opacity_inactive : cfg.scenefx_opacity_active;\n"
+            "\t\tc->enabled = false;\n"
+            "\t\tc->k = 0.0;\n"
+            "\t\tc->k_dirty = true;\n"
+            "\t\tdecor_init(c);\n"
+            "\t\tcreateforeigntoplevel(c);\n"
+            "\t\tclient_set_tiled(c, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);\n"
+            "\t\tc->geom.width = MAX(MIN_WINDOW_WIDTH, c->geom.width) + 2 * (int)c->bw;\n"
+            "\t\tc->geom.height = MAX(MIN_WINDOW_HEIGHT, c->geom.height) + 2 * (int)c->bw;\n\n"
+            "\t\twl_list_insert(clients.prev, &c->link);\n"
+            "\t\tif (preserve_focus && prev_sel && !wl_list_empty(&prev_sel->flink))\n"
+            "\t\t\twl_list_insert(&prev_sel->flink, &c->flink);\n"
+            "\t\telse\n"
+            "\t\t\twl_list_insert(&fstack, &c->flink);\n"
+            "\t\tupdate_foreign_toplevel(c);\n"
+            "\t\twlr_foreign_toplevel_handle_v1_output_enter(c->foreign_toplevel, m->wlr_output);\n\n"
+            "\t\trule = find_rule(c);\n"
+            "\t\tif (c->isfloat) {\n"
+            "\t\t\twlr_scene_node_reparent(&c->scene->node, layers[LyrFloat]);\n"
+            "\t\t\twlr_scene_node_set_enabled(&c->scene->node, 1);\n"
+            "\t\t\tc->enabled = true;\n"
+            "\t\t\tplace_float(c);\n"
+            "\t\t\tclient_apply_scale(c, 1.0);\n"
+            "\t\t\tclient_set_opacity(c, preserve_focus ? cfg.scenefx_opacity_inactive : cfg.scenefx_opacity_active);\n"
+            "\t\t} else {\n"
+            "\t\t\tworld_attach_client_ex(c, mono_ms(), !preserve_focus, preserve_focus);\n"
+            "\t\t}\n"
+            "\t\tif (!preserve_focus) {\n"
+            "\t\t\tif (rule && rule->fullscreen > 0)\n"
+            "\t\t\t\tsetfullscreen(c, 1);\n"
+            "\t\t\telse if (client_wants_fullscreen(c))\n"
+            "\t\t\t\tsetfullscreen(c, 1);\n"
+            "\t\t}\n"
+            "\t\tif (c->tag == m->tag) {\n"
+            "\t\t\tif (preserve_focus) {\n"
+            "\t\t\t\tclient_set_focus_state(c, BorderNormal);\n"
+            "\t\t\t\tclient_activate_surface(client_surface(c), 0);\n"
+            "\t\t\t\tif (!c->isfloat && prev_sel && !prev_sel->isfloat && !prev_sel->isfullscreen &&\n"
+            "\t\t\t\t\t\tprev_sel->scene && c->scene &&\n"
+            "\t\t\t\t\t\tc->scene->node.parent == prev_sel->scene->node.parent)\n"
+            "\t\t\t\t\twlr_scene_node_place_below(&c->scene->node, &prev_sel->scene->node);\n"
+            "\t\t\t} else {\n"
+            "\t\t\t\tfocusclient(c, 1);\n"
+            "\t\t\t}\n"
+            "\t\t} else {\n"
+            "\t\t\tclient_hide_node(c);        /* opened on another tag (window rule) */\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        (
+            "\tf->start_ms = mono_ms();\n\tf->x = c->geom.x;\n\tf->y = c->geom.y;\n"
+            "\tf->w = MAX(1, (int)lround(c->geom.width * c->k));\n"
+            "\tf->h = MAX(1, (int)lround(c->geom.height * c->k));",
+            "\tf->start_ms = mono_ms();\n\tf->k = c->k > 0.01 ? c->k : 1.0;\n"
+            "\tf->x = c->geom.x;\n\tf->y = c->geom.y;\n"
+            "\tf->w = MAX(1, (int)lround(c->geom.width * f->k));\n"
+            "\tf->h = MAX(1, (int)lround(c->geom.height * f->k));"
+        ),
+        (
+            "\tif (c == pointer_hover_client)\n\t\tpointer_hover_client = NULL;\n"
+            "\twl_list_remove(&c->commit_scale.link);\n\n"
+            "\t{\n\t\tClient *it;\n\n"
+            "\t\twl_list_for_each(it, &clients, link)\n\t\t\tif (it->ref == c)\n\t\t\t\tit->ref = NULL;\n"
+            "\t\twl_list_for_each(it, &unmanaged_list, ulink)\n\t\t\tif (it->ref == c)\n\t\t\t\tit->ref = NULL;\n"
+            "\t}\n"
+            "\tif (client_is_unmanaged(c)) {\n"
+            "\t\twl_list_remove(&c->ulink);\n"
+            "\t\tif (c == exclusive_focus) {\n"
+            "\t\t\texclusive_focus = NULL;\n"
+            "\t\t\tfocusclient(focustop(selmon), 1);\n"
+            "\t\t}\n"
+            "\t} else {\n"
+            "\t\tfade_start(c);\n"
+            "\t\tif (m && c->body)\n\t\t\twas_follow = m->cam.follow == c->body;\n"
+            "\t\tworld_detach_client(c);\n"
+            "\t\twl_list_remove(&c->link);\n"
+            "\t\twl_list_remove(&c->flink);\n"
+            "\t\tif (c->foreign_toplevel)\n\t\t\twlr_foreign_toplevel_handle_v1_destroy(c->foreign_toplevel);\n"
+            "\t\tipc_event_window(\"close\", c);\n"
+            "\t}\n"
+            "\tif (c->scene) {\n"
+            "\t\twlr_scene_node_destroy(&c->scene->node);\n"
+            "\t\tc->scene = NULL;\n\t\tc->scene_surface = NULL;\n"
+            "\t}\n"
+            "\tif (m && !client_is_unmanaged(c)) {\n"
+            "\t\tClient *f = focustop(m);\n\n"
+            "\t\tc->mon = NULL;\n"
+            "\t\tif (m->wlr_output->enabled && m == selmon && c->tag == m->tag) {\n"
+            "\t\t\tfocusclient(f, 1);\n"
+            "\t\t\tif (f && f->body && (was_follow || !m->cam.follow))\n"
+            "\t\t\t\tworld_fly_to(m, f->body, mono_ms(), true);\n"
+            "\t\t}\n"
+            "\t\ttags_visibility(m);\n"
+            "\t\tipc_event_tags(m);\n"
+            "\t\text_workspace_update(m);\n"
+            "\t\twake_monitor(m);\n"
+            "\t}\n"
+            "\tmotionnotify(0, NULL, 0, 0, 0, 0);\n}",
+            "\tif (c == pointer_hover_client)\n\t\tpointer_hover_client = NULL;\n"
+            "\tif (!wl_list_empty(&c->commit_scale.link)) {\n"
+            "\t\twl_list_remove(&c->commit_scale.link);\n"
+            "\t\twl_list_init(&c->commit_scale.link);\n"
+            "\t}\n\n"
+            "\t{\n\t\tClient *it;\n\n"
+            "\t\twl_list_for_each(it, &clients, link)\n\t\t\tif (it->ref == c)\n\t\t\t\tit->ref = NULL;\n"
+            "\t\twl_list_for_each(it, &unmanaged_list, ulink)\n\t\t\tif (it->ref == c)\n\t\t\t\tit->ref = NULL;\n"
+            "\t}\n"
+            "\tif (client_is_unmanaged(c)) {\n"
+            "\t\tif (!wl_list_empty(&c->ulink)) {\n"
+            "\t\t\twl_list_remove(&c->ulink);\n"
+            "\t\t\twl_list_init(&c->ulink);\n"
+            "\t\t}\n"
+            "\t\tif (c == exclusive_focus) {\n"
+            "\t\t\texclusive_focus = NULL;\n"
+            "\t\t\tfocusclient(focustop(selmon), 1);\n"
+            "\t\t}\n"
+            "\t} else {\n"
+            "\t\tfade_start(c);\n"
+            "\t\tif (m && c->body)\n\t\t\twas_follow = m->cam.follow == c->body;\n"
+            "\t\tworld_detach_client(c);\n"
+            "\t\tif (!wl_list_empty(&c->link)) { wl_list_remove(&c->link); wl_list_init(&c->link); }\n"
+            "\t\tif (!wl_list_empty(&c->flink)) { wl_list_remove(&c->flink); wl_list_init(&c->flink); }\n"
+            "\t\tif (c->foreign_toplevel)\n\t\t\twlr_foreign_toplevel_handle_v1_destroy(c->foreign_toplevel);\n"
+            "\t\tipc_event_window(\"close\", c);\n"
+            "\t}\n"
+            "\tif (client_surface(c))\n\t\tclient_surface(c)->data = NULL;\n"
+            "\tdecor_destroy(c);\n"
+            "\tif (c->scene) {\n"
+            "\t\twlr_scene_node_destroy(&c->scene->node);\n"
+            "\t\tc->scene = NULL;\n\t\tc->scene_surface = NULL;\n"
+            "\t}\n"
+            "\tif (m && !client_is_unmanaged(c)) {\n"
+            "\t\tClient *f = focustop(m);\n\n"
+            "\t\tc->mon = NULL;\n"
+            "\t\tif (m->wlr_output->enabled && m == selmon && c->tag == m->tag) {\n"
+            "\t\t\tfocusclient(f, 1);\n"
+            "\t\t\tif (f && f->body && (was_follow || !m->cam.follow))\n"
+            "\t\t\t\tworld_fly_to(m, f->body, mono_ms(), true);\n"
+            "\t\t}\n"
+            "\t\ttags_visibility(m);\n"
+            "\t\tipc_event_tags(m);\n"
+            "\t\text_workspace_update(m);\n"
+            "\t\twake_monitor(m);\n"
+            "\t}\n"
+            "\tcheckidleinhibitor(client_surface(c));\n"
+            "\tmotionnotify(0, NULL, 0, 0, 0, 0);\n}"
+        ),
+        (
+            "typedef struct {\n\tstruct wl_listener commit, destroy;\n} PopupHook;",
+            "typedef struct {\n\tstruct wlr_surface *surface;\n\tstruct wl_listener commit, destroy;\n} PopupHook;\n\n"
+            "typedef struct {\n\tstruct wl_listener commit, destroy;\n} PopupInit;"
+        ),
+        (
+            "\tPopupHook *h = wl_container_of(listener, h, destroy);\n\n"
+            "\t(void)data;\n"
+            "\twl_list_remove(&h->commit.link);\n"
+            "\twl_list_remove(&h->destroy.link);\n"
+            "\tfree(h);\n}\n\n"
+            "static void\ncommitpopup(struct wl_listener *listener, void *data)\n{\n"
+            "\tstruct wlr_surface *surface = data;\n"
+            "\tstruct wlr_xdg_popup *popup = wlr_xdg_popup_try_from_wlr_surface(surface);\n"
+            "\tLayerSurface *l = NULL;\n"
+            "\tClient *c = NULL;\n"
+            "\tstruct wlr_box box;\n"
+            "\tint type;\n\n"
+            "\tif (!popup || !popup->base->initial_commit)\n"
+            "\t\treturn;\n"
+            "\ttype = toplevel_from_wlr_surface(popup->base->surface, &c, &l);\n"
+            "\tif (!popup->parent || type < 0)\n"
+            "\t\treturn;\n"
+            "\tpopup->base->surface->data = wlr_scene_xdg_surface_create(popup->parent->data, popup->base);\n"
+            "\tif ((l && !l->mon) || (c && !c->mon)) {\n"
+            "\t\twlr_xdg_popup_destroy(popup);\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "\t{\n"
+            "\t\tPopupHook *h = ecalloc(1, sizeof(*h));\n\n"
+            "\t\tLISTEN(&popup->base->surface->events.commit, &h->commit, popup_hook_commit);\n"
+            "\t\tLISTEN(&popup->base->surface->events.destroy, &h->destroy, popup_hook_destroy);\n"
+            "\t}\n"
+            "\tbox = type == LayerShell ? l->mon->m : c->mon->w;\n"
+            "\tbox.x -= (type == LayerShell ? l->scene->node.x : c->geom.x);\n"
+            "\tbox.y -= (type == LayerShell ? l->scene->node.y : c->geom.y);\n"
+            "\tif (type != LayerShell && c->k > 0.0 && fabs(c->k - 1.0) > 1e-6) {\n"
+            "\t\t/* the popup is placed in unscaled window coordinates but shown scaled */\n"
+            "\t\tdouble k = c->k, bw = c->bw;\n\n"
+            "\t\tbox.x = (int)lround((box.x + bw - bw * k) / k);\n"
+            "\t\tbox.y = (int)lround((box.y + bw - bw * k) / k);\n"
+            "\t\tbox.width = MAX(1, (int)lround(box.width / k));\n"
+            "\t\tbox.height = MAX(1, (int)lround(box.height / k));\n"
+            "\t}\n"
+            "\twlr_xdg_popup_unconstrain_from_box(popup, &box);\n"
+            "\twl_list_remove(&listener->link);\n"
+            "\tfree(listener);\n}\n\n"
+            "static void\ncreatepopup(struct wl_listener *listener, void *data)\n{\n"
+            "\tstruct wlr_xdg_popup *popup = data;\n\n"
+            "\t(void)listener;\n"
+            "\tLISTEN_STATIC(&popup->base->surface->events.commit, commitpopup);\n}",
+            "\tPopupHook *h = wl_container_of(listener, h, destroy);\n\n"
+            "\t(void)data;\n"
+            "\tif (h->surface) {\n"
+            "\t\tpg_popup_slot_forget(h->surface->data);\n"
+            "\t\th->surface->data = NULL;\n"
+            "\t}\n"
+            "\twl_list_remove(&h->commit.link);\n"
+            "\twl_list_remove(&h->destroy.link);\n"
+            "\tfree(h);\n}\n\n"
+            "static void\npopup_init_destroy(struct wl_listener *listener, void *data)\n{\n"
+            "\tPopupInit *init = wl_container_of(listener, init, destroy);\n\n"
+            "\t(void)data;\n"
+            "\twl_list_remove(&init->commit.link);\n"
+            "\twl_list_remove(&init->destroy.link);\n"
+            "\tfree(init);\n}\n\n"
+            "static void\ncommitpopup(struct wl_listener *listener, void *data)\n{\n"
+            "\tPopupInit *init = wl_container_of(listener, init, commit);\n"
+            "\tstruct wlr_surface *surface = data;\n"
+            "\tstruct wlr_xdg_popup *popup = wlr_xdg_popup_try_from_wlr_surface(surface);\n"
+            "\tLayerSurface *l = NULL;\n"
+            "\tClient *c = NULL;\n"
+            "\tstruct wlr_box box;\n"
+            "\tint type;\n\n"
+            "\tif (!popup || !popup->base->initial_commit)\n"
+            "\t\treturn;\n"
+            "\twl_list_remove(&init->commit.link);\n"
+            "\twl_list_remove(&init->destroy.link);\n"
+            "\tfree(init);\n\n"
+            "\ttype = toplevel_from_wlr_surface(popup->base->surface, &c, &l);\n"
+            "\tif (!popup->parent || !popup->parent->data || type < 0)\n"
+            "\t\treturn;\n"
+            "\tif ((l && !l->mon) || (c && !c->mon)) {\n"
+            "\t\twlr_xdg_popup_destroy(popup);\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "\tpopup->base->surface->data = wlr_scene_xdg_surface_create(popup->parent->data, popup->base);\n"
+            "\tif (!popup->base->surface->data)\n"
+            "\t\treturn;\n"
+            "\t{\n"
+            "\t\tPopupHook *h = ecalloc(1, sizeof(*h));\n\n"
+            "\t\th->surface = popup->base->surface;\n"
+            "\t\tLISTEN(&popup->base->surface->events.commit, &h->commit, popup_hook_commit);\n"
+            "\t\tLISTEN(&popup->base->surface->events.destroy, &h->destroy, popup_hook_destroy);\n"
+            "\t}\n"
+            "\tbox = type == LayerShell ? l->mon->m : c->mon->w;\n"
+            "\tbox.x -= (type == LayerShell ? l->scene->node.x : c->geom.x);\n"
+            "\tbox.y -= (type == LayerShell ? l->scene->node.y : c->geom.y);\n"
+            "\tif (type != LayerShell && c->k > 0.0 && fabs(c->k - 1.0) > 1e-6) {\n"
+            "\t\tdouble k = c->k, bw = c->bw;\n\n"
+            "\t\tbox.x = (int)lround((box.x + bw - bw * k) / k);\n"
+            "\t\tbox.y = (int)lround((box.y + bw - bw * k) / k);\n"
+            "\t\tbox.width = MAX(1, (int)lround(box.width / k));\n"
+            "\t\tbox.height = MAX(1, (int)lround(box.height / k));\n"
+            "\t}\n"
+            "\twlr_xdg_popup_unconstrain_from_box(popup, &box);\n}\n\n"
+            "static void\ncreatepopup(struct wl_listener *listener, void *data)\n{\n"
+            "\tstruct wlr_xdg_popup *popup = data;\n"
+            "\tPopupInit *init = ecalloc(1, sizeof(*init));\n\n"
+            "\t(void)listener;\n"
+            "\tLISTEN(&popup->base->surface->events.commit, &init->commit, commitpopup);\n"
+            "\tLISTEN(&popup->base->surface->events.destroy, &init->destroy, popup_init_destroy);\n}"
+        ),
+        (
+            "\t\tstruct wlr_surface *surface = wlr_surface_get_root_surface(inhibitor->surface);\n"
+            "\t\tstruct wlr_scene_tree *tree = surface->data;\n\n"
+            "\t\tif (exclude != surface &&",
+            "\t\tstruct wlr_surface *surface = wlr_surface_get_root_surface(inhibitor->surface);\n"
+            "\t\tstruct wlr_scene_tree *tree;\n\n"
+            "\t\tif (!surface)\n\t\t\tcontinue;\n"
+            "\t\ttree = surface->data;\n"
+            "\t\tif (exclude != surface &&"
+        ),
+        (
+            "static bool\nplanetary_apply(Monitor *m, Body *target)\n{\n"
+            "\tBody *old_centre;\n\tClient *a, *b;\n\n"
+            "\tif (!target || !target->parent)\n\t\treturn false;\n"
+            "\told_centre = target->parent;\n"
+            "\tif (!uni_swap_with_parent(m->uni, target))\n\t\treturn false;",
+            "static bool\nplanetary_apply(Monitor *m, Body *target)\n{\n"
+            "\tClient *tc = target ? body_client(target) : NULL;\n"
+            "\tUniverse *u = tc ? client_uni(tc) : m->uni;\n"
+            "\tBody *old_centre;\n\tClient *a, *b;\n\n"
+            "\tif (!u || !target || !target->parent)\n\t\treturn false;\n"
+            "\told_centre = target->parent;\n"
+            "\tif (!uni_swap_with_parent(u, target))\n\t\treturn false;"
+        ),
+        (
+            "\tsnprintf(name, sizeof(name), \"%s\", name_in ? name_in : \"\");\n"
+            "\tsnprintf(arg, sizeof(arg), \"%s\", sarg_in ? sarg_in : \"\");\n\n"
+            "\tif (!strcmp(name, \"spawn\"))",
+            "\tsnprintf(name, sizeof(name), \"%s\", name_in ? name_in : \"\");\n"
+            "\tsnprintf(arg, sizeof(arg), \"%s\", sarg_in ? sarg_in : \"\");\n\n"
+            "\tif (locked && strcmp(name, \"kblayout\") != 0)\n\t\treturn 0;\n\n"
+            "\tif (!strcmp(name, \"spawn\"))"
+        ),
+        (
+            "\t\tif (!c->isfullscreen)\n\t\t\tc->bw = cfg.borderpx;\n\t\tdecor_destroy(c);",
+            "\t\tif (!c->isfullscreen) {\n"
+            "\t\t\tunsigned int old_bw = c->bw;\n"
+            "\t\t\tc->bw = cfg.borderpx;\n"
+            "\t\t\tif (old_bw != c->bw && c->geom.width > 0 && c->geom.height > 0) {\n"
+            "\t\t\t\tint cw = MAX(1, c->geom.width - 2 * (int)old_bw);\n"
+            "\t\t\t\tint ch = MAX(1, c->geom.height - 2 * (int)old_bw);\n"
+            "\t\t\t\tc->geom.width = cw + 2 * (int)c->bw;\n"
+            "\t\t\t\tc->geom.height = ch + 2 * (int)c->bw;\n"
+            "\t\t\t\tif (c->body)\n"
+            "\t\t\t\t\tuni_set_size(client_uni(c), c->body, c->geom.width, c->geom.height);\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\tdecor_destroy(c);"
+        ),
+        (
+            "\t\t\tchar name[160] = \"\";\n"
+            "\t\t\tstruct wlr_keyboard *k = &kb_group->wlr_group->keyboard;\n\n"
+            "\t\t\tif (k->keymap && k->xkb_state) {\n"
+            "\t\t\t\tconst char *n = xkb_keymap_layout_get_name(k->keymap,\n"
+            "\t\t\t\t\txkb_state_serialize_layout(k->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE));\n"
+            "\t\t\t\tpipc_json_escape(name, sizeof(name), n ? n : \"\");\n"
+            "\t\t\t}\n"
+            "\t\t\tout_add(&o, \",\\\"kblayout\\\":\\\"%s\\\",\\\"config_error\\\":\\\"%s\\\",\\\"monitors\\\":[\", name,\n"
+            "\t\t\t\tipc_last_error);",
+            "\t\t\tchar name[160] = \"\", err_esc[512] = \"\";\n"
+            "\t\t\tstruct wlr_keyboard *k = &kb_group->wlr_group->keyboard;\n\n"
+            "\t\t\tif (k->keymap && k->xkb_state) {\n"
+            "\t\t\t\tconst char *n = xkb_keymap_layout_get_name(k->keymap,\n"
+            "\t\t\t\t\txkb_state_serialize_layout(k->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE));\n"
+            "\t\t\t\tpipc_json_escape(name, sizeof(name), n ? n : \"\");\n"
+            "\t\t\t}\n"
+            "\t\t\tpipc_json_escape(err_esc, sizeof(err_esc), ipc_last_error);\n"
+            "\t\t\tout_add(&o, \",\\\"kblayout\\\":\\\"%s\\\",\\\"config_error\\\":\\\"%s\\\",\\\"monitors\\\":[\", name,\n"
+            "\t\t\t\terr_esc);"
+        ),
+        (
+            "static void\nhandlesig(int signo)\n{\n"
+            "\tif (signo == SIGCHLD) {\n\t\tpid_t pid;\n\n"
+            "\t\twhile ((pid = waitpid(-1, NULL, WNOHANG)) > 0)\n"
+            "\t\t\tif (pid == child_pid)\n\t\t\t\tchild_pid = -1;\n"
+            "\t} else if (signo == SIGINT || signo == SIGTERM) {\n"
+            "\t\twl_display_terminate(dpy);\n\t}\n}",
+            "static void\nhandlesig(int signo)\n{\n"
+            "\tif (signo == SIGCHLD) {\n\t\tint saved_errno = errno;\n\t\tpid_t pid;\n\n"
+            "\t\twhile ((pid = waitpid(-1, NULL, WNOHANG)) > 0)\n"
+            "\t\t\tif (pid == child_pid)\n\t\t\t\tchild_pid = -1;\n"
+            "\t\terrno = saved_errno;\n\t}\n}\n\n"
+            "static int\nhandlesig_term(int signo, void *data)\n{\n"
+            "\t(void)signo; (void)data;\n\twl_display_terminate(dpy);\n\treturn 0;\n}"
+        ),
+        (
+            "#ifdef XWAYLAND\n\twl_list_remove(&new_xwayland_surface.link);\n\twl_list_remove(&xwayland_ready.link);\n#endif",
+            "#ifdef XWAYLAND\n\tif (xwayland) {\n\t\twl_list_remove(&new_xwayland_surface.link);\n\t\twl_list_remove(&xwayland_ready.link);\n\t}\n#endif"
+        ),
+        (
+            "\tint drm_fd, i, sig[] = {SIGCHLD, SIGINT, SIGTERM, SIGPIPE};\n"
+            "\tstruct sigaction sa = {.sa_flags = SA_RESTART, .sa_handler = handlesig};\n\n"
+            "\tsigemptyset(&sa.sa_mask);\n"
+            "\tfor (i = 0; i < (int)LENGTH(sig); i++)\n"
+            "\t\tsigaction(sig[i], &sa, NULL);\n\n"
+            "\tdpy = wl_display_create();\n"
+            "\tevent_loop = wl_display_get_event_loop(dpy);\n"
+            "\twl_list_init(&clients);",
+            "\tint drm_fd, i;\n"
+            "\tstruct sigaction sa = {.sa_flags = SA_RESTART, .sa_handler = handlesig};\n\n"
+            "\tsigemptyset(&sa.sa_mask);\n"
+            "\tsigaction(SIGCHLD, &sa, NULL);\n"
+            "\tsignal(SIGPIPE, SIG_IGN);\n\n"
+            "\tdpy = wl_display_create();\n"
+            "\tevent_loop = wl_display_get_event_loop(dpy);\n"
+            "\tsigint_src = wl_event_loop_add_signal(event_loop, SIGINT, handlesig_term, NULL);\n"
+            "\tsigterm_src = wl_event_loop_add_signal(event_loop, SIGTERM, handlesig_term, NULL);\n"
+            "\twl_list_init(&clients);"
+        ),
+        (
+            "static void maximizenotify(struct wl_listener *listener, void *data);\n"
+            "static void minimizenotify(struct wl_listener *listener, void *data);\n"
+            "static void sethints(struct wl_listener *listener, void *data);\n"
+            "static void dissociatex11(struct wl_listener *listener, void *data);\n"
+            "static void createnotifyx11(struct wl_listener *listener, void *data);\n"
+            "static void xwaylandready(struct wl_listener *listener, void *data);",
+            "static void maximizenotify(struct wl_listener *listener, void *data);\n"
+            "#ifdef XWAYLAND\n"
+            "static void minimizenotify(struct wl_listener *listener, void *data);\n"
+            "static void sethints(struct wl_listener *listener, void *data);\n"
+            "static void dissociatex11(struct wl_listener *listener, void *data);\n"
+            "static void createnotifyx11(struct wl_listener *listener, void *data);\n"
+            "static void xwaylandready(struct wl_listener *listener, void *data);\n"
+            "#endif\n"
+            "static void pointer_on_session_lock(void);"
+        ),
+        (
+            "\tif (fork() == 0) {\n"
+            "\t\tsetsid();\n"
+            "\t\tsignal(SIGPIPE, SIG_DFL);\n"
+            "\t\tsignal(SIGCHLD, SIG_DFL);\n"
+            "\t\texecl(\"/bin/sh\", \"/bin/sh\", \"-c\", cmd, (char *)NULL);\n"
+            "\t\t_exit(127);\n"
+            "\t}",
+            "\tif (fork() == 0) {\n"
+            "\t\tsigset_t set;\n\n"
+            "\t\tsigemptyset(&set);\n"
+            "\t\tsigprocmask(SIG_SETMASK, &set, NULL);\n"
+            "\t\tsetsid();\n"
+            "\t\tsignal(SIGPIPE, SIG_DFL);\n"
+            "\t\tsignal(SIGCHLD, SIG_DFL);\n"
+            "\t\texecl(\"/bin/sh\", \"/bin/sh\", \"-c\", cmd, (char *)NULL);\n"
+            "\t\t_exit(127);\n"
+            "\t}"
+        ),
+        (
+            "\tset_activation_env();\n"
+            "\tfor (i = 0; i < cfg.nautostart; i++)\n"
+            "\t\tspawn_cmd(cfg.autostart[i]);\n"
+            "\tif (startup) {\n"
+            "\t\tif ((child_pid = fork()) == 0) {\n"
+            "\t\t\tsetsid();\n"
+            "\t\t\texecl(\"/bin/sh\", \"/bin/sh\", \"-c\", startup, (char *)NULL);\n"
+            "\t\t\t_exit(127);\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tunsetenv(\"XDG_CURRENT_DESKTOP\");",
+            "\tsetenv(\"XDG_CURRENT_DESKTOP\", \"progressive\", 0);\n"
+            "\tset_activation_env();\n"
+            "\tfor (i = 0; i < cfg.nautostart; i++)\n"
+            "\t\tspawn_cmd(cfg.autostart[i]);\n"
+            "\tif (startup) {\n"
+            "\t\tif ((child_pid = fork()) == 0) {\n"
+            "\t\t\tsigset_t set;\n\n"
+            "\t\t\tsigemptyset(&set);\n"
+            "\t\t\tsigprocmask(SIG_SETMASK, &set, NULL);\n"
+            "\t\t\tsetsid();\n"
+            "\t\t\tsignal(SIGPIPE, SIG_DFL);\n"
+            "\t\t\tsignal(SIGCHLD, SIG_DFL);\n"
+            "\t\t\texecl(\"/bin/sh\", \"/bin/sh\", \"-c\", startup, (char *)NULL);\n"
+            "\t\t\t_exit(127);\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        (
+            "\t} else if (!strcmp(cmd, \"mode\")) {",
+            "\t} else if (locked && strcmp(cmd, \"kblayout\") != 0 &&\n"
+            "\t\t\t!(strcmp(cmd, \"rootimage\") == 0 && !rest[0]) &&\n"
+            "\t\t\t!(strcmp(cmd, \"touch\") == 0 && (!a1 || !strcmp(a1, \"status\")))) {\n"
+            "\t\tipc_error(out, cap, \"session is locked\");\n"
+            "\t} else if (!strcmp(cmd, \"mode\")) {"
+        ),
+        (
             "\t} else if (!strcmp(cmd, \"kblayout\")) {\n"
             "\t\tkblayout_next();\n"
             "\t\tsnprintf(out, cap, \"{\\\"ok\\\":true}\");",
             "\t} else if (!strcmp(cmd, \"colors\")) {\n"
             "\t\tunsigned int cv[8];\n"
-            "\t\tif (sscanf(rest, \"%x %x %x %x %x %x %x %x\",\n"
+            "\t\tif (locked) {\n"
+            "\t\t\tipc_error(out, cap, \"session is locked\");\n"
+            "\t\t} else if (sscanf(rest, \"%x %x %x %x %x %x %x %x\",\n"
             "\t\t\t\t&cv[0], &cv[1], &cv[2], &cv[3], &cv[4], &cv[5], &cv[6], &cv[7]) != 8) {\n"
             "\t\t\tipc_error(out, cap, \"colors needs 8 hex values\");\n"
             "\t\t} else {\n"
@@ -1904,13 +3970,17 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             "\t\tsnprintf(out, cap, \"{\\\"ok\\\":true}\");\n"
             "\t} else if (!strcmp(cmd, \"touch\")) {\n"
             "\t\tconst char *op = a1 ? a1 : \"status\";\n"
-            "\t\tif (!strcmp(op, \"on\") || !strcmp(op, \"enable\"))\n"
-            "\t\t\ttouch_set_enabled(true, true);\n"
-            "\t\telse if (!strcmp(op, \"off\") || !strcmp(op, \"disable\"))\n"
-            "\t\t\ttouch_set_enabled(false, true);\n"
-            "\t\telse if (!strcmp(op, \"toggle\"))\n"
-            "\t\t\ttouch_set_enabled(!touch_enabled, true);\n"
-            "\t\tsnprintf(out, cap, \"{\\\"ok\\\":true,\\\"enabled\\\":%s}\", touch_enabled ? \"true\" : \"false\");"
+            "\t\tif (locked && strcmp(op, \"status\") != 0) {\n"
+            "\t\t\tipc_error(out, cap, \"session is locked\");\n"
+            "\t\t} else {\n"
+            "\t\t\tif (!strcmp(op, \"on\") || !strcmp(op, \"enable\"))\n"
+            "\t\t\t\ttouch_set_enabled(true, true);\n"
+            "\t\t\telse if (!strcmp(op, \"off\") || !strcmp(op, \"disable\"))\n"
+            "\t\t\t\ttouch_set_enabled(false, true);\n"
+            "\t\t\telse if (!strcmp(op, \"toggle\"))\n"
+            "\t\t\t\ttouch_set_enabled(!touch_enabled, true);\n"
+            "\t\t\tsnprintf(out, cap, \"{\\\"ok\\\":true,\\\"enabled\\\":%s}\", touch_enabled ? \"true\" : \"false\");\n"
+            "\t\t}"
         ),
         (
             "#include <wlr/types/wlr_tablet_v2.h>",
@@ -1918,12 +3988,9 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             "#include <wlr/types/wlr_touch.h>"
         ),
         (
-            "static struct wl_list clients, fstack, mons, pointer_devices, fades, unmanaged_list;",
-            "static struct wl_list clients, fstack, mons, pointer_devices, touch_devices, fades, unmanaged_list;"
-        ),
-        (
             "\twl_list_init(&pointer_devices);",
             "\twl_list_init(&pointer_devices);\n"
+            "\twl_list_init(&tablet_tools);\n"
             "\twl_list_init(&touch_devices);"
         ),
         (
@@ -1951,10 +4018,10 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             "static void action_detach(Client *c);\n"
             "static void wake_monitor(Monitor *m);\n"
             "static void world_fly_to(Monitor *m, Body *b, double now, bool refit);\n"
+            "static void checkidleinhibitor(struct wlr_surface *exclude);\n"
+            "static void grab_release(void);\n"
             "static void grab_check_mods(uint32_t cur_mods);\n"
             "static bool fan_spin_active = false;\n"
-            "static double fan_rpm = 0.0;\n"
-            "static double fan_last_ms = 0.0;\n"
             "static uint32_t fan_spin_keycode = 0;\n"
             "static bool mod_pan_active = false;\n"
             "static bool mod_pan_moved = false;\n"
@@ -2016,8 +4083,38 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
         ('static void\naction_togglestar(Client *c)\n{\n\tif (!c || !c->body || !c->mon)\n\t\treturn;\n\tuni_set_kind(client_uni(c), c->body, c->body->kind == BODY_STAR ? BODY_PLANET : BODY_STAR);\n\tc->k_dirty = true;\n\tdecor_colors(c);\n\tif (uni_child_count(client_uni(c), c->body) > 0)\n\t\tworld_fly_to(c->mon, c->body, mono_ms(), true);\n\twake_monitor(c->mon);\n}', 'static void\naction_togglestar(Client *c)\n{\n\tUniverse *u;\n\tBody *hub;\n\tClient *hc;\n\n\tif (!c || !c->body || !c->mon)\n\t\treturn;\n\tu = client_uni(c);\n\thub = uni_child_count(u, c->body) > 0 ? c->body : uni_root_of(c->body);\n\tif (!hub)\n\t\thub = c->body;\n\tuni_set_kind(u, hub, hub->kind == BODY_STAR ? BODY_PLANET : BODY_STAR);\n\tif ((hc = body_client(hub))) {\n\t\thc->k_dirty = true;\n\t\tdecor_colors(hc);\n\t}\n\tif (uni_child_count(u, hub) > 0)\n\t\tworld_fly_to(c->mon, hub, mono_ms(), true);\n\twake_monitor(c->mon);\n}'),
         ('\t} else if (!strcmp(name, "togglestar")) {\n\t\taction_togglestar(sel);', '\t} else if (!strcmp(name, "togglestar")) {\n\t\tmod_pan_rearm_if_held();\n\t\taction_togglestar(sel);'),
         (
-            "\tconfig_watch_stop();\n\tif (ipc.listen_fd >= 0) {",
-            "\tconfig_watch_stop();\n\twp_async_stop();\n\tif (ipc.listen_fd >= 0) {"
+            "\tconfig_watch_stop();\n\tif (ipc.listen_fd >= 0) {\n"
+            "\t\tif (ipc_listen_src)\n\t\t\twl_event_source_remove(ipc_listen_src);\n"
+            "\t\tipc_close(&ipc);\n\t}\n"
+            "\twlr_xcursor_manager_destroy(cursor_mgr);",
+            "\tconfig_watch_stop();\n"
+            "\twp_async_stop();\n"
+            "\tif (mod_pan_idle_src) {\n"
+            "\t\twl_event_source_remove(mod_pan_idle_src);\n"
+            "\t\tmod_pan_idle_src = NULL;\n"
+            "\t}\n"
+            "\tif (ipc.listen_fd >= 0) {\n"
+            "\t\tint i;\n"
+            "\t\tif (ipc_listen_src) {\n"
+            "\t\t\twl_event_source_remove(ipc_listen_src);\n"
+            "\t\t\tipc_listen_src = NULL;\n"
+            "\t\t}\n"
+            "\t\tfor (i = 0; i < IPC_MAX_CLIENTS; i++)\n"
+            "\t\t\tif (ipc.clients[i])\n"
+            "\t\t\t\tipc_drop(ipc.clients[i]);\n"
+            "\t\tipc_close(&ipc);\n"
+            "\t}\n"
+            "\tif (sigint_src) { wl_event_source_remove(sigint_src); sigint_src = NULL; }\n"
+            "\tif (sigterm_src) { wl_event_source_remove(sigterm_src); sigterm_src = NULL; }\n"
+            "\twlr_xcursor_manager_destroy(cursor_mgr);\n"
+            "\twlr_cursor_destroy(cursor);"
+        ),
+        (
+            "\tdestroykeyboardgroup(&kb_group->destroy, NULL);\n"
+            "\twlr_backend_destroy(backend);",
+            "\tdestroykeyboardgroup(&kb_group->destroy, NULL);\n"
+            "\tkb_group = NULL;\n"
+            "\twlr_backend_destroy(backend);"
         ),
     ])
 
@@ -2026,13 +4123,13 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
         (
             'class Appearance:',
             'def _fioren_initial_wall():\n'
+            '    import os\n'
             '    try:\n'
             '        with open("/etc/fioren-wallpaper", "r", encoding="utf-8") as f:\n'
-            '            p = f.readline().strip()\n'
-            '        if p:\n'
-            '            with open(p, "rb"):\n'
-            '                return p\n'
-            '    except Exception:\n'
+            '            p = os.path.expanduser(f.readline().strip())\n'
+            '        if p and os.path.isfile(p):\n'
+            '            return p\n'
+            '    except OSError:\n'
             '        pass\n'
             '    return "/usr/share/wallpapers/Walls/wallhaven-jedpzw.jpg"\n'
             '\n'
@@ -2090,10 +4187,6 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    window_height = 696'
         ),
         (
-            'monrules = [\n    [None, 1.0, "WL_OUTPUT_TRANSFORM_NORMAL", -1, -1],\n]',
-            'monrules = [\n    [None, 1.0, "WL_OUTPUT_TRANSFORM_NORMAL", -1, -1],\n]'
-        ),
-        (
             '    ["MODKEY|SHIFT", "s", "togglemode", None],      # 2D <-> 3D\n',
             ''
         ),
@@ -2105,7 +4198,8 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["MODKEY", "Return", "spawn", "foot"],\n'
             '    ["MODKEY", "d", "spawn", "wmenu-run"],',
             '    ["MODKEY|ALT", "m", "togglemode", None],\n'
-            '    ["MODKEY|ALT", "c", "cameracenter", None],\n'
+            '    ["MODKEY|ALT", "c", "orbitcenter", None],\n'
+            '    ["MODKEY|ALT", "l", "togglestar", None],\n'
             '    ["MODKEY|ALT", "d", "toggleattach", None],\n'
             '    ["MODKEY|ALT", "Return", "makecenter", None],\n'
             '    ["MODKEY", "Return", "cameracenter", None],\n'
@@ -2118,9 +4212,11 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],\n'
             '    ["MODKEY", "n", "spawn", "pkill -RTMIN+3 -x fioren-bar"],\n'
             '    ["ALT", "p", "spawn", "pkill -RTMIN+4 -x fioren-bar"],\n'
+            '    ["NONE", "XF86PowerOff", "spawn", "pkill -RTMIN+7 -x fioren-bar"],\n'
             '    ["MODKEY|SHIFT", "s", "spawn", "fioren-shot area"],\n'
             '    ["MODKEY|CTRL", "s", "spawn", "fioren-shot timer5"],\n'
             '    ["NONE", "Print", "spawn", "fioren-shot full"],\n'
+            '    ["MODKEY", "r", "spawn", "fioren-rec toggle"],\n'
             '    ["NONE", "XF86MonBrightnessUp", "spawn", "/usr/local/bin/brightness up"],\n'
             '    ["NONE", "XF86MonBrightnessDown", "spawn", "/usr/local/bin/brightness down"],\n'
             '    ["NONE", "XF86AudioRaiseVolume", "spawn", "/usr/local/bin/volume up"],\n'
@@ -2128,7 +4224,10 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["NONE", "XF86AudioMute", "spawn", "/usr/local/bin/volume mute"],\n'
             '    ["NONE", "XF86AudioMicMute", "spawn", "/usr/local/bin/volume micmute"],\n'
             '    ["NONE", "XF86KbdBrightnessUp", "spawn", "/usr/local/bin/fioren-hwctl kbd up"],\n'
-            '    ["NONE", "XF86KbdBrightnessDown", "spawn", "/usr/local/bin/fioren-hwctl kbd down"],'
+            '    ["NONE", "XF86KbdBrightnessDown", "spawn", "/usr/local/bin/fioren-hwctl kbd down"],\n'
+            '    ["NONE", "XF86KbdLightOnOff", "spawn", "/usr/local/bin/fioren-hwctl kbd cycle"],\n'
+            '    ["MODKEY|SHIFT", "t", "toggletouch", None],\n'
+            '    ["MODKEY|ALT", "n", "spawn", "/usr/local/bin/fioren-hwctl numpad toggle"],'
         ),
         (
             '    ["MODKEY", "f", "togglefullscreen", None],',
