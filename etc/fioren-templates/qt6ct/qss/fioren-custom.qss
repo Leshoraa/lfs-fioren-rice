@@ -34,7 +34,7 @@ QToolBar {
     background-color: palette(window);
     border: none;
     spacing: 4px;
-    padding: 6px 8px 4px 8px;
+    padding: 8px 8px 10px 8px;
 }
 
 QToolBar::separator {
@@ -136,7 +136,7 @@ QWidget#sidePane QComboBox {
     background-color: transparent;
     border: none;
     border-radius: 4px;
-    margin: 4px 0 6px 8px;
+    margin: 8px 0 8px 8px;
     padding: 4px 20px 4px 10px;
 }
 
@@ -189,7 +189,7 @@ QTreeView::branch:selected:!active {
 
 /* Main folder view card */
 QStackedWidget#stackedWidget {
-    margin: 4px 8px 4px 0;
+    margin: 8px 8px 6px 0;
 }
 
 Fm--FolderView QAbstractItemView {
@@ -197,7 +197,7 @@ Fm--FolderView QAbstractItemView {
     color: palette(text);
     border: 1px solid palette(mid);
     border-radius: 4px;
-    padding: 8px;
+    padding: 12px 10px;
     outline: 0;
     alternate-background-color: palette(alternate-base);
     selection-background-color: palette(button);
