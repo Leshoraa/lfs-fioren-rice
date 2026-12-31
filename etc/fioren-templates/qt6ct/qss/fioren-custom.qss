@@ -149,7 +149,7 @@ QWidget#sidePane QAbstractItemView {
 }
 
 QWidget#sidePane QAbstractItemView::item {
-    border: 1px solid transparent;
+    border: none;
     border-radius: 2px;
     padding: 5px 8px;
     margin: 1px 0;
@@ -157,13 +157,22 @@ QWidget#sidePane QAbstractItemView::item {
 
 QWidget#sidePane QAbstractItemView::item:hover {
     background-color: palette(alternate-base);
-    border-color: palette(mid);
+    border: none;
 }
 
 QWidget#sidePane QAbstractItemView::item:selected {
     background-color: palette(button);
-    border-color: palette(highlight);
+    border: none;
     color: palette(bright-text);
+}
+
+QTreeView::branch,
+QTreeView::branch:hover,
+QTreeView::branch:selected,
+QTreeView::branch:selected:active,
+QTreeView::branch:selected:!active {
+    background: transparent;
+    border: none;
 }
 
 /* Main folder view card */
@@ -205,7 +214,7 @@ QTreeView::item:selected,
 QListView::item:selected {
     background-color: palette(button);
     color: palette(bright-text);
-    border: 1px solid palette(highlight);
+    border: none;
     border-radius: 2px;
 }
 
