@@ -26,7 +26,7 @@ QMenuBar::item {
 
 QMenuBar::item:selected,
 QMenuBar::item:pressed {
-    background-color: palette(button);
+    background-color: palette(base);
     color: palette(highlight);
 }
 
@@ -60,7 +60,7 @@ QToolButton:hover {
 
 QToolButton:pressed,
 QToolButton:checked {
-    background-color: palette(button);
+    background-color: palette(base);
     border: none;
     color: palette(highlight);
 }
@@ -88,7 +88,7 @@ Fm--PathButton:hover {
 
 Fm--PathButton:checked,
 Fm--PathButton:pressed {
-    background-color: palette(button);
+    background-color: palette(base);
     border: none;
     color: palette(highlight);
 }
@@ -175,7 +175,7 @@ QWidget#sidePane QAbstractItemView::item:selected,
 QWidget#sidePane QAbstractItemView::item:selected:active,
 QWidget#sidePane QAbstractItemView::item:selected:!active,
 QWidget#sidePane QAbstractItemView::item:focus {
-    background-color: palette(button);
+    background-color: palette(base);
     border: none;
     outline: 0;
     color: palette(highlight);
@@ -203,7 +203,7 @@ Fm--FolderView QAbstractItemView {
     padding: 12px 10px;
     outline: 0;
     alternate-background-color: palette(alternate-base);
-    selection-background-color: palette(button);
+    selection-background-color: palette(base);
     selection-color: palette(highlight);
 }
 
@@ -227,7 +227,7 @@ QListView::item:hover {
 
 QTreeView::item:selected,
 QListView::item:selected {
-    background-color: palette(button);
+    background-color: palette(base);
     color: palette(highlight);
     border: none;
     border-radius: 2px;
@@ -327,7 +327,7 @@ QMenu::item {
 }
 
 QMenu::item:selected {
-    background-color: palette(button);
+    background-color: palette(base);
     color: palette(highlight);
 }
 
@@ -352,7 +352,7 @@ QTabBar::tab:hover:!selected {
 }
 
 QTabBar::tab:selected {
-    background-color: palette(button);
+    background-color: palette(base);
     border: none;
     color: palette(highlight);
 }
