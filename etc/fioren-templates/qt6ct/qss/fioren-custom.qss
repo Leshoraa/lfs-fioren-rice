@@ -27,7 +27,7 @@ QMenuBar::item {
 QMenuBar::item:selected,
 QMenuBar::item:pressed {
     background-color: palette(button);
-    color: palette(bright-text);
+    color: palette(highlight);
 }
 
 QToolBar {
@@ -61,7 +61,7 @@ QToolButton:pressed,
 QToolButton:checked {
     background-color: palette(button);
     border-color: palette(midlight);
-    color: palette(bright-text);
+    color: palette(highlight);
 }
 
 Fm--PathBar {
@@ -89,7 +89,7 @@ Fm--PathButton:checked,
 Fm--PathButton:pressed {
     background-color: palette(button);
     border-color: palette(midlight);
-    color: palette(bright-text);
+    color: palette(highlight);
 }
 
 QLineEdit,
@@ -111,7 +111,7 @@ QPlainTextEdit:focus,
 QTextEdit:focus,
 QSpinBox:focus,
 QDoubleSpinBox:focus {
-    border-color: palette(light);
+    border-color: palette(highlight);
 }
 
 QSplitter#splitter {
@@ -173,7 +173,7 @@ QWidget#sidePane QAbstractItemView::item:focus {
     background-color: palette(button);
     border: none;
     outline: 0;
-    color: palette(bright-text);
+    color: palette(highlight);
 }
 
 QTreeView::branch,
@@ -199,7 +199,7 @@ Fm--FolderView QAbstractItemView {
     outline: 0;
     alternate-background-color: palette(alternate-base);
     selection-background-color: palette(button);
-    selection-color: palette(bright-text);
+    selection-color: palette(highlight);
 }
 
 QAbstractItemView {
@@ -223,7 +223,7 @@ QListView::item:hover {
 QTreeView::item:selected,
 QListView::item:selected {
     background-color: palette(button);
-    color: palette(bright-text);
+    color: palette(highlight);
     border: none;
     border-radius: 2px;
 }
@@ -323,7 +323,7 @@ QMenu::item {
 
 QMenu::item:selected {
     background-color: palette(button);
-    color: palette(bright-text);
+    color: palette(highlight);
 }
 
 QMenu::separator {
@@ -347,9 +347,9 @@ QTabBar::tab:hover:!selected {
 }
 
 QTabBar::tab:selected {
-    background-color: palette(base);
-    border-color: palette(mid);
-    color: palette(bright-text);
+    background-color: palette(button);
+    border-color: palette(midlight);
+    color: palette(highlight);
 }
 
 QStatusBar {
@@ -382,7 +382,7 @@ QScrollBar::handle:vertical {
 }
 
 QScrollBar::handle:vertical:hover {
-    background-color: palette(light);
+    background-color: palette(highlight);
 }
 
 QScrollBar::add-line:vertical,
@@ -407,7 +407,7 @@ QScrollBar::handle:horizontal {
 }
 
 QScrollBar::handle:horizontal:hover {
-    background-color: palette(light);
+    background-color: palette(highlight);
 }
 
 QScrollBar::add-line:horizontal,

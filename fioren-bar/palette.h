@@ -457,15 +457,17 @@ static void pal_sync_qt6ct(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ans
     if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
     snprintf(path, sizeof(path), "%s/fioren.conf", dir);
 
+    /* Infuse wallpaper accent into cards, pills, and borders so colored wallpapers
+     * visibly harmonize with fioren-bar/progressive while monochrome stays neutral. */
     PalRGB black = { 0x05, 0x05, 0x06 };
     PalRGB win = bg;
-    PalRGB base = pal_mix(bg, fg, 0.025);
-    PalRGB alt = pal_mix(bg, fg, 0.05);
-    PalRGB btn = pal_mix(bg, fg, 0.075);
-    PalRGB tip = pal_mix(bg, fg, 0.09);
-    PalRGB mid = pal_mix(bg, fg, 0.16);
-    PalRGB midlight = pal_mix(bg, fg, 0.22);
-    PalRGB light = pal_mix(bg, fg, 0.30);
+    PalRGB base = pal_mix(bg, pal_mix(fg, accent, 0.16), 0.032);
+    PalRGB alt = pal_mix(bg, pal_mix(fg, accent, 0.28), 0.065);
+    PalRGB btn = pal_mix(bg, accent, 0.14);
+    PalRGB tip = pal_mix(bg, accent, 0.12);
+    PalRGB mid = pal_mix(bg, accent, 0.24);
+    PalRGB midlight = pal_mix(bg, accent, 0.36);
+    PalRGB light = pal_mix(bg, accent, 0.50);
     PalRGB dark = pal_mix(bg, black, 0.55);
     PalRGB bright = pal_mix(fg, (PalRGB){ 255, 255, 255 }, 0.45);
     PalRGB fg_inact = pal_mix(fg, bg, 0.18);
@@ -485,7 +487,7 @@ static void pal_sync_qt6ct(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ans
     pal_fmt_argb(c_fg_i, 0xff, fg_inact);
     pal_fmt_argb(c_fg_d, 0xff, fg_dis);
     pal_fmt_argb(c_btn, 0xff, btn);
-    pal_fmt_argb(c_btn_i, 0xff, pal_mix(bg, fg, 0.055));
+    pal_fmt_argb(c_btn_i, 0xff, pal_mix(bg, accent, 0.09));
     pal_fmt_argb(c_btn_d, 0xff, alt);
     pal_fmt_argb(c_lt, 0xff, light);
     pal_fmt_argb(c_ml, 0xff, midlight);
@@ -516,8 +518,29 @@ static void pal_sync_qt6ct(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ans
         c_fg, c_btn, c_lt, c_ml, c_dk, c_md, c_fg, c_br, c_fg, c_base, c_win, c_sh, c_acc, c_ht, c_lnk, c_vlk, c_alt, c_win, c_tip, c_fg, c_ph,
         c_fg_d, c_btn_d, c_lt, c_ml, c_dk, c_md, c_fg_d, c_br, c_fg_d, c_base, c_win, c_sh, c_acc_d, c_fg_d, c_lnk, c_vlk, c_alt, c_win, c_tip, c_fg, c_ph_d,
         c_fg_i, c_btn_i, c_lt, c_ml, c_dk, c_md, c_fg_i, c_br, c_fg_i, c_base, c_win, c_sh, c_acc_i, c_fg, c_lnk, c_vlk, c_alt, c_win, c_tip, c_fg, c_ph_i);
-    if (n > 0 && n < (int)sizeof(buf))
-        pal_write_atomic(path, buf);
+    if (n <= 0 || n >= (int)sizeof(buf)) return;
+
+    /* Avoid redundant disk writes and watcher churn when palette bytes are unchanged. */
+    char old[1024];
+    size_t old_n = 0;
+    int rfd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (rfd >= 0) {
+        ssize_t got = read(rfd, old, sizeof(old) - 1);
+        close(rfd);
+        if (got > 0) { old_n = (size_t)got; old[old_n] = 0; }
+    }
+    if (old_n == (size_t)n && memcmp(old, buf, (size_t)n) == 0) return;
+
+    pal_write_atomic(path, buf);
+
+    /* Nudge qt6ct's non-recursive QFileSystemWatcher on ~/.config/qt6ct without editing qt6ct.conf. */
+    char trig[576];
+    snprintf(trig, sizeof(trig), "%s/.config/qt6ct/.fioren-reload", home);
+    int tfd = open(trig, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (tfd >= 0) {
+        close(tfd);
+        unlink(trig);
+    }
 }
 
 static void pal_export_files(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ansi[16]) {
