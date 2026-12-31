@@ -138,6 +138,10 @@ QWidget#sidePane QComboBox {
     padding: 4px 20px 4px 10px;
 }
 
+Fm--PlacesView {
+    qproperty-indentation: 0;
+}
+
 QWidget#sidePane QAbstractItemView {
     background-color: palette(base);
     color: palette(text);
@@ -146,6 +150,7 @@ QWidget#sidePane QAbstractItemView {
     outline: 0;
     padding: 6px;
     margin: 0 0 4px 8px;
+    show-decoration-selected: 1;
 }
 
 QWidget#sidePane QAbstractItemView::item {
@@ -153,6 +158,7 @@ QWidget#sidePane QAbstractItemView::item {
     border-radius: 2px;
     padding: 5px 8px;
     margin: 1px 0;
+    outline: 0;
 }
 
 QWidget#sidePane QAbstractItemView::item:hover {
@@ -160,9 +166,13 @@ QWidget#sidePane QAbstractItemView::item:hover {
     border: none;
 }
 
-QWidget#sidePane QAbstractItemView::item:selected {
+QWidget#sidePane QAbstractItemView::item:selected,
+QWidget#sidePane QAbstractItemView::item:selected:active,
+QWidget#sidePane QAbstractItemView::item:selected:!active,
+QWidget#sidePane QAbstractItemView::item:focus {
     background-color: palette(button);
     border: none;
+    outline: 0;
     color: palette(bright-text);
 }
 
