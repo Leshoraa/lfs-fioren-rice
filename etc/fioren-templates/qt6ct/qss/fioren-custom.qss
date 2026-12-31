@@ -131,9 +131,11 @@ QSplitter::handle:vertical {
     height: 8px;
 }
 
-/* Side pane card (Fm::SidePane lacks WA_StyledBackground, so card frame lives on the view). */
+/* Side pane card (transparent bg to sit flush on window canvas; Fm::SidePane lacks WA_StyledBackground). */
 QWidget#sidePane QComboBox {
-    background-color: palette(base);
+    background-color: transparent;
+    border: 1px solid palette(mid);
+    border-radius: 4px;
     margin: 4px 0 6px 8px;
     padding: 4px 20px 4px 10px;
 }
@@ -143,7 +145,7 @@ Fm--PlacesView {
 }
 
 QWidget#sidePane QAbstractItemView {
-    background-color: palette(base);
+    background-color: transparent;
     color: palette(text);
     border: 1px solid palette(mid);
     border-radius: 4px;
