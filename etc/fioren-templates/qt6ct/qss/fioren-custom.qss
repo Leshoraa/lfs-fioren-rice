@@ -46,21 +46,21 @@ QToolBar::separator {
 QToolButton {
     background: transparent;
     color: palette(window-text);
-    border: 1px solid transparent;
+    border: none;
     border-radius: 2px;
-    padding: 4px 6px;
+    padding: 5px 7px;
     margin: 0 1px;
 }
 
 QToolButton:hover {
     background-color: palette(alternate-base);
-    border-color: palette(mid);
+    border: none;
 }
 
 QToolButton:pressed,
 QToolButton:checked {
     background-color: palette(button);
-    border-color: palette(midlight);
+    border: none;
     color: palette(highlight);
 }
 
@@ -74,21 +74,21 @@ Fm--PathBar {
 Fm--PathButton {
     background: transparent;
     color: palette(text);
-    border: 1px solid transparent;
+    border: none;
     border-radius: 2px;
-    padding: 3px 8px;
+    padding: 4px 9px;
     margin: 0 1px;
 }
 
 Fm--PathButton:hover {
     background-color: palette(alternate-base);
-    border-color: palette(mid);
+    border: none;
 }
 
 Fm--PathButton:checked,
 Fm--PathButton:pressed {
     background-color: palette(button);
-    border-color: palette(midlight);
+    border: none;
     color: palette(highlight);
 }
 
@@ -335,7 +335,7 @@ QMenu::separator {
 QTabBar::tab {
     background-color: palette(window);
     color: palette(window-text);
-    border: 1px solid transparent;
+    border: none;
     border-radius: 2px;
     padding: 5px 12px;
     margin: 2px 3px 4px 0;
@@ -343,12 +343,12 @@ QTabBar::tab {
 
 QTabBar::tab:hover:!selected {
     background-color: palette(alternate-base);
-    border-color: palette(mid);
+    border: none;
 }
 
 QTabBar::tab:selected {
     background-color: palette(button);
-    border-color: palette(midlight);
+    border: none;
     color: palette(highlight);
 }
 
