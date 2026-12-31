@@ -1,7 +1,463 @@
-/* Optional custom Qt6 stylesheet loaded by qt6ct (applies to pcmanfm-qt, kdialog, etc.).
- * Edit this file or pick colors/icons interactively in qt6ct.
+/* Fioren dark monochrome Qt6 stylesheet for qt6ct (pcmanfm-qt, kdialog, qt6ct).
+ * Uses palette(...) roles only so live wallpaper sync and manual qt6ct edits stay active.
+ * Corner convention: 4px outer cards/panels/menus/dialogs, 2px inner controls/rows/thumbs.
  */
+
+QMainWindow,
+QDialog {
+    background-color: palette(window);
+    color: palette(window-text);
+}
+
+QMenuBar {
+    background-color: palette(window);
+    color: palette(window-text);
+    border-bottom: 1px solid palette(mid);
+    padding: 4px 8px;
+    spacing: 2px;
+}
+
+QMenuBar::item {
+    background: transparent;
+    padding: 4px 10px;
+    margin: 1px 1px;
+    border-radius: 2px;
+}
+
+QMenuBar::item:selected,
+QMenuBar::item:pressed {
+    background-color: palette(button);
+    color: palette(bright-text);
+}
+
+QToolBar {
+    background-color: palette(window);
+    border: none;
+    spacing: 4px;
+    padding: 6px 8px 4px 8px;
+}
+
+QToolBar::separator {
+    background-color: palette(mid);
+    width: 1px;
+    margin: 5px 4px;
+}
+
+QToolButton {
+    background: transparent;
+    color: palette(window-text);
+    border: 1px solid transparent;
+    border-radius: 2px;
+    padding: 4px 6px;
+    margin: 0 1px;
+}
+
+QToolButton:hover {
+    background-color: palette(alternate-base);
+    border-color: palette(mid);
+}
+
+QToolButton:pressed,
+QToolButton:checked {
+    background-color: palette(button);
+    border-color: palette(midlight);
+    color: palette(bright-text);
+}
+
+Fm--PathBar {
+    background-color: palette(base);
+    border: 1px solid palette(mid);
+    border-radius: 4px;
+    padding: 2px 3px;
+}
+
+Fm--PathButton {
+    background: transparent;
+    color: palette(text);
+    border: 1px solid transparent;
+    border-radius: 2px;
+    padding: 3px 8px;
+    margin: 0 1px;
+}
+
+Fm--PathButton:hover {
+    background-color: palette(alternate-base);
+    border-color: palette(mid);
+}
+
+Fm--PathButton:checked,
+Fm--PathButton:pressed {
+    background-color: palette(button);
+    border-color: palette(midlight);
+    color: palette(bright-text);
+}
+
+QLineEdit,
+QPlainTextEdit,
+QTextEdit,
+QSpinBox,
+QDoubleSpinBox {
+    background-color: palette(base);
+    color: palette(text);
+    border: 1px solid palette(mid);
+    border-radius: 2px;
+    padding: 4px 8px;
+    selection-background-color: palette(highlight);
+    selection-color: palette(highlighted-text);
+}
+
+QLineEdit:focus,
+QPlainTextEdit:focus,
+QTextEdit:focus,
+QSpinBox:focus,
+QDoubleSpinBox:focus {
+    border-color: palette(light);
+}
+
+QSplitter#splitter {
+    background-color: palette(window);
+}
+
+QSplitter::handle {
+    background: transparent;
+    border: none;
+}
+
+QSplitter::handle:horizontal {
+    width: 8px;
+}
+
+QSplitter::handle:vertical {
+    height: 8px;
+}
+
+/* Side pane card (Fm::SidePane lacks WA_StyledBackground, so card frame lives on the view). */
+QWidget#sidePane QComboBox {
+    background-color: palette(base);
+    margin: 4px 0 6px 8px;
+    padding: 4px 20px 4px 10px;
+}
+
+QWidget#sidePane QAbstractItemView {
+    background-color: palette(base);
+    color: palette(text);
+    border: 1px solid palette(mid);
+    border-radius: 4px;
+    outline: 0;
+    padding: 6px;
+    margin: 0 0 4px 8px;
+}
+
+QWidget#sidePane QAbstractItemView::item {
+    border: 1px solid transparent;
+    border-radius: 2px;
+    padding: 5px 8px;
+    margin: 1px 0;
+}
+
+QWidget#sidePane QAbstractItemView::item:hover {
+    background-color: palette(alternate-base);
+    border-color: palette(mid);
+}
+
+QWidget#sidePane QAbstractItemView::item:selected {
+    background-color: palette(button);
+    border-color: palette(highlight);
+    color: palette(bright-text);
+}
+
+/* Main folder view card */
+QStackedWidget#stackedWidget {
+    margin: 4px 8px 4px 0;
+}
+
+Fm--FolderView QAbstractItemView {
+    background-color: palette(base);
+    color: palette(text);
+    border: 1px solid palette(mid);
+    border-radius: 4px;
+    padding: 8px;
+    outline: 0;
+    alternate-background-color: palette(alternate-base);
+    selection-background-color: palette(button);
+    selection-color: palette(bright-text);
+}
+
+QAbstractItemView {
+    background-color: palette(base);
+    color: palette(text);
+    border: 1px solid palette(mid);
+    border-radius: 4px;
+    outline: 0;
+}
+
+QTreeView::item {
+    padding: 4px 6px;
+    border-radius: 2px;
+}
+
+QTreeView::item:hover,
+QListView::item:hover {
+    background-color: palette(alternate-base);
+}
+
+QTreeView::item:selected,
+QListView::item:selected {
+    background-color: palette(button);
+    color: palette(bright-text);
+    border: 1px solid palette(highlight);
+    border-radius: 2px;
+}
+
+QHeaderView::section {
+    background-color: palette(alternate-base);
+    color: palette(text);
+    border: none;
+    border-bottom: 1px solid palette(mid);
+    border-right: 1px solid palette(mid);
+    padding: 5px 10px;
+}
+
+QHeaderView::section:last {
+    border-right: none;
+}
+
+QComboBox {
+    background-color: palette(alternate-base);
+    color: palette(text);
+    border: 1px solid palette(mid);
+    border-radius: 2px;
+    padding: 4px 10px;
+    min-height: 20px;
+}
+
+QComboBox:hover {
+    border-color: palette(midlight);
+}
+
+QComboBox:on {
+    border-color: palette(light);
+}
+
+QComboBox::drop-down {
+    border: none;
+    width: 20px;
+}
+
+QComboBox QAbstractItemView {
+    background-color: palette(base);
+    color: palette(text);
+    border: 1px solid palette(mid);
+    border-radius: 4px;
+    padding: 4px;
+    outline: 0;
+}
+
+QComboBox QAbstractItemView::item {
+    padding: 5px 10px;
+    border-radius: 2px;
+}
+
+QComboBox QAbstractItemView::item:selected {
+    background-color: palette(button);
+    color: palette(bright-text);
+}
+
+QPushButton {
+    background-color: palette(button);
+    color: palette(button-text);
+    border: 1px solid palette(mid);
+    border-radius: 2px;
+    padding: 5px 14px;
+    min-height: 20px;
+}
+
+QPushButton:hover {
+    background-color: palette(alternate-base);
+    border-color: palette(midlight);
+}
+
+QPushButton:pressed,
+QPushButton:checked {
+    background-color: palette(mid);
+    border-color: palette(light);
+    color: palette(bright-text);
+}
+
+QPushButton:disabled {
+    border-color: palette(dark);
+}
+
+QMenu {
+    background-color: palette(base);
+    color: palette(text);
+    border: 1px solid palette(mid);
+    border-radius: 4px;
+    padding: 4px;
+}
+
+QMenu::item {
+    padding: 5px 16px;
+    margin: 1px 0;
+    border-radius: 2px;
+}
+
+QMenu::item:selected {
+    background-color: palette(button);
+    color: palette(bright-text);
+}
+
+QMenu::separator {
+    height: 1px;
+    background-color: palette(mid);
+    margin: 4px 8px;
+}
+
+QTabBar::tab {
+    background-color: palette(window);
+    color: palette(window-text);
+    border: 1px solid transparent;
+    border-radius: 2px;
+    padding: 5px 12px;
+    margin: 2px 3px 4px 0;
+}
+
+QTabBar::tab:hover:!selected {
+    background-color: palette(alternate-base);
+    border-color: palette(mid);
+}
+
+QTabBar::tab:selected {
+    background-color: palette(base);
+    border-color: palette(mid);
+    color: palette(bright-text);
+}
+
+QStatusBar {
+    background-color: palette(window);
+    color: palette(window-text);
+    border-top: 1px solid palette(mid);
+    padding: 3px 6px;
+    min-height: 24px;
+}
+
+QStatusBar::item {
+    border: none;
+}
+
+QStatusBar QLabel {
+    padding: 2px 6px;
+    margin: 0 4px;
+}
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 6px;
+    margin: 4px 2px;
+}
+
+QScrollBar::handle:vertical {
+    background-color: palette(midlight);
+    border-radius: 2px;
+    min-height: 28px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background-color: palette(light);
+}
+
+QScrollBar::add-line:vertical,
+QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {
+    background: transparent;
+    height: 0;
+    border: none;
+}
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 6px;
+    margin: 2px 4px;
+}
+
+QScrollBar::handle:horizontal {
+    background-color: palette(midlight);
+    border-radius: 2px;
+    min-width: 28px;
+}
+
+QScrollBar::handle:horizontal:hover {
+    background-color: palette(light);
+}
+
+QScrollBar::add-line:horizontal,
+QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal,
+QScrollBar::sub-page:horizontal {
+    background: transparent;
+    width: 0;
+    border: none;
+}
+
 QToolTip {
     border: 1px solid palette(mid);
-    padding: 3px 6px;
+    border-radius: 4px;
+    padding: 5px 8px;
+}
+
+QGroupBox {
+    background-color: palette(base);
+    border: 1px solid palette(mid);
+    border-radius: 4px;
+    margin-top: 12px;
+    padding: 12px 8px 8px 8px;
+}
+
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 10px;
+    padding: 0 6px;
+    background-color: palette(window);
+    border-radius: 2px;
+}
+
+QCheckBox,
+QRadioButton {
+    spacing: 6px;
+}
+
+QCheckBox::indicator {
+    width: 14px;
+    height: 14px;
+    border: 1px solid palette(midlight);
+    border-radius: 2px;
+    background-color: palette(base);
+}
+
+QRadioButton::indicator {
+    width: 14px;
+    height: 14px;
+    border: 1px solid palette(midlight);
+    border-radius: 7px;
+    background-color: palette(base);
+}
+
+QCheckBox::indicator:checked,
+QRadioButton::indicator:checked {
+    background-color: palette(highlight);
+    border-color: palette(highlight);
+}
+
+QFrame[frameShape="4"] {
+    background-color: palette(mid);
+    max-height: 1px;
+    border: none;
+}
+
+QFrame[frameShape="5"] {
+    background-color: palette(mid);
+    max-width: 1px;
+    border: none;
 }

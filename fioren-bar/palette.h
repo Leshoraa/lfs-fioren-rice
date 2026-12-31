@@ -458,13 +458,14 @@ static void pal_sync_qt6ct(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ans
     snprintf(path, sizeof(path), "%s/fioren.conf", dir);
 
     PalRGB black = { 0x05, 0x05, 0x06 };
-    PalRGB win = pal_mix(bg, fg, 0.03);
-    PalRGB btn = pal_mix(bg, fg, 0.06);
-    PalRGB alt = pal_mix(bg, fg, 0.045);
-    PalRGB tip = pal_mix(bg, fg, 0.08);
-    PalRGB light = pal_mix(bg, fg, 0.22);
-    PalRGB midlight = pal_mix(bg, fg, 0.14);
-    PalRGB mid = pal_mix(bg, fg, 0.10);
+    PalRGB win = bg;
+    PalRGB base = pal_mix(bg, fg, 0.025);
+    PalRGB alt = pal_mix(bg, fg, 0.05);
+    PalRGB btn = pal_mix(bg, fg, 0.075);
+    PalRGB tip = pal_mix(bg, fg, 0.09);
+    PalRGB mid = pal_mix(bg, fg, 0.16);
+    PalRGB midlight = pal_mix(bg, fg, 0.22);
+    PalRGB light = pal_mix(bg, fg, 0.30);
     PalRGB dark = pal_mix(bg, black, 0.55);
     PalRGB bright = pal_mix(fg, (PalRGB){ 255, 255, 255 }, 0.45);
     PalRGB fg_inact = pal_mix(fg, bg, 0.18);
@@ -477,21 +478,21 @@ static void pal_sync_qt6ct(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ans
     PalRGB vlink = ansi[13];
 
     char c_fg[10], c_fg_i[10], c_fg_d[10], c_btn[10], c_btn_i[10], c_btn_d[10];
-    char c_lt[10], c_ml[10], c_dk[10], c_md[10], c_br[10], c_bg[10], c_win[10], c_sh[10];
+    char c_lt[10], c_ml[10], c_dk[10], c_md[10], c_br[10], c_base[10], c_win[10], c_sh[10];
     char c_acc[10], c_acc_i[10], c_acc_d[10], c_ht[10], c_lnk[10], c_vlk[10];
     char c_alt[10], c_tip[10], c_ph[10], c_ph_i[10], c_ph_d[10];
     pal_fmt_argb(c_fg, 0xff, fg);
     pal_fmt_argb(c_fg_i, 0xff, fg_inact);
     pal_fmt_argb(c_fg_d, 0xff, fg_dis);
     pal_fmt_argb(c_btn, 0xff, btn);
-    pal_fmt_argb(c_btn_i, 0xff, pal_mix(bg, fg, 0.045));
+    pal_fmt_argb(c_btn_i, 0xff, pal_mix(bg, fg, 0.055));
     pal_fmt_argb(c_btn_d, 0xff, alt);
     pal_fmt_argb(c_lt, 0xff, light);
     pal_fmt_argb(c_ml, 0xff, midlight);
     pal_fmt_argb(c_dk, 0xff, dark);
     pal_fmt_argb(c_md, 0xff, mid);
     pal_fmt_argb(c_br, 0xff, bright);
-    pal_fmt_argb(c_bg, 0xff, bg);
+    pal_fmt_argb(c_base, 0xff, base);
     pal_fmt_argb(c_win, 0xff, win);
     pal_fmt_argb(c_sh, 0xff, black);
     pal_fmt_argb(c_acc, 0xff, accent);
@@ -512,9 +513,9 @@ static void pal_sync_qt6ct(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ans
         "active_colors=%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s\n"
         "disabled_colors=%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s\n"
         "inactive_colors=%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s\n",
-        c_fg, c_btn, c_lt, c_ml, c_dk, c_md, c_fg, c_br, c_fg, c_bg, c_win, c_sh, c_acc, c_ht, c_lnk, c_vlk, c_alt, c_bg, c_tip, c_fg, c_ph,
-        c_fg_d, c_btn_d, c_lt, c_ml, c_dk, c_md, c_fg_d, c_br, c_fg_d, c_bg, c_win, c_sh, c_acc_d, c_fg_d, c_lnk, c_vlk, c_alt, c_bg, c_tip, c_fg, c_ph_d,
-        c_fg_i, c_btn_i, c_lt, c_ml, c_dk, c_md, c_fg_i, c_br, c_fg_i, c_bg, c_win, c_sh, c_acc_i, c_fg, c_lnk, c_vlk, c_alt, c_bg, c_tip, c_fg, c_ph_i);
+        c_fg, c_btn, c_lt, c_ml, c_dk, c_md, c_fg, c_br, c_fg, c_base, c_win, c_sh, c_acc, c_ht, c_lnk, c_vlk, c_alt, c_win, c_tip, c_fg, c_ph,
+        c_fg_d, c_btn_d, c_lt, c_ml, c_dk, c_md, c_fg_d, c_br, c_fg_d, c_base, c_win, c_sh, c_acc_d, c_fg_d, c_lnk, c_vlk, c_alt, c_win, c_tip, c_fg, c_ph_d,
+        c_fg_i, c_btn_i, c_lt, c_ml, c_dk, c_md, c_fg_i, c_br, c_fg_i, c_base, c_win, c_sh, c_acc_i, c_fg, c_lnk, c_vlk, c_alt, c_win, c_tip, c_fg, c_ph_i);
     if (n > 0 && n < (int)sizeof(buf))
         pal_write_atomic(path, buf);
 }

@@ -158,13 +158,284 @@ if command -v gio >/dev/null 2>&1; then
     fi
 fi
 
-# Wrap Qt6 apps (pcmanfm-qt, qt6ct, kdialog) so they run native Wayland and load qt6ct plugins + Papirus icons.
+# Build lightweight symlink-only monochrome grey folder overlay over Papirus-Dark.
+build_papirus_fioren() {
+    PAP_SRC=""
+    for cand in "$HOME/.nix-profile/share/icons/Papirus" /usr/local/share/icons/Papirus /usr/share/icons/Papirus; do
+        if [ -d "$cand/48x48/places" ]; then
+            PAP_SRC="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
+            break
+        fi
+    done
+    [ -n "$PAP_SRC" ] || return 0
+
+    OUT="$HOME/.local/share/icons/Papirus-Fioren"
+    rm -rf "$OUT"
+    mkdir -p "$OUT"
+    cat > "$OUT/index.theme" <<'THEME_EOF'
+[Icon Theme]
+Name=Papirus-Fioren
+Comment=Fioren monochrome grey folder overlay over Papirus-Dark
+Inherits=Papirus-Dark,breeze-dark,hicolor
+Example=folder
+FollowsColorScheme=true
+Directories=16x16/places,22x22/places,24x24/places,32x32/places,48x48/places,64x64/places,96x96/places,128x128/places,22x22/apps,22x22/categories,24x24/apps,24x24/categories,32x32/apps,32x32/categories,48x48/apps,48x48/categories,64x64/apps,64x64/categories
+ScaledDirectories=16x16@2x/places,22x22@2x/places,24x24@2x/places,32x32@2x/places,48x48@2x/places,64x64@2x/places,22x22@2x/apps,22x22@2x/categories,24x24@2x/apps,24x24@2x/categories,32x32@2x/apps,32x32@2x/categories,48x48@2x/apps,48x48@2x/categories,64x64@2x/apps,64x64@2x/categories
+
+[16x16/places]
+Context=Places
+Size=16
+Type=Fixed
+
+[16x16@2x/places]
+Context=Places
+Size=16
+Scale=2
+Type=Fixed
+
+[22x22/places]
+Context=Places
+Size=22
+Type=Fixed
+
+[22x22@2x/places]
+Context=Places
+Size=22
+Scale=2
+Type=Fixed
+
+[24x24/places]
+Context=Places
+Size=24
+Type=Fixed
+
+[24x24@2x/places]
+Context=Places
+Size=24
+Scale=2
+Type=Fixed
+
+[32x32/places]
+Context=Places
+Size=32
+Type=Fixed
+
+[32x32@2x/places]
+Context=Places
+Size=32
+Scale=2
+Type=Fixed
+
+[48x48/places]
+Context=Places
+Size=48
+Type=Fixed
+
+[48x48@2x/places]
+Context=Places
+Size=48
+Scale=2
+Type=Fixed
+
+[64x64/places]
+Context=Places
+Size=64
+Type=Fixed
+
+[64x64@2x/places]
+Context=Places
+Size=64
+Scale=2
+Type=Fixed
+
+[96x96/places]
+Context=Places
+Size=96
+Type=Fixed
+
+[128x128/places]
+Context=Places
+Size=128
+Type=Fixed
+
+[22x22/apps]
+Context=Applications
+Size=22
+Type=Fixed
+
+[22x22@2x/apps]
+Context=Applications
+Size=22
+Scale=2
+Type=Fixed
+
+[22x22/categories]
+Context=Categories
+Size=22
+Type=Fixed
+
+[22x22@2x/categories]
+Context=Categories
+Size=22
+Scale=2
+Type=Fixed
+
+[24x24/apps]
+Context=Applications
+Size=24
+Type=Fixed
+
+[24x24@2x/apps]
+Context=Applications
+Size=24
+Scale=2
+Type=Fixed
+
+[24x24/categories]
+Context=Categories
+Size=24
+Type=Fixed
+
+[24x24@2x/categories]
+Context=Categories
+Size=24
+Scale=2
+Type=Fixed
+
+[32x32/apps]
+Context=Applications
+Size=32
+Type=Fixed
+
+[32x32@2x/apps]
+Context=Applications
+Size=32
+Scale=2
+Type=Fixed
+
+[32x32/categories]
+Context=Categories
+Size=32
+Type=Fixed
+
+[32x32@2x/categories]
+Context=Categories
+Size=32
+Scale=2
+Type=Fixed
+
+[48x48/apps]
+Context=Applications
+Size=48
+Type=Fixed
+
+[48x48@2x/apps]
+Context=Applications
+Size=48
+Scale=2
+Type=Fixed
+
+[48x48/categories]
+Context=Categories
+Size=48
+Type=Fixed
+
+[48x48@2x/categories]
+Context=Categories
+Size=48
+Scale=2
+Type=Fixed
+
+[64x64/apps]
+Context=Applications
+Size=64
+Type=Fixed
+
+[64x64@2x/apps]
+Context=Applications
+Size=64
+Scale=2
+Type=Fixed
+
+[64x64/categories]
+Context=Categories
+Size=64
+Type=Fixed
+
+[64x64@2x/categories]
+Context=Categories
+Size=64
+Scale=2
+Type=Fixed
+THEME_EOF
+
+    for sz in 16x16 16x16@2x 22x22 22x22@2x 24x24 24x24@2x 32x32 32x32@2x 48x48 48x48@2x 64x64 64x64@2x 96x96 128x128; do
+        src_dir="$PAP_SRC/$sz/places"
+        dst_dir="$OUT/$sz/places"
+        [ -d "$src_dir" ] || continue
+        mkdir -p "$dst_dir"
+        if [ -e "$src_dir/folder-grey.svg" ]; then
+            ln -sfn "$src_dir/folder-grey.svg" "$dst_dir/folder.svg"
+            for alias in inode-directory.svg gtk-directory.svg stock_folder.svg; do
+                ln -sfn folder.svg "$dst_dir/$alias"
+            done
+        fi
+        for link in "$src_dir"/*.svg; do
+            [ -L "$link" ] || continue
+            name="${link##*/}"
+            case "$name" in
+                folder-blue*|user-blue*) continue ;;
+            esac
+            tgt="$(readlink "$link" 2>/dev/null || true)"
+            case "$tgt" in
+                *-blue*)
+                    gtgt="$(printf '%s' "$tgt" | sed 's/-blue/-grey/g')"
+                    if [ -e "$src_dir/$gtgt" ]; then
+                        ln -sfn "$src_dir/$gtgt" "$dst_dir/$name"
+                    fi
+                    ;;
+            esac
+        done
+        for link in "$src_dir"/*.svg; do
+            [ -L "$link" ] || continue
+            name="${link##*/}"
+            [ -e "$dst_dir/$name" ] && continue
+            tgt="$(readlink "$link" 2>/dev/null || true)"
+            case "$tgt" in
+                folder.svg|folder-open.svg|user-home.svg|user-home-open.svg|user-desktop.svg|folder-download.svg|folder-documents.svg|folder-pictures.svg|folder-music.svg|folder-video.svg|folder-network.svg|folder-publicshare.svg|folder-templates.svg|folder-locked.svg)
+                    if [ -e "$dst_dir/$tgt" ]; then
+                        ln -sfn "$tgt" "$dst_dir/$name"
+                    fi
+                    ;;
+            esac
+        done
+        if [ -e "$src_dir/folder-grey-network.svg" ]; then
+            ln -sfn "$src_dir/folder-grey-network.svg" "$dst_dir/network-workgroup.svg"
+        fi
+        case "$sz" in
+            96x96|128x128) ;;
+            *)
+                if [ -e "$src_dir/folder-grey-applications.svg" ]; then
+                    for cat in apps categories; do
+                        mkdir -p "$OUT/$sz/$cat"
+                        ln -sfn "$src_dir/folder-grey-applications.svg" "$OUT/$sz/$cat/system-software-install.svg"
+                    done
+                fi
+                ;;
+        esac
+    done
+}
+build_papirus_fioren
+
+# Wrap Qt6 apps (pcmanfm-qt, qt6ct, kdialog) so they run native Wayland at Fioren 1.2x scale with qt6ct + Papirus-Fioren.
 for qapp in pcmanfm-qt qt6ct kdialog; do
     if [ -x "$HOME/.nix-profile/bin/$qapp" ]; then
         cat > "$HOME/.local/bin/$qapp" <<EOF
 #!/bin/sh
 export QT_QPA_PLATFORM="\${QT_QPA_PLATFORM:-wayland}"
 export QT_QPA_PLATFORMTHEME="\${QT_QPA_PLATFORMTHEME:-qt6ct}"
+export QT_AUTO_SCREEN_SCALE_FACTOR="\${QT_AUTO_SCREEN_SCALE_FACTOR:-0}"
+export QT_SCALE_FACTOR="\${QT_SCALE_FACTOR:-1.2}"
 NIX_P="\$HOME/.nix-profile"
 if [ -x "\$NIX_P/bin/qt6ct" ]; then
     QT6CT_BIN="\$(readlink -f "\$NIX_P/bin/qt6ct" 2>/dev/null || printf '%s' "\$NIX_P/bin/qt6ct")"
