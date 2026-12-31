@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+description="Early OOM Daemon"
+command="/usr/bin/earlyoom"
+command_args="${EARLYOOM_ARGS:--r 3600 -m 4 -s 5}"
+command_background=true
+pidfile="/run/earlyoom.pid"
+
+depend() {
+    after localmount
+}
+
+start_pre() {
+    [ -r /etc/default/earlyoom ] && . /etc/default/earlyoom
+    command_args="${EARLYOOM_ARGS:--r 3600 -m 4 -s 5}"
+}

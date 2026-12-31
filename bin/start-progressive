@@ -1,13 +1,30 @@
 #!/bin/sh
 set -eu
-if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
-    XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
-    mkdir -p "$XDG_RUNTIME_DIR"
-    chmod 0700 "$XDG_RUNTIME_DIR"
+
+# Validate or create a per-user 0700 XDG_RUNTIME_DIR safely without following symlinks.
+ensure_runtime_dir() {
+    uid="$(id -u)"
+    cand="${XDG_RUNTIME_DIR:-/tmp/runtime-$uid}"
+    if [ -L "$cand" ] || { [ -e "$cand" ] && { [ ! -d "$cand" ] || [ ! -O "$cand" ]; }; }; then
+        cand="$(mktemp -d "/tmp/runtime-${uid}.XXXXXX")"
+    else
+        mkdir -p -m 0700 "$cand" 2>/dev/null || true
+        chmod 0700 "$cand" 2>/dev/null || true
+        if [ -L "$cand" ] || [ ! -d "$cand" ] || [ ! -O "$cand" ]; then
+            cand="$(mktemp -d "/tmp/runtime-${uid}.XXXXXX")"
+        fi
+    fi
+    XDG_RUNTIME_DIR="$cand"
     export XDG_RUNTIME_DIR
-fi
+}
+
+ensure_runtime_dir
+
 export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin"
 export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-progressive}"
+export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-progressive}"
+export BROWSER="${BROWSER:-firefox}"
 export LIBSEAT_BACKEND=seatd
 export NO_AT_BRIDGE=1
 export GTK_A11Y=none
@@ -15,26 +32,64 @@ export GTK_THEME=Adwaita:dark
 export GSETTINGS_BACKEND=keyfile
 export MALLOC_ARENA_MAX=2
 export MALLOC_MMAP_THRESHOLD_=131072
-export UNDERTERM_CONFIG=/etc/underterm/config
-export UNDERTERM_COLORS=/tmp/fioren-theme/colors
-mkdir -p /tmp/fioren-theme
-[ -e "$UNDERTERM_COLORS" ] || : > "$UNDERTERM_COLORS"
+
+if [ -z "${UNDERTERM_CONFIG:-}" ]; then
+    if [ -r "$HOME/.config/underterm/config" ]; then
+        export UNDERTERM_CONFIG="$HOME/.config/underterm/config"
+    else
+        export UNDERTERM_CONFIG=/etc/underterm/config
+    fi
+fi
+
+# Store live palette exports inside the 0700 per-user runtime directory.
+THEME_DIR="$XDG_RUNTIME_DIR/fioren-theme"
+mkdir -p -m 0700 "$THEME_DIR"
+export UNDERTERM_COLORS="$THEME_DIR/colors"
+[ -e "$UNDERTERM_COLORS" ] || [ -L "$UNDERTERM_COLORS" ] || : > "$UNDERTERM_COLORS"
 
 exec dbus-run-session sh -c '
-    PWS=""
+    PW_PID=""
+    WP_PID=""
+    PWP_PID=""
+    PG_PID=""
+
+    cleanup_session() {
+        for p in "$PG_PID" "$PWP_PID" "$WP_PID" "$PW_PID"; do
+            [ -n "$p" ] && kill "$p" 2>/dev/null || true
+        done
+        for p in "$PG_PID" "$PWP_PID" "$WP_PID" "$PW_PID"; do
+            [ -n "$p" ] && wait "$p" 2>/dev/null || true
+        done
+    }
+    trap "cleanup_session" EXIT INT TERM
+
     if command -v pipewire >/dev/null 2>&1; then
         pipewire &
-        PWS="$PWS $!"
-        sleep 0.25
-        if command -v wireplumber >/dev/null 2>&1; then
-            wireplumber &
-            PWS="$PWS $!"
+        PW_PID=$!
+        # Wait up to 2s for pipewire-0 socket instead of a blind fixed sleep.
+        i=0
+        while [ "$i" -lt 40 ]; do
+            [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
+            kill -0 "$PW_PID" 2>/dev/null || break
+            sleep 0.05
+            i=$((i + 1))
+        done
+        if kill -0 "$PW_PID" 2>/dev/null; then
+            if command -v wireplumber >/dev/null 2>&1; then
+                wireplumber &
+                WP_PID=$!
+            fi
+            if command -v pipewire-pulse >/dev/null 2>&1; then
+                pipewire-pulse &
+                PWP_PID=$!
+            fi
         fi
-        if command -v pipewire-pulse >/dev/null 2>&1; then
-            pipewire-pulse &
-            PWS="$PWS $!"
-        fi
-        trap "kill $PWS 2>/dev/null || true" EXIT INT TERM
     fi
-    progressive "$@"
+
+    progressive "$@" &
+    PG_PID=$!
+    rc=0
+    wait "$PG_PID" || rc=$?
+    PG_PID=""
+    exit "$rc"
 ' start-progressive "$@"

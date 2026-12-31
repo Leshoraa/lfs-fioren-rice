@@ -140,6 +140,7 @@ case "${1:-get}" in
     mute)
         if [ "$pw_ok" -eq 1 ]; then
             wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+            [ -n "$card" ] && amixer -c "$card" -M -q sset Master toggle >/dev/null 2>&1 || true
         elif [ -n "$card" ]; then
             amixer -c "$card" -M -q sset Master toggle
         else

@@ -28,9 +28,6 @@ for f in \
     /sys/devices/system/cpu/cpufreq/boost \
     /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference \
     /sys/firmware/acpi/platform_profile \
-    /sys/power/state \
-    /sys/bus/i2c/drivers/i2c_hid_acpi/bind \
-    /sys/bus/i2c/drivers/i2c_hid_acpi/unbind \
     /sys/class/leds/*kbd_backlight/brightness \
     /sys/class/backlight/*/brightness \
     /sys/class/power_supply/*/charge_control_end_threshold \
@@ -70,11 +67,15 @@ if [ -s "$STATE" ]; then
 fi
 
 # Restore saved battery charge threshold (portable across laptops exposing charge_control_end_threshold).
+# Only consult legacy /etc/asus-battery-charge-threshold when /etc/fioren-charge-limit is absent/empty.
 CHG_VAL="$(head -n 1 "$CHGSTATE" 2>/dev/null | tr -d ' \r\n')"
-if [ "$CHG_VAL" != "100" ] && [ -s /etc/asus-battery-charge-threshold ]; then
+if [ -z "$CHG_VAL" ] && [ -s /etc/asus-battery-charge-threshold ]; then
     CHG_VAL="$(head -n 1 /etc/asus-battery-charge-threshold 2>/dev/null | tr -d ' \r\n')"
 fi
-[ "$CHG_VAL" = "100" ] || CHG_VAL="80"
+case "$CHG_VAL" in
+    [2-9][0-9]|100) ;;
+    *) CHG_VAL="80" ;;
+esac
 for th in /sys/class/power_supply/*/charge_control_end_threshold; do
     [ -w "$th" ] && echo "$CHG_VAL" > "$th" 2>/dev/null || true
 done
@@ -103,7 +104,7 @@ if [ -s "$BLSTATE" ]; then
         *)
             [ "$BL_PCT" -lt 1 ] && BL_PCT=1
             [ "$BL_PCT" -gt 100 ] && BL_PCT=100
-            for bdir in /sys/class/backlight/amdgpu_bl1 /sys/class/backlight/intel_backlight /sys/class/backlight/*; do
+            for bdir in /sys/class/backlight/amdgpu_bl* /sys/class/backlight/intel_backlight /sys/class/backlight/*; do
                 [ -r "$bdir/max_brightness" ] && [ -w "$bdir/brightness" ] || continue
                 MX="$(cat "$bdir/max_brightness" 2>/dev/null || echo 0)"
                 [ "$MX" -gt 0 ] 2>/dev/null || continue
@@ -120,11 +121,34 @@ fi
 [ -x /usr/local/bin/fioren-hwctl ] && /usr/local/bin/fioren-hwctl -q kbd restore || true
 # Do not unbind i2c-WDHT1F01:00 on boot (re-binding hangs AMDI0010:01 i2c_designware);
 # Progressive keeps touchscreen soft-disabled by default on every boot.
-[ -x /usr/local/bin/battery-limit ] && /usr/local/bin/battery-limit restore || true
-[ -x /usr/local/bin/power-state-sync ] && /usr/local/bin/power-state-sync || true
 
 # Lower amd-pstate scaling_min_freq from lowest_nonlinear_freq (~1.1 GHz) to cpuinfo_min_freq (~413 MHz).
 for c in /sys/devices/system/cpu/cpu*/cpufreq; do
     [ -r "$c/cpuinfo_min_freq" ] && [ -w "$c/scaling_min_freq" ] || continue
     cat "$c/cpuinfo_min_freq" > "$c/scaling_min_freq" 2>/dev/null || true
 done
+
+# Disable spurious PCIe/xHCI/Audio/Battery wakeups on AMD Cezanne s2idle while
+# preserving Power Button (PNP0C0C) and Lid Switch (PNP0C0D).
+for wp in \
+    /sys/bus/pci/devices/0000:03:00.3/power/wakeup \
+    /sys/bus/pci/devices/0000:03:00.4/power/wakeup \
+    /sys/bus/pci/devices/0000:03:00.6/power/wakeup \
+    /sys/bus/pci/devices/0000:00:08.1/power/wakeup \
+    /sys/bus/platform/devices/PNP0C0A:00/power/wakeup \
+    /sys/devices/pci0000:00/0000:00:14.3/PNP0C09:00/PNP0C0A:00/power/wakeup
+do
+    [ -w "$wp" ] && printf 'disabled\n' > "$wp" 2>/dev/null || true
+done
+if [ -w /proc/acpi/wakeup ] && grep -q '^GP17[[:space:]].*\*enabled' /proc/acpi/wakeup 2>/dev/null; then
+    printf 'GP17\n' > /proc/acpi/wakeup 2>/dev/null || true
+fi
+
+# Ensure Wi-Fi active power_save is off (stabilizes Intel AX210 against beacon/DHCP drops).
+if command -v iw >/dev/null 2>&1; then
+    for wdir in /sys/class/net/*/wireless; do
+        [ -d "$wdir" ] || continue
+        wif="$(basename "$(dirname "$wdir")")"
+        iw dev "$wif" set power_save off 2>/dev/null || true
+    done
+fi

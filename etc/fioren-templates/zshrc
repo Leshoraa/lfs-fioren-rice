@@ -42,7 +42,7 @@ unset _p
 HISTFILE="$HOME/.zsh_history"
 HISTSIZE=20000
 SAVEHIST=20000
-setopt EXTENDED_HISTORY SHARE_HISTORY APPEND_HISTORY INC_APPEND_HISTORY
+setopt EXTENDED_HISTORY SHARE_HISTORY APPEND_HISTORY
 setopt HIST_EXPIRE_DUPS_FIRST HIST_IGNORE_DUPS HIST_IGNORE_ALL_DUPS
 setopt HIST_FIND_NO_DUPS HIST_IGNORE_SPACE HIST_SAVE_NO_DUPS
 setopt HIST_REDUCE_BLANKS HIST_VERIFY
@@ -50,16 +50,27 @@ setopt HIST_REDUCE_BLANKS HIST_VERIFY
 # Ergonomics (leave EXTENDED_GLOB off so '#' in Nix flake refs like nixpkgs#pkg works unquoted)
 setopt AUTO_CD INTERACTIVE_COMMENTS NO_BEEP
 
-# Cached completion (rebuilds dump once per 24h for instant startup)
+# Cached completion (rebuilds dump once per 24h for instant startup).
+# Avoid glob qualifiers inside [[ ... ]] where zsh disables filename expansion.
 autoload -Uz compinit
+zmodload -F zsh/stat b:zstat 2>/dev/null || true
+zmodload zsh/datetime 2>/dev/null || true
 _zcomp="${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompdump"
 mkdir -p "${_zcomp:h}"
-if [[ -f "$_zcomp" && -n "$_zcomp"(#qN.mh-24) ]]; then
+_zcomp_mtime=0
+if [[ -f "$_zcomp" ]] && (( $+builtins[zstat] )); then
+    typeset -a _zcomp_st
+    if zstat -A _zcomp_st +mtime -- "$_zcomp" 2>/dev/null && (( ${#_zcomp_st} > 0 )); then
+        _zcomp_mtime=${_zcomp_st[1]}
+    fi
+    unset _zcomp_st
+fi
+if (( _zcomp_mtime > 0 && EPOCHSECONDS - _zcomp_mtime < 86400 )); then
     compinit -C -d "$_zcomp"
 else
     compinit -d "$_zcomp"
 fi
-unset _zcomp
+unset _zcomp _zcomp_mtime
 
 zstyle ':completion:*' menu select
 zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}' 'r:|[._-]=* r:|=*'

@@ -7,7 +7,17 @@ export PATH="$HOME/.nix-profile/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 MODE="${1:-area}"
 DIR="${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots"
 mkdir -p "$DIR"
-OUT="$DIR/screenshot_$(date +%Y-%m-%d_%H-%M-%S).png"
+
+make_out_path() {
+    base="$DIR/screenshot_$(date +%Y-%m-%d_%H-%M-%S)"
+    cand="${base}.png"
+    n=1
+    while [ -e "$cand" ]; do
+        cand="${base}_${n}.png"
+        n=$((n + 1))
+    done
+    printf '%s\n' "$cand"
+}
 
 notify() {
     if command -v notify-send >/dev/null 2>&1; then
@@ -27,6 +37,7 @@ if ! command -v grim >/dev/null 2>&1; then
     exit 1
 fi
 
+OUT=""
 case "$MODE" in
     area)
         if ! command -v slurp >/dev/null 2>&1; then
@@ -36,6 +47,7 @@ case "$MODE" in
         pgrep -u "$(id -u)" -x slurp >/dev/null 2>&1 && exit 0
         GEOM="$(slurp -b 00000077 -c d8dee9ff -w 2 2>/dev/null || true)"
         [ -n "$GEOM" ] || exit 0
+        OUT="$(make_out_path)"
         if grim -g "$GEOM" "$OUT"; then
             finish_capture
         else
@@ -46,10 +58,21 @@ case "$MODE" in
         ;;
     timer5|timer)
         SEC="${2:-5}"
+        case "$SEC" in
+            ''|*[!0-9]*)
+                echo "Error: timer seconds must be a positive integer (got '$SEC')" >&2
+                exit 1
+                ;;
+        esac
+        if [ "$SEC" -lt 1 ] || [ "$SEC" -gt 3600 ]; then
+            echo "Error: timer seconds must be between 1 and 3600" >&2
+            exit 1
+        fi
         if [ "$SEC" -gt 2 ]; then
             notify -t $(( (SEC - 1) * 1000 )) "Screenshot timer" "Capturing screen in ${SEC}s..."
         fi
         sleep "$SEC"
+        OUT="$(make_out_path)"
         if grim "$OUT"; then
             finish_capture
         else
@@ -59,6 +82,7 @@ case "$MODE" in
         fi
         ;;
     full)
+        OUT="$(make_out_path)"
         if grim "$OUT"; then
             finish_capture
         else

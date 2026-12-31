@@ -1,16 +1,162 @@
 #!/bin/sh
 # Root-only suspend helper invoked via doas with no arguments.
+# Hardened for AMD Cezanne s2idle (ASUS Vivobook):
+#   - Disables spurious PCIe/xHCI/Battery wakeup sources before sleep
+#   - Releases the suspend lock immediately after waking so rapid back-to-back
+#     suspends are never silently skipped by a lingering post-resume sleep
+#   - Re-suspends automatically if woken spuriously while lid is still closed
+#     (when no external display is attached), preventing bag-overheat / drain
+#   - Restores power profile, CPU min_freq, charge threshold, kbd backlight,
+#     and fioren-numpad LED cleanly after resume
 set -eu
+
+LOCK_DIR="/run/fioren-suspend.lock"
+RESUME_PID_FILE="/run/fioren-suspend-resume.pid"
+LAST_RESUME_FILE="/run/fioren-last-resume"
+LOG_FILE="/var/log/fioren-suspend.log"
+OWNS_LOCK=0
+
+log_susp() {
+    ts="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf '0')"
+    if [ -f "$LOG_FILE" ]; then
+        sz="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
+        if [ "${sz:-0}" -gt 65536 ] 2>/dev/null; then
+            tail -n 200 "$LOG_FILE" > "${LOG_FILE}.tmp" 2>/dev/null && mv -f "${LOG_FILE}.tmp" "$LOG_FILE" 2>/dev/null || true
+        fi
+    fi
+    printf '%s %s\n' "$ts" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+cleanup_lock() {
+    if [ "$OWNS_LOCK" -eq 1 ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        OWNS_LOCK=0
+    fi
+}
+trap cleanup_lock EXIT INT TERM
+
+# Cancel any still-running post-resume restore helper from an earlier wake so a
+# rapid second suspend starts immediately without racing on sysfs writes.
+cancel_prev_resume_helper() {
+    if [ -r "$RESUME_PID_FILE" ]; then
+        rpid="$(cat "$RESUME_PID_FILE" 2>/dev/null || true)"
+        if [ -n "$rpid" ] && kill -0 "$rpid" 2>/dev/null; then
+            kill "$rpid" 2>/dev/null || true
+        fi
+        rm -f "$RESUME_PID_FILE" 2>/dev/null || true
+    fi
+}
+
+# Serialize concurrent suspend requests (e.g. button bounce or double-click).
+if mkdir "$LOCK_DIR" 2>/dev/null; then
+    OWNS_LOCK=1
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+else
+    lpid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    stale=0
+    if [ -n "$lpid" ]; then
+        kill -0 "$lpid" 2>/dev/null || stale=1
+    else
+        lmt="$(stat -c '%Y' "$LOCK_DIR" 2>/dev/null || echo 0)"
+        now_s="$(date +%s 2>/dev/null || echo 0)"
+        [ "$lmt" -gt 0 ] && [ $((now_s - lmt)) -ge 5 ] && stale=1
+    fi
+    if [ "$stale" -eq 1 ]; then
+        rm -rf "$LOCK_DIR"
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            OWNS_LOCK=1
+            printf '%s\n' "$$" > "$LOCK_DIR/pid"
+        else
+            exit 0
+        fi
+    else
+        exit 0
+    fi
+fi
+
+cancel_prev_resume_helper
 
 apply_charge_limit() {
     chg_val="$(head -n 1 /etc/fioren-charge-limit 2>/dev/null | tr -d ' \r\n' || true)"
     case "$chg_val" in
-        [0-9]|[1-9][0-9]|100) ;;
+        [2-9][0-9]|100) ;;
         *) chg_val="80" ;;
     esac
     for th in /sys/class/power_supply/*/charge_control_end_threshold; do
         [ -w "$th" ] && printf '%s\n' "$chg_val" > "$th" 2>/dev/null || true
     done
+}
+
+restore_power_profile() {
+    # ASUS EC/WMI can reset throttle_thermal_policy or CPU boost across s2idle.
+    if [ -s /etc/fioren-power-profile ]; then
+        prof="$(head -n 1 /etc/fioren-power-profile 2>/dev/null | tr -d ' \r\n' || true)"
+        case "$prof" in
+            quiet|low-power|power) acpi_p="quiet"; epp="power"; boost="0" ;;
+            performance)           acpi_p="performance"; epp="performance"; boost="1" ;;
+            *)                     acpi_p="balanced"; epp="balance_performance"; boost="1" ;;
+        esac
+        [ -w /sys/firmware/acpi/platform_profile ] && printf '%s\n' "$acpi_p" > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+        for ep in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+            [ -w "$ep" ] && printf '%s\n' "$epp" > "$ep" 2>/dev/null || true
+        done
+        [ -w /sys/devices/system/cpu/cpufreq/boost ] && printf '%s\n' "$boost" > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+    fi
+    for c in /sys/devices/system/cpu/cpu*/cpufreq; do
+        [ -r "$c/cpuinfo_min_freq" ] && [ -w "$c/scaling_min_freq" ] || continue
+        cat "$c/cpuinfo_min_freq" > "$c/scaling_min_freq" 2>/dev/null || true
+    done
+}
+
+disable_spurious_wakeups() {
+    # Keep Power Button (PNP0C0C) and Lid Switch (PNP0C0D) enabled.
+    # Disable xHCI USB controllers, HD Audio, PCIe bridge GP17, and Battery ACPI
+    # wakeups that frequently cause spurious wakes in bags on AMD Cezanne s2idle.
+    for wp in \
+        /sys/bus/pci/devices/0000:03:00.3/power/wakeup \
+        /sys/bus/pci/devices/0000:03:00.4/power/wakeup \
+        /sys/bus/pci/devices/0000:03:00.6/power/wakeup \
+        /sys/bus/pci/devices/0000:00:08.1/power/wakeup \
+        /sys/bus/platform/devices/PNP0C0A:00/power/wakeup \
+        /sys/devices/pci0000:00/0000:00:14.3/PNP0C09:00/PNP0C0A:00/power/wakeup
+    do
+        [ -w "$wp" ] && printf 'disabled\n' > "$wp" 2>/dev/null || true
+    done
+    # Ensure GP17 in /proc/acpi/wakeup is disabled as well (toggle only if enabled).
+    if [ -w /proc/acpi/wakeup ] && grep -q '^GP17[[:space:]].*\*enabled' /proc/acpi/wakeup 2>/dev/null; then
+        printf 'GP17\n' > /proc/acpi/wakeup 2>/dev/null || true
+    fi
+}
+
+lid_is_closed() {
+    for lf in /proc/acpi/button/lid/*/state; do
+        [ -r "$lf" ] || continue
+        if grep -qi 'closed' "$lf" 2>/dev/null; then
+            return 0
+        fi
+        return 1
+    done
+    return 1
+}
+
+has_external_display() {
+    for st in /sys/class/drm/card*-*/status; do
+        [ -r "$st" ] || continue
+        case "$st" in
+            *eDP*|*LVDS*|*DSI*) continue ;;
+        esac
+        if grep -qx 'connected' "$st" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+is_pos_int() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
 
 KBD_LED=""
@@ -21,34 +167,91 @@ for f in /sys/class/leds/*kbd_backlight/brightness; do
         KBD_LED="$f"
         mf="${f%brightness}max_brightness"
         [ -r "$mf" ] && KBD_MAX="$(cat "$mf" 2>/dev/null | tr -d ' \r\n' || printf '3')"
-        case "$KBD_MAX" in [1-9]|[1-9][0-9]) ;; *) KBD_MAX="3" ;; esac
+        is_pos_int "$KBD_MAX" || KBD_MAX="3"
         KBD_VAL="$(cat "$f" 2>/dev/null | tr -d ' \r\n' || true)"
         break
     fi
 done
 # Always wake with keyboard backlight ON: prefer current >0, then saved >0, else max.
-case "$KBD_VAL" in
-    [1-9]|[1-9][0-9]) ;;
-    *)
-        KBD_VAL="$(head -n 1 /etc/fioren-kbd-backlight 2>/dev/null | tr -d ' \r\n' || true)"
-        case "$KBD_VAL" in [1-9]|[1-9][0-9]) ;; *) KBD_VAL="$KBD_MAX" ;; esac
-        ;;
-esac
+if ! is_pos_int "$KBD_VAL"; then
+    KBD_VAL="$(head -n 1 /etc/fioren-kbd-backlight 2>/dev/null | tr -d ' \r\n' || true)"
+    is_pos_int "$KBD_VAL" || KBD_VAL="$KBD_MAX"
+fi
 [ "$KBD_VAL" -gt "$KBD_MAX" ] 2>/dev/null && KBD_VAL="$KBD_MAX"
 
 apply_charge_limit
-sync
-echo mem > /sys/power/state
+disable_spurious_wakeups
 
-# Wait for s2idle EC/WMI resume to finish, restore charge threshold, and do a
-# single proven 0 -> 0.5s -> level bounce so asus-nb-wmi emits a real DEVS call.
-sleep 2.0
-apply_charge_limit
-if [ -n "$KBD_LED" ] && [ -w "$KBD_LED" ]; then
-    printf '0\n' > "$KBD_LED" 2>/dev/null || true
-    sleep 0.5
-    printf '%s\n' "$KBD_VAL" > "$KBD_LED" 2>/dev/null || true
-elif [ -x /usr/local/bin/fioren-hwctl ]; then
-    /usr/local/bin/fioren-hwctl -q kbd set "$KBD_VAL" || true
-fi
-pkill -HUP -x fioren-numpad 2>/dev/null || true
+# Loop re-suspends automatically if woken spuriously while the lid is still closed
+# (and no external monitor is attached), capped at 8 consecutive attempts.
+attempt=0
+max_attempts=8
+while [ "$attempt" -lt "$max_attempts" ]; do
+    attempt=$((attempt + 1))
+    t_start="$(date +%s 2>/dev/null || echo 0)"
+    sync
+    if ! printf 'mem\n' > /sys/power/state; then
+        log_susp "ERROR: /sys/power/state write failed on attempt=$attempt"
+        exit 1
+    fi
+    t_end="$(date +%s 2>/dev/null || echo 0)"
+    wall_s=$((t_end - t_start))
+    hw_us="$(cat /sys/power/suspend_stats/last_hw_sleep 2>/dev/null || echo 0)"
+    hw_s=$(( ${hw_us:-0} / 1000000 ))
+    temp_c="$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)"
+    temp_c=$(( ${temp_c:-0} / 1000 ))
+    log_susp "RESUME attempt=$attempt wall=${wall_s}s hw_s0i3=${hw_s}s temp=${temp_c}C"
+
+    # If lid reports closed and no external display is attached, wait 1.5s to
+    # debounce ASUS EC lid-state glitches, then re-verify before re-suspending.
+    if ! has_external_display && lid_is_closed; then
+        sleep 1.5
+        if ! has_external_display && lid_is_closed; then
+            log_susp "LID_CLOSED spurious wake detected (attempt=$attempt/$max_attempts) -> re-suspending"
+            disable_spurious_wakeups
+            continue
+        fi
+    fi
+    break
+done
+
+# Record true wake timestamp for fioren-keeper's post-resume grace period.
+date +%s > "$LAST_RESUME_FILE" 2>/dev/null || true
+
+# Release the suspend lock BEFORE the 2.5s post-resume hardware settle helper so a
+# rapid second suspend request is never silently dropped.
+cleanup_lock
+
+# Run post-resume hardware restoration in a tracked detached subshell that a
+# subsequent suspend can cancel immediately without racing on sysfs or PID files.
+(
+    my_rpid="$(sh -c 'echo $PPID')"
+    SP_PID=""
+    cleanup_resume_pid() {
+        cur="$(cat "$RESUME_PID_FILE" 2>/dev/null || true)"
+        [ "$cur" = "$my_rpid" ] && rm -f "$RESUME_PID_FILE" 2>/dev/null || true
+    }
+    trap 'cleanup_resume_pid' EXIT
+    trap '[ -n "$SP_PID" ] && kill "$SP_PID" 2>/dev/null || true; cleanup_resume_pid; exit 0' INT TERM
+
+    sleep 2.0 &
+    SP_PID=$!
+    wait "$SP_PID" 2>/dev/null || exit 0
+    SP_PID=""
+
+    apply_charge_limit
+    restore_power_profile
+    disable_spurious_wakeups
+    if [ -n "$KBD_LED" ] && [ -w "$KBD_LED" ]; then
+        printf '0\n' > "$KBD_LED" 2>/dev/null || true
+        sleep 0.5 &
+        SP_PID=$!
+        wait "$SP_PID" 2>/dev/null || exit 0
+        SP_PID=""
+        printf '%s\n' "$KBD_VAL" > "$KBD_LED" 2>/dev/null || true
+    elif [ -x /usr/local/bin/fioren-hwctl ]; then
+        /usr/local/bin/fioren-hwctl -q kbd set "$KBD_VAL" || true
+    fi
+    pkill -HUP -x fioren-numpad 2>/dev/null || true
+) </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!" > "$RESUME_PID_FILE" 2>/dev/null || true

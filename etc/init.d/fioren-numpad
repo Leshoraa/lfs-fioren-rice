@@ -1,6 +1,5 @@
 #!/sbin/openrc-run
 description="ASUS Touchpad NumberPad 2.0 daemon (pure C)"
-[ -r /etc/conf.d/fioren-numpad ] && . /etc/conf.d/fioren-numpad
 command="/usr/local/sbin/fioren-numpad"
 command_args="${FIOREN_NUMPAD_ARGS:---start-off}"
 command_background=true

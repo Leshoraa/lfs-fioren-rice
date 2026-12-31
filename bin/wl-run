@@ -3,4 +3,11 @@ if [ $# -eq 0 ]; then
     echo "Pakai: wl-run <app> [arg...]" >&2
     exit 1
 fi
-exec "$@" --ozone-platform=wayland --no-sandbox
+cmd="$1"
+shift
+# Only disable Chromium/Electron sandboxing when the kernel lacks user namespaces.
+if [ -e /proc/self/ns/user ]; then
+    exec "$cmd" --ozone-platform=wayland "$@"
+else
+    exec "$cmd" --ozone-platform=wayland --no-sandbox "$@"
+fi

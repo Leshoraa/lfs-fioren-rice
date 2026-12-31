@@ -1,17 +1,39 @@
 #!/bin/sh
+# Fallback shell brightness helper (normally replaced by compiled fioren-brightness).
 set -eu
 bl=""
-for d in /sys/class/backlight/amdgpu_bl* /sys/class/backlight/*; do
-    [ -e "$d/brightness" ] && { bl="$d"; break; }
+for d in /sys/class/backlight/amdgpu_bl* /sys/class/backlight/intel_backlight /sys/class/backlight/*; do
+    [ -e "$d/brightness" ] && [ -r "$d/max_brightness" ] && { bl="$d"; break; }
 done
 [ -n "$bl" ] || { echo "no backlight device" >&2; exit 1; }
 cur=$(cat "$bl/brightness")
 max=$(cat "$bl/max_brightness")
-step=$(( (max + 50) / 100 ))
-[ "$step" -lt 1 ] && step=1
+[ "$max" -gt 0 ] || { echo "invalid max_brightness" >&2; exit 1; }
+pct=$(( (cur * 100 + max / 2) / max ))
 case "${1:-get}" in
-    up)   val=$(( cur + step )); [ "$val" -gt "$max" ] && val="$max"; echo "$val" > "$bl/brightness" ;;
-    down) val=$(( cur - step )); [ "$val" -lt 1 ] && val=1; echo "$val" > "$bl/brightness" ;;
-    get)  echo "$(( (cur * 100 + max / 2) / max ))%" ;;
-    *)    echo "usage: brightness up|down|get" >&2; exit 1 ;;
+    up)
+        tgt=$(( pct + 1 )); [ "$tgt" -gt 100 ] && tgt=100
+        val=$(( (tgt * max + 50) / 100 ))
+        [ "$val" -le "$cur" ] && [ "$cur" -lt "$max" ] && val=$(( cur + 1 ))
+        [ "$val" -gt "$max" ] && val="$max"
+        echo "$val" > "$bl/brightness"
+        ;;
+    down)
+        if [ "$cur" -le 0 ]; then
+            val=0
+        else
+            tgt=$(( pct - 1 )); [ "$tgt" -lt 1 ] && tgt=1
+            val=$(( (tgt * max + 50) / 100 ))
+            [ "$val" -ge "$cur" ] && [ "$cur" -gt 1 ] && val=$(( cur - 1 ))
+            [ "$val" -lt 1 ] && val=1
+        fi
+        echo "$val" > "$bl/brightness"
+        ;;
+    get)
+        echo "${pct}%"
+        ;;
+    *)
+        echo "usage: brightness up|down|get" >&2
+        exit 1
+        ;;
 esac

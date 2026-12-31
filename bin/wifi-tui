@@ -1,50 +1,147 @@
 #!/usr/bin/env python3
-"""Minimal zero-daemon WiFi TUI for LFS (iw + wpa_supplicant + dhcpcd)."""
+"""Minimal resilient WiFi TUI for LFS (iw + wpa_supplicant/wpa_cli + dhcpcd)."""
 
+import contextlib
 import curses
+import fcntl
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 CONF_PATH = "/etc/wpa_supplicant/wpa_supplicant.conf"
 CONFD_PATH = "/etc/conf.d/wpa_supplicant"
+LOCK_DIR = "/run/fioren-wifictl"
+LOCK_PATH = os.path.join(LOCK_DIR, "op.lock")
 HEADER_LINES = [
     "ctrl_interface=/run/wpa_supplicant",
     "update_config=1",
 ]
+STATUS_REFRESH_SEC = 5.0
+
+
+def bin_path(name, fallback):
+    return shutil.which(name) or fallback
 
 
 def run(cmd, input_text=None, timeout=15):
-    return subprocess.run(
-        cmd,
-        input=input_text,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-    )
+    try:
+        return subprocess.run(
+            cmd,
+            input=input_text,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, stdout="", stderr="timeout")
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 127, stdout="", stderr=str(exc))
+
+
+@contextlib.contextmanager
+def wifi_op_lock(timeout_sec=5.0):
+    """Serialize config & wpa_supplicant mutations with fioren-wifictl."""
+    os.makedirs(LOCK_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    deadline = time.monotonic() + timeout_sec
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Operasi Wi-Fi lain sedang berjalan, coba lagi sebentar.")
+                time.sleep(0.05)
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 def find_iface():
-    r = run(["/usr/sbin/iw", "dev"])
+    r = run([bin_path("iw", "/usr/sbin/iw"), "dev"])
     for line in r.stdout.splitlines():
         m = re.match(r"\s*Interface\s+(\S+)", line)
         if m:
             return m.group(1)
+    # Fallback via sysfs if iw failed or is busy.
+    try:
+        for name in sorted(os.listdir("/sys/class/net")):
+            if os.path.isdir(f"/sys/class/net/{name}/wireless"):
+                return name
+    except OSError:
+        pass
     return None
 
 
+def detect_rfkill_state():
+    """Return 'hard', 'soft', or 'on'."""
+    root = "/sys/class/rfkill"
+    if not os.path.isdir(root):
+        return "on"
+    hard = False
+    soft = False
+    try:
+        for entry in os.listdir(root):
+            tp = os.path.join(root, entry, "type")
+            try:
+                with open(tp, "r", encoding="utf-8") as f:
+                    if f.read().strip() != "wlan":
+                        continue
+                with open(os.path.join(root, entry, "hard"), "r", encoding="utf-8") as f:
+                    if f.read().strip() == "1":
+                        hard = True
+                with open(os.path.join(root, entry, "soft"), "r", encoding="utf-8") as f:
+                    if f.read().strip() == "1":
+                        soft = True
+            except OSError:
+                continue
+    except OSError:
+        return "on"
+    if hard:
+        return "hard"
+    if soft:
+        return "soft"
+    return "on"
+
+
 def ensure_radio_up(iface):
-    if os.path.exists("/usr/sbin/rfkill"):
-        run(["/usr/sbin/rfkill", "unblock", "wifi"])
-    run(["/usr/sbin/ip", "link", "set", iface, "up"])
+    rf = detect_rfkill_state()
+    if rf == "hard":
+        raise RuntimeError("Wi-Fi dikunci oleh tombol hardware (rfkill hard-block).")
+    if rf == "soft":
+        rfkill = bin_path("rfkill", "/usr/sbin/rfkill")
+        if os.path.exists(rfkill):
+            run([rfkill, "unblock", "wifi"], timeout=5)
+    run([bin_path("ip", "/usr/sbin/ip"), "link", "set", iface, "up"], timeout=5)
+
+
+def wpa_ctrl_available(iface):
+    return (
+        bool(iface)
+        and os.path.exists(f"/run/wpa_supplicant/{iface}")
+        and os.path.exists(bin_path("wpa_cli", "/usr/sbin/wpa_cli"))
+    )
+
+
+def wpa_cli(iface, *args, timeout=6):
+    return run([bin_path("wpa_cli", "/usr/sbin/wpa_cli"), "-i", iface, *args], timeout=timeout)
 
 
 def current_ssid(iface):
-    r = run(["/usr/sbin/iw", "dev", iface, "link"])
+    r = run([bin_path("iw", "/usr/sbin/iw"), "dev", iface, "link"], timeout=5)
     for line in r.stdout.splitlines():
         m = re.match(r"\s*SSID:\s*(.+)", line)
         if m:
@@ -53,69 +150,197 @@ def current_ssid(iface):
 
 
 def current_ip(iface):
-    r = run(["/usr/sbin/ip", "-4", "-o", "addr", "show", "dev", iface])
+    r = run([bin_path("ip", "/usr/sbin/ip"), "-4", "-o", "addr", "show", "dev", iface], timeout=5)
     m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+/\d+)", r.stdout)
     return m.group(1) if m else None
 
 
-def read_saved_blocks():
+def unescape_wpa_ssid(raw):
+    # Decode \xHH byte sequences as UTF-8 (preserving multibyte SSIDs) and \" / \\ escapes.
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == "\\" and i + 1 < n:
+            if raw[i + 1] == "x" and i + 3 < n:
+                try:
+                    b = int(raw[i + 2 : i + 4], 16)
+                    out.append(0x20 if (b < 0x20 or b == 0x7F) else b)
+                    i += 4
+                    continue
+                except ValueError:
+                    pass
+            out.extend(raw[i + 1].encode("utf-8", errors="ignore"))
+            i += 2
+        else:
+            out.extend(raw[i].encode("utf-8", errors="ignore"))
+            i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def read_wpa_config():
+    """Return (global_lines, saved_blocks_by_ssid, opaque_blocks).
+
+    Preserves global directives (country=, mac_addr=, etc.) and non-quoted /
+    enterprise network blocks written by wpa_supplicant or fioren-wifictl.
+    """
     if not os.path.isfile(CONF_PATH):
-        return {}
-    text = open(CONF_PATH, "r", encoding="utf-8", errors="ignore").read()
+        return list(HEADER_LINES), {}, []
+    try:
+        with open(CONF_PATH, "r", encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+    except OSError as exc:
+        raise RuntimeError(f"Gagal membaca {CONF_PATH}: {exc}") from exc
+
     blocks = {}
+    opaque = []
+    block_spans = []
     for m in re.finditer(r"network\s*=\s*\{(.*?)\n\}", text, re.S):
+        block_spans.append((m.start(), m.end()))
         body = m.group(1)
+        full = "network={" + body + "\n}"
         sm = re.search(r'^\s*ssid="((?:[^"\\]|\\.)*)"', body, re.M)
         if sm:
-            ssid = sm.group(1).replace('\\"', '"').replace("\\\\", "\\")
-            blocks[ssid] = "network={" + body + "\n}"
-    return blocks
+            ssid = unescape_wpa_ssid(sm.group(1))
+            blocks[ssid] = full
+        else:
+            opaque.append(full)
+
+    # Extract all non-network lines so global directives survive rewrites.
+    global_parts = []
+    pos = 0
+    for start, end in block_spans:
+        global_parts.append(text[pos:start])
+        pos = end
+    global_parts.append(text[pos:])
+    global_lines = [ln.rstrip() for ln in "".join(global_parts).splitlines() if ln.strip()]
+
+    have_keys = {ln.split("=", 1)[0].strip() for ln in global_lines if "=" in ln}
+    for req in HEADER_LINES:
+        k = req.split("=", 1)[0].strip()
+        if k not in have_keys:
+            global_lines.insert(0, req)
+
+    return global_lines, blocks, opaque
 
 
-def bin_path(name, fallback):
-    return shutil.which(name) or fallback
-
-
-def set_block_priority(block, prio):
-    lines = [ln for ln in block.splitlines() if not re.match(r"^\s*priority=", ln)]
+def update_block_flags(block, prio, clear_disabled=False):
+    lines = []
+    for ln in block.splitlines():
+        if re.match(r"^\s*priority=", ln):
+            continue
+        if clear_disabled and re.match(r"^\s*disabled=", ln):
+            continue
+        lines.append(ln)
     if prio is not None and lines and lines[-1].strip() == "}":
         lines.insert(-1, f"\tpriority={prio}")
     return "\n".join(lines)
 
 
-def write_saved_blocks(blocks, iface, active_ssid=None):
-    os.makedirs(os.path.dirname(CONF_PATH), exist_ok=True)
+def atomic_write_file(path, content, mode):
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp.", dir=parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def write_saved_blocks(global_lines, blocks, opaque, iface, active_ssid=None):
     rendered = []
     for s, blk in blocks.items():
-        rendered.append(set_block_priority(blk, 10 if s == active_ssid else 1))
-    content = "\n".join(HEADER_LINES) + "\n\n"
+        is_act = (s == active_ssid)
+        # Clear disabled=1 on selected network so previously disabled profiles actually connect.
+        rendered.append(update_block_flags(blk, 5 if is_act else 1, clear_disabled=is_act))
+    rendered.extend(opaque)
+    content = "\n".join(global_lines) + "\n\n"
     content += "\n\n".join(rendered) + ("\n" if rendered else "")
-    fd = os.open(CONF_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.chmod(CONF_PATH, 0o600)
-    os.makedirs(os.path.dirname(CONFD_PATH), exist_ok=True)
-    with open(CONFD_PATH, "w", encoding="utf-8") as f:
-        f.write(f'WPA_IFACE="{iface}"\n')
+    atomic_write_file(CONF_PATH, content, 0o600)
+    atomic_write_file(CONFD_PATH, f'WPA_IFACE="{iface}"\n', 0o644)
 
 
-def make_network_block(ssid, password):
+def make_network_block(ssid, password, hidden=False):
+    if not ssid or any(ord(c) < 0x20 or ord(c) == 0x7F for c in ssid):
+        raise ValueError("SSID tidak valid.")
     if not password:
         esc = ssid.replace("\\", "\\\\").replace('"', '\\"')
-        return f'network={{\n\tssid="{esc}"\n\tkey_mgmt=NONE\n}}'
-    r = run(["/usr/sbin/wpa_passphrase", ssid], input_text=password + "\n")
+        extra = "\n\tscan_ssid=1" if hidden else ""
+        return f'network={{\n\tssid="{esc}"\n\tkey_mgmt=NONE{extra}\n}}'
+    r = run([bin_path("wpa_passphrase", "/usr/sbin/wpa_passphrase"), ssid], input_text=password + "\n")
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or "wpa_passphrase gagal")
     lines = [ln for ln in r.stdout.splitlines() if not re.match(r"^\s*#", ln)]
+    if hidden and lines and lines[-1].strip() == "}":
+        lines.insert(-1, "\tscan_ssid=1")
     return "\n".join(lines)
 
 
+def parse_wpa_scan_results(text):
+    nets = {}
+    lines = text.splitlines()
+    for line in lines[1:]:
+        cols = line.split("\t")
+        if len(cols) < 5:
+            continue
+        if "\\x00" in cols[4]:
+            continue
+        ssid = unescape_wpa_ssid(cols[4]).strip()
+        if not ssid:
+            continue
+        try:
+            sig = float(cols[2])
+        except ValueError:
+            sig = -100.0
+        flags = cols[3]
+        if "EAP" in flags:
+            sec = "802.1X"
+        elif "SAE" in flags and "PSK" in flags:
+            sec = "WPA2/3"
+        elif "SAE" in flags:
+            sec = "WPA3"
+        elif "PSK" in flags:
+            sec = "WPA2"
+        elif "OWE" in flags:
+            sec = "OWE"
+        else:
+            sec = "Open"
+        prev = nets.get(ssid)
+        if not prev or sig > prev["signal"]:
+            nets[ssid] = {"ssid": ssid, "signal": sig, "sec": sec}
+    return sorted(nets.values(), key=lambda x: x["signal"], reverse=True)
+
+
 def scan_networks(iface):
+    """Return (nets_list, warning_or_none)."""
     ensure_radio_up(iface)
-    r = run(["/usr/sbin/iw", "dev", iface, "scan"], timeout=20)
+    iw = bin_path("iw", "/usr/sbin/iw")
+    r = run([iw, "dev", iface, "scan"], timeout=18)
     if r.returncode != 0:
-        time.sleep(1.0)
-        r = run(["/usr/sbin/iw", "dev", iface, "scan"], timeout=20)
+        time.sleep(0.8)
+        r = run([iw, "dev", iface, "scan"], timeout=18)
+
+    if r.returncode != 0:
+        # iw scan frequently returns -16 (EBUSY) while wpa_supplicant is scanning;
+        # fall back cleanly to wpa_cli scan_results instead of returning empty list.
+        if wpa_ctrl_available(iface):
+            wpa_cli(iface, "scan", timeout=4)
+            time.sleep(1.0)
+            sr = wpa_cli(iface, "scan_results", timeout=5)
+            if sr.returncode == 0 and sr.stdout:
+                return parse_wpa_scan_results(sr.stdout), None
+        err = (r.stderr or "scan gagal").strip().splitlines()
+        return [], (err[0] if err else "Scan Wi-Fi gagal.")
+
     nets = {}
     cur = None
     for line in r.stdout.splitlines():
@@ -132,7 +357,10 @@ def scan_networks(iface):
             if s.startswith("signal:"):
                 m = re.search(r"(-?\d+(?:\.\d+)?)\s*dBm", s)
                 if m:
-                    cur["signal"] = float(m.group(1))
+                    try:
+                        cur["signal"] = float(m.group(1))
+                    except ValueError:
+                        pass
             elif s.startswith("SSID:"):
                 ssid = s[5:].strip()
                 if ssid and "\\x00" not in ssid:
@@ -145,28 +373,132 @@ def scan_networks(iface):
         prev = nets.get(cur["ssid"])
         if not prev or cur["signal"] > prev["signal"]:
             nets[cur["ssid"]] = cur
-    return sorted(nets.values(), key=lambda x: x["signal"], reverse=True)
+    return sorted(nets.values(), key=lambda x: x["signal"], reverse=True), None
 
 
-def restart_wifi(iface):
-    run([bin_path("rc-update", "/sbin/rc-update"), "add", "wpa_supplicant", "default"])
-    run([bin_path("rc-service", "/sbin/rc-service"), "wpa_supplicant", "restart"], timeout=20)
-    run([bin_path("rc-service", "/sbin/rc-service"), "dhcpcd", "restart"], timeout=20)
+def wpa_find_network_id(iface, target_ssid):
+    r = wpa_cli(iface, "list_networks", timeout=5)
+    if r.returncode != 0:
+        return None, []
+    target_id = None
+    all_ids = []
+    for line in r.stdout.splitlines()[1:]:
+        cols = line.split("\t")
+        if len(cols) < 2:
+            continue
+        nid = cols[0].strip()
+        if not nid.isdigit():
+            continue
+        all_ids.append(nid)
+        if unescape_wpa_ssid(cols[1]) == target_ssid:
+            target_id = nid
+    return target_id, all_ids
+
+
+def restart_wifi_fallback(iface):
+    run([bin_path("rc-update", "/sbin/rc-update"), "add", "wpa_supplicant", "default"], timeout=8)
+    rc_wpa = run([bin_path("rc-service", "/sbin/rc-service"), "wpa_supplicant", "restart"], timeout=20)
+    if rc_wpa.returncode != 0:
+        raise RuntimeError(f"wpa_supplicant gagal restart: {(rc_wpa.stderr or rc_wpa.stdout).strip()}")
+    # Only nudge or start dhcpcd instead of hard-restarting it (avoids dropping routes).
+    st = run([bin_path("rc-service", "/sbin/rc-service"), "dhcpcd", "status"], timeout=5)
+    if st.returncode == 0:
+        run([bin_path("dhcpcd", "/usr/sbin/dhcpcd"), "-n", iface], timeout=6)
+    else:
+        run([bin_path("rc-service", "/sbin/rc-service"), "dhcpcd", "start"], timeout=15)
+
+
+def apply_wifi_connect(iface, ssid):
+    """Switch networks via live wpa_cli when possible to avoid MAC/DHCP churn."""
+    old_ip = current_ip(iface)
+    used_live = False
+
+    if wpa_ctrl_available(iface):
+        rec = wpa_cli(iface, "reconfigure", timeout=6)
+        if rec.returncode == 0 and "OK" in rec.stdout:
+            nid, all_ids = wpa_find_network_id(iface, ssid)
+            if nid is not None:
+                wpa_cli(iface, "enable_network", nid, timeout=4)
+                sel = wpa_cli(iface, "select_network", nid, timeout=4)
+                if sel.returncode == 0 and "OK" in sel.stdout:
+                    used_live = True
+                    # Wait for L2 association before re-enabling backup networks.
+                    associated = False
+                    for _ in range(12):
+                        time.sleep(0.8)
+                        st = wpa_cli(iface, "status", timeout=4)
+                        st_lines = st.stdout.splitlines()
+                        if "wpa_state=COMPLETED" in st_lines and f"ssid={ssid}" in st_lines:
+                            associated = True
+                            break
+                        if current_ssid(iface) == ssid:
+                            associated = True
+                            break
+                    if associated:
+                        for other in all_ids:
+                            if other != nid:
+                                wpa_cli(iface, "enable_network", other, timeout=3)
+                        wpa_cli(iface, "save_config", timeout=4)
+
+    if not used_live:
+        restart_wifi_fallback(iface)
+
+    # Wait up to 8s for DHCP; nudge dhcpcd -n only after 2.5s if lease hasn't arrived.
+    nudged = False
+    for step in range(16):
+        cs = current_ssid(iface)
+        ip = current_ip(iface)
+        if cs == ssid and ip and (ip != old_ip or step >= 5):
+            return f"Terhubung ke {ssid} ({ip})"
+        if cs == ssid and not nudged and step == 5:
+            nudged = True
+            run([bin_path("dhcpcd", "/usr/sbin/dhcpcd"), "-n", iface], timeout=5)
+        time.sleep(0.5)
+
+    cs = current_ssid(iface)
+    ip = current_ip(iface)
+    if cs == ssid and ip:
+        return f"Terhubung ke {ssid} ({ip})"
+    if cs == ssid:
+        return f"Tersambung ke {ssid}, menunggu IP DHCP..."
+    return f"Gagal konek ke {ssid} (coba tekan 'p' untuk ganti password)."
+
+
+def safe_addnstr(stdscr, y, x, text, n, attr=0):
+    h, w = stdscr.getmaxyx()
+    if y < 0 or y >= h or x < 0 or x >= w or n <= 0:
+        return
+    try:
+        stdscr.addnstr(y, x, text, min(n, max(0, w - x - 1)), attr)
+    except curses.error:
+        pass
 
 
 def prompt_line(stdscr, prompt, masked=False):
-    h, w = stdscr.getmaxyx()
     buf = []
-    curses.curs_set(1)
+    try:
+        curses.curs_set(1)
+    except curses.error:
+        pass
     try:
         while True:
-            stdscr.move(h - 2, 0)
-            stdscr.clrtoeol()
+            h, w = stdscr.getmaxyx()
+            row = max(0, h - 2)
+            try:
+                stdscr.move(row, 0)
+                stdscr.clrtoeol()
+            except curses.error:
+                pass
             shown = ("*" * len(buf)) if masked else "".join(buf)
             line = f"{prompt}{shown}"
-            stdscr.addnstr(h - 2, 0, line, w - 1)
+            safe_addnstr(stdscr, row, 0, line, max(0, w - 1))
             stdscr.refresh()
-            ch = stdscr.get_wch()
+            try:
+                ch = stdscr.get_wch()
+            except curses.error:
+                continue
+            if ch == curses.KEY_RESIZE:
+                continue
             if ch in ("\n", "\r"):
                 return "".join(buf)
             if ch == "\x1b":
@@ -177,78 +509,113 @@ def prompt_line(stdscr, prompt, masked=False):
             elif isinstance(ch, str) and ch.isprintable():
                 buf.append(ch)
     finally:
-        curses.curs_set(0)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
 
 
-def connect_flow(stdscr, iface, ssid, sec, saved, force_ask=False):
+def connect_flow(stdscr, iface, ssid, sec, global_lines, saved, opaque, force_ask=False, hidden=False):
     password = None
-    if ssid in saved and not force_ask:
-        write_saved_blocks(dict(saved), iface, active_ssid=ssid)
-    else:
+    if ssid not in saved or force_ask:
         if sec != "Open":
             password = prompt_line(stdscr, f"Password '{ssid}' (ESC batal): ", masked=True)
             if password is None:
                 return "Batal."
-            if len(password) < 8:
-                return "Password WPA minimal 8 karakter."
-        try:
-            blk = make_network_block(ssid, password)
-        except Exception as e:
-            return f"Error: {e}"
-        blocks = dict(saved)
-        blocks[ssid] = blk
-        write_saved_blocks(blocks, iface, active_ssid=ssid)
+            if len(password) < 8 or len(password) > 63:
+                return "Password WPA harus 8..63 karakter."
 
     h, w = stdscr.getmaxyx()
-    stdscr.move(h - 1, 0)
-    stdscr.clrtoeol()
-    stdscr.addnstr(h - 1, 0, f"Menghubungkan ke {ssid}...", w - 1)
+    try:
+        stdscr.move(max(0, h - 1), 0)
+        stdscr.clrtoeol()
+    except curses.error:
+        pass
+    safe_addnstr(stdscr, max(0, h - 1), 0, f"Menghubungkan ke {ssid}...", max(0, w - 1))
     stdscr.refresh()
-    restart_wifi(iface)
-    for _ in range(12):
-        time.sleep(1.0)
-        cs = current_ssid(iface)
-        ip = current_ip(iface)
-        if cs == ssid and ip:
-            return f"Terhubung ke {ssid} ({ip})"
-    cs = current_ssid(iface)
-    if cs == ssid:
-        return f"Tersambung ke {ssid}, menunggu IP DHCP..."
-    return f"Gagal konek ke {ssid} (coba tekan 'p' untuk ganti password)."
+
+    try:
+        ensure_radio_up(iface)
+        with wifi_op_lock(timeout_sec=5.0):
+            # Re-read under op.lock so concurrent fioren-wifictl updates are never overwritten.
+            cur_gl, cur_saved, cur_opaque = read_wpa_config()
+            if ssid in cur_saved and not force_ask:
+                write_saved_blocks(cur_gl, dict(cur_saved), cur_opaque, iface, active_ssid=ssid)
+            else:
+                blk = make_network_block(ssid, password, hidden=hidden)
+                blocks = dict(cur_saved)
+                blocks[ssid] = blk
+                write_saved_blocks(cur_gl, blocks, cur_opaque, iface, active_ssid=ssid)
+            return apply_wifi_connect(iface, ssid)
+    except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
+        return f"Error: {exc}"
+
+
+def safe_read_config():
+    try:
+        return read_wpa_config(), None
+    except Exception as exc:
+        return (list(HEADER_LINES), {}, []), f"Peringatan config: {exc}"
 
 
 def main(stdscr):
-    curses.curs_set(0)
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
     stdscr.keypad(True)
     if curses.has_colors():
-        curses.use_default_colors()
-        curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_WHITE)
-        curses.init_pair(2, curses.COLOR_GREEN, -1)
-        curses.init_pair(3, curses.COLOR_YELLOW, -1)
+        try:
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_WHITE)
+            curses.init_pair(2, curses.COLOR_GREEN, -1)
+            curses.init_pair(3, curses.COLOR_YELLOW, -1)
+        except curses.error:
+            pass
 
     iface = find_iface()
     if not iface:
-        stdscr.addstr(0, 0, "Tidak ada interface WiFi ditemukan. Tekan tombol apa saja untuk keluar.")
+        safe_addnstr(stdscr, 0, 0, "Tidak ada interface WiFi ditemukan. Tekan tombol apa saja untuk keluar.", 120)
         stdscr.getch()
         return
 
-    status = f"Scanning {iface}..."
-    stdscr.addstr(0, 0, status)
+    safe_addnstr(stdscr, 0, 0, f"Scanning {iface}...", 120)
     stdscr.refresh()
-    nets = scan_networks(iface)
-    saved = read_saved_blocks()
+    try:
+        nets, scan_err = scan_networks(iface)
+    except Exception as exc:
+        nets, scan_err = [], str(exc)
+
+    (global_lines, saved, opaque), cfg_err = safe_read_config()
     idx = 0
     scroll = 0
-    status = f"{len(nets)} jaringan ditemukan. (Enter=konek, p=ganti pass, h=hidden, r=scan, x=lupa, d=stop, q=keluar)"
+    if scan_err:
+        status = f"Scan error: {scan_err} (tekan 'r' untuk ulang)"
+    elif cfg_err:
+        status = cfg_err
+    else:
+        status = f"{len(nets)} jaringan ditemukan. (Enter=konek, p=ganti pass, h=hidden, r=scan, x=lupa, d=stop, q=keluar)"
+
+    cur = current_ssid(iface)
+    ip = current_ip(iface)
+    last_status_ts = time.monotonic()
 
     while True:
+        now = time.monotonic()
+        if now - last_status_ts >= STATUS_REFRESH_SEC:
+            cur = current_ssid(iface)
+            ip = current_ip(iface)
+            last_status_ts = now
+
         h, w = stdscr.getmaxyx()
-        cur = current_ssid(iface)
-        ip = current_ip(iface)
         stdscr.erase()
         hdr = f"wifi-tui  iface={iface}  aktif={cur or '-'}  ip={ip or '-'}"
-        stdscr.addnstr(0, 0, hdr, w - 1, curses.A_BOLD)
-        stdscr.hline(1, 0, ord("-"), max(1, w - 1))
+        safe_addnstr(stdscr, 0, 0, hdr, max(0, w - 1), curses.A_BOLD)
+        if h > 1 and w > 1:
+            try:
+                stdscr.hline(1, 0, ord("-"), max(1, w - 1))
+            except curses.error:
+                pass
 
         list_h = max(1, h - 4)
         if nets:
@@ -267,51 +634,102 @@ def main(stdscr):
                 attr = curses.color_pair(1) if i == idx else (
                     curses.color_pair(2) if n["ssid"] == cur else 0
                 )
-                stdscr.addnstr(2 + row, 0, line.ljust(w - 1), w - 1, attr)
+                safe_addnstr(stdscr, 2 + row, 0, line.ljust(max(0, w - 1)), max(0, w - 1), attr)
         else:
-            stdscr.addnstr(2, 0, "(Tidak ada jaringan — tekan 'r' untuk scan ulang atau 'h' untuk hidden SSID)", w - 1)
+            safe_addnstr(
+                stdscr, 2, 0,
+                "(Tidak ada jaringan — tekan 'r' untuk scan ulang atau 'h' untuk hidden SSID)",
+                max(0, w - 1),
+            )
 
-        stdscr.hline(h - 2, 0, ord("-"), max(1, w - 1))
-        stdscr.addnstr(h - 1, 0, status, w - 1)
+        if h >= 2 and w > 1:
+            try:
+                stdscr.hline(h - 2, 0, ord("-"), max(1, w - 1))
+            except curses.error:
+                pass
+            safe_addnstr(stdscr, h - 1, 0, status, max(0, w - 1))
         stdscr.refresh()
 
-        ch = stdscr.getch()
+        try:
+            ch = stdscr.getch()
+        except curses.error:
+            continue
         if ch in (ord("q"), ord("Q")):
             break
+        elif ch == curses.KEY_RESIZE:
+            continue
         elif ch in (curses.KEY_UP, ord("k")):
             idx = max(0, idx - 1)
         elif ch in (curses.KEY_DOWN, ord("j")):
             idx = min(max(0, len(nets) - 1), idx + 1)
         elif ch in (ord("r"), ord("R")):
-            stdscr.addnstr(h - 1, 0, "Scanning...".ljust(w - 1), w - 1)
+            safe_addnstr(stdscr, max(0, h - 1), 0, "Scanning...".ljust(max(0, w - 1)), max(0, w - 1))
             stdscr.refresh()
-            nets = scan_networks(iface)
-            saved = read_saved_blocks()
-            status = f"{len(nets)} jaringan ditemukan."
+            try:
+                new_nets, scan_err = scan_networks(iface)
+                if new_nets or not scan_err:
+                    nets = new_nets
+                (global_lines, saved, opaque), _ = safe_read_config()
+                cur = current_ssid(iface)
+                ip = current_ip(iface)
+                last_status_ts = time.monotonic()
+                status = f"Scan error: {scan_err}" if scan_err else f"{len(nets)} jaringan ditemukan."
+            except Exception as exc:
+                status = f"Error scan: {exc}"
         elif ch in (curses.KEY_ENTER, 10, 13) and nets:
             n = nets[idx]
-            status = connect_flow(stdscr, iface, n["ssid"], n["sec"], saved, force_ask=False)
-            saved = read_saved_blocks()
+            status = connect_flow(stdscr, iface, n["ssid"], n["sec"], global_lines, saved, opaque, force_ask=False)
+            (global_lines, saved, opaque), _ = safe_read_config()
+            cur = current_ssid(iface)
+            ip = current_ip(iface)
+            last_status_ts = time.monotonic()
         elif ch in (ord("p"), ord("P")) and nets:
             n = nets[idx]
-            status = connect_flow(stdscr, iface, n["ssid"], n["sec"], saved, force_ask=True)
-            saved = read_saved_blocks()
+            status = connect_flow(stdscr, iface, n["ssid"], n["sec"], global_lines, saved, opaque, force_ask=True)
+            (global_lines, saved, opaque), _ = safe_read_config()
+            cur = current_ssid(iface)
+            ip = current_ip(iface)
+            last_status_ts = time.monotonic()
         elif ch in (ord("h"), ord("H")):
             ssid = prompt_line(stdscr, "Hidden SSID (ESC batal): ", masked=False)
             if ssid:
-                status = connect_flow(stdscr, iface, ssid, "WPA2/3", saved, force_ask=True)
-                saved = read_saved_blocks()
+                status = connect_flow(
+                    stdscr, iface, ssid, "WPA2/3", global_lines, saved, opaque, force_ask=True, hidden=True
+                )
+                (global_lines, saved, opaque), _ = safe_read_config()
+                cur = current_ssid(iface)
+                ip = current_ip(iface)
+                last_status_ts = time.monotonic()
         elif ch in (ord("x"), ord("X")) and nets:
             ssid = nets[idx]["ssid"]
             if ssid in saved:
-                del saved[ssid]
-                write_saved_blocks(saved, iface)
-                status = f"'{ssid}' dihapus dari daftar tersimpan."
+                try:
+                    with wifi_op_lock(timeout_sec=4.0):
+                        cur_gl, cur_saved, cur_opaque = read_wpa_config()
+                        if ssid in cur_saved:
+                            del cur_saved[ssid]
+                            write_saved_blocks(cur_gl, cur_saved, cur_opaque, iface)
+                            if wpa_ctrl_available(iface):
+                                wpa_cli(iface, "reconfigure", timeout=5)
+                        global_lines, saved, opaque = cur_gl, cur_saved, cur_opaque
+                    status = f"'{ssid}' dihapus dari daftar tersimpan."
+                except Exception as exc:
+                    status = f"Gagal menghapus '{ssid}': {exc}"
             else:
                 status = f"'{ssid}' belum tersimpan."
         elif ch in (ord("d"), ord("D")):
-            run([bin_path("rc-service", "/sbin/rc-service"), "wpa_supplicant", "stop"])
-            status = "wpa_supplicant dihentikan."
+            try:
+                if wpa_ctrl_available(iface):
+                    wpa_cli(iface, "disconnect", timeout=4)
+                    status = "Wi-Fi diputus (wpa_supplicant tetap siap)."
+                else:
+                    run([bin_path("rc-service", "/sbin/rc-service"), "wpa_supplicant", "stop"], timeout=15)
+                    status = "wpa_supplicant dihentikan."
+            except Exception as exc:
+                status = f"Error memutus Wi-Fi: {exc}"
+            cur = current_ssid(iface)
+            ip = current_ip(iface)
+            last_status_ts = time.monotonic()
 
 
 if __name__ == "__main__":
@@ -322,3 +740,6 @@ if __name__ == "__main__":
         curses.wrapper(main)
     except KeyboardInterrupt:
         pass
+    except Exception as exc:
+        print(f"wifi-tui error: {exc}", file=sys.stderr)
+        sys.exit(1)
