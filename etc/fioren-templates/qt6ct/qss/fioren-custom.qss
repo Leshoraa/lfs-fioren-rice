@@ -1,0 +1,7 @@
+/* Optional custom Qt6 stylesheet loaded by qt6ct (applies to pcmanfm-qt, kdialog, etc.).
+ * Edit this file or pick colors/icons interactively in qt6ct.
+ */
+QToolTip {
+    border: 1px solid palette(mid);
+    padding: 3px 6px;
+}

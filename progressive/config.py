@@ -251,7 +251,7 @@ keys = [
     ["MODKEY", "Return", "cameracenter", None],
     ["MODKEY", "t", "spawn", "underterm"],
     ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],
-    ["MODKEY", "e", "spawn", "fioren-fm"],
+    ["MODKEY", "e", "spawn", "sh -c 'if [ -x \"$HOME/.local/bin/pcmanfm-qt\" ]; then exec \"$HOME/.local/bin/pcmanfm-qt\"; fi; exec pcmanfm-qt'"],
     ["MODKEY", "b", "spawn", "sh -c 'if [ -x \"$HOME/.local/bin/firefox\" ]; then exec \"$HOME/.local/bin/firefox\"; fi; exec firefox'"],
     ["MODKEY", "c", "spawn", "sh -c 'if [ -x \"$HOME/.local/bin/codium\" ]; then exec \"$HOME/.local/bin/codium\"; fi; f=\"\"; [ -e /proc/self/ns/user ] || f=\"--no-sandbox\"; exec codium --ozone-platform-hint=auto $f'"],
     ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],

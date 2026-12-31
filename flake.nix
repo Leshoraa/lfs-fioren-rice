@@ -1,5 +1,5 @@
 {
-  description = "lfs-fioren-rice Wayland desktop stack (progressive, underterm, fioren-bar, fioren-fm, fioren-rec)";
+  description = "lfs-fioren-rice Wayland desktop stack (progressive, underterm, fioren-bar, pcmanfm-qt, fioren-rec)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -157,42 +157,35 @@
         '';
       };
 
-      fioren-fm = pkgs.stdenv.mkDerivation {
-        pname = "fioren-fm";
-        version = "1.0";
-        src = ./fioren-fm;
-
-        nativeBuildInputs = [
-          pkgs.pkg-config
-          pkgs.wayland-scanner
-          pkgs.makeWrapper
-        ];
-
-        buildInputs = [
-          pkgs.wayland
-          pkgs.wayland-protocols
-          pkgs.cairo
-          pkgs.pango
-          pkgs.glib
-          pkgs.libxkbcommon
-          pkgs.zlib
-          pkgs.libpng
-          pkgs.libjpeg
-        ];
-
-        buildPhase = ''
-          runHook preBuild
-          make clean
-          make CC="$CC"
-          runHook postBuild
+      pcmanfm-qt = pkgs.symlinkJoin {
+        name = "pcmanfm-qt-wrapped";
+        paths = [ pkgs.lxqt.pcmanfm-qt pkgs.qt6Packages.qt6ct pkgs.papirus-icon-theme ];
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        postBuild = ''
+          for b in pcmanfm-qt qt6ct; do
+            if [ -e "$out/bin/$b" ]; then
+              wrapProgram "$out/bin/$b" \
+                --set-default QT_QPA_PLATFORM wayland \
+                --set-default QT_QPA_PLATFORMTHEME qt6ct \
+                --prefix QT_PLUGIN_PATH : "${pkgs.qt6Packages.qt6ct}/lib/qt-6/plugins" \
+                --prefix XDG_DATA_DIRS : "${pkgs.papirus-icon-theme}/share"
+            fi
+          done
         '';
+      };
 
-        installPhase = ''
-          runHook preInstall
-          install -Dm 755 fioren-fm "$out/bin/fioren-fm"
-          wrapProgram "$out/bin/fioren-fm" \
-            --set-default XKB_CONFIG_ROOT "${pkgs.xkeyboard_config}/share/X11/xkb"
-          runHook postInstall
+      kdialog = pkgs.symlinkJoin {
+        name = "kdialog-wrapped";
+        paths = [ pkgs.kdePackages.kdialog ];
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        postBuild = ''
+          if [ -e "$out/bin/kdialog" ]; then
+            wrapProgram "$out/bin/kdialog" \
+              --set-default QT_QPA_PLATFORM wayland \
+              --set-default QT_QPA_PLATFORMTHEME qt6ct \
+              --prefix QT_PLUGIN_PATH : "${pkgs.qt6Packages.qt6ct}/lib/qt-6/plugins" \
+              --prefix XDG_DATA_DIRS : "${pkgs.papirus-icon-theme}/share"
+          fi
         '';
       };
 
@@ -233,7 +226,8 @@
           progressive
           underterm
           fioren-bar
-          fioren-fm
+          pcmanfm-qt
+          kdialog
           fioren-rec
           pkgs.seatd
           pkgs.dbus
@@ -254,7 +248,7 @@
     in
     {
       packages.${system} = {
-        inherit progressive underterm fioren-bar fioren-fm fioren-rec fioren-desktop;
+        inherit progressive underterm fioren-bar pcmanfm-qt kdialog fioren-rec fioren-desktop;
         default = fioren-desktop;
       };
     };

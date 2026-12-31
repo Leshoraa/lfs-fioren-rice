@@ -1443,7 +1443,12 @@ static void open_in_fm(void) {
     snprintf(dir, sizeof(dir), "%s", g_cur_path);
     char *sl = strrchr(dir, '/');
     if (sl) { if (sl == dir) dir[1] = 0; else *sl = 0; }
-    char *av[] = { "fioren-fm", dir, NULL };
+    char local_fm[512] = "";
+    const char *home = getenv("HOME");
+    if (home && home[0])
+        snprintf(local_fm, sizeof(local_fm), "%s/.local/bin/pcmanfm-qt", home);
+    char *fm = (local_fm[0] && access(local_fm, X_OK) == 0) ? local_fm : "pcmanfm-qt";
+    char *av[] = { fm, dir, NULL };
     spawn_detached(av);
 }
 

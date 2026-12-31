@@ -215,13 +215,23 @@ decode_file_uri() {
     printf '%s\n' "$raw"
 }
 
+open_fm() {
+    target_dir="$1"
+    if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/pcmanfm-qt" ]; then
+        launch_detached "$HOME/.local/bin/pcmanfm-qt" "$target_dir"
+        exit 0
+    fi
+    if command -v pcmanfm-qt >/dev/null 2>&1; then
+        launch_detached pcmanfm-qt "$target_dir"
+        exit 0
+    fi
+    return 1
+}
+
 open_local() {
     p="$1"
     if [ -d "$p" ]; then
-        if command -v fioren-fm >/dev/null 2>&1; then
-            launch_detached fioren-fm "$p"
-            exit 0
-        fi
+        open_fm "$p" || true
     fi
 
     lower="$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')"
@@ -241,10 +251,7 @@ open_local() {
         launch_detached gio open "$p"
         exit 0
     fi
-    if command -v fioren-fm >/dev/null 2>&1; then
-        launch_detached fioren-fm "$(dirname "$p")"
-        exit 0
-    fi
+    open_fm "$(dirname "$p")" || true
     echo "xdg-open: no handler for $p" >&2
     exit 3
 }

@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Files
-GenericName=File Manager
-Comment=Lightweight native Wayland file manager
-Exec=fioren-fm %U
-MimeType=inode/directory;
-Terminal=false
-Categories=System;FileManager;Utility;

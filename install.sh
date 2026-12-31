@@ -205,7 +205,6 @@ WORK_IN_TARGET="${WORK_ROOT#"$TARGET"}"
 PG_WORK="$WORK_ROOT/progressive-build"
 UT_WORK="$WORK_ROOT/underterm-build"
 BAR_WORK="$WORK_ROOT/fioren-bar-build"
-FM_WORK="$WORK_ROOT/fioren-fm-build"
 VIEW_WORK="$WORK_ROOT/fioren-view-build"
 PORTAL_WORK="$WORK_ROOT/fioren-portal-build"
 REC_WORK="$WORK_ROOT/fioren-rec-build"
@@ -274,19 +273,20 @@ fi
 echo "[2/8] Installing /etc configs & /usr/local helpers"
 install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d" "$TARGET/etc/modprobe.d" \
     "$TARGET/etc/udev/rules.d" "$TARGET/etc/fioren-bar" "$TARGET/etc/progressive" \
-    "$TARGET/etc/underterm" "$TARGET/etc/fioren-fm" "$TARGET/etc/gtk-3.0" "$TARGET/etc/gtk-4.0" \
-    "$TARGET/etc/fonts" "$TARGET/etc/fioren-templates" "$TARGET/etc/fioren-templates/fastfetch" "$TARGET/etc/sysctl.d" \
+    "$TARGET/etc/underterm" "$TARGET/etc/gtk-3.0" "$TARGET/etc/gtk-4.0" \
+    "$TARGET/etc/fonts" "$TARGET/etc/fioren-templates" "$TARGET/etc/fioren-templates/fastfetch" \
+    "$TARGET/etc/fioren-templates/qt6ct/colors" "$TARGET/etc/fioren-templates/qt6ct/qss" \
+    "$TARGET/etc/fioren-templates/pcmanfm-qt/default" "$TARGET/etc/sysctl.d" \
     "$TARGET/etc/wireplumber/wireplumber.conf.d" \
     "$TARGET/etc/pipewire/pipewire.conf.d" \
     "$TARGET/etc/pipewire/client.conf.d" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" "$TARGET/usr/local/libexec" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-fm" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-wifictl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/etc/init.d"
+    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-wifictl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/etc/init.d"
 
 install -m 644 "$REPO/etc/asound.conf"                  "$TARGET/etc/asound.conf"
 install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local.conf"
 install -m 644 "$REPO/etc/fioren-bar/config.conf"       "$TARGET/etc/fioren-bar/config.conf"
-install -m 644 "$REPO/etc/fioren-fm/config.conf"        "$TARGET/etc/fioren-fm/config.conf"
 install -m 644 "$REPO/etc/gtk-3.0/settings.ini"         "$TARGET/etc/gtk-3.0/settings.ini"
 install -m 644 "$REPO/etc/gtk-4.0/settings.ini"         "$TARGET/etc/gtk-4.0/settings.ini"
 install -m 644 "$REPO/etc/underterm/config"             "$TARGET/etc/underterm/config"
@@ -303,6 +303,10 @@ install -m 644 "$REPO/etc/fioren-templates/btop.conf"             "$TARGET/etc/f
 install -m 644 "$REPO/etc/fioren-templates/fastfetch/config.jsonc" "$TARGET/etc/fioren-templates/fastfetch/config.jsonc"
 install -m 644 "$REPO/etc/fioren-templates/zshrc"                 "$TARGET/etc/fioren-templates/zshrc"
 install -m 644 "$REPO/etc/fioren-templates/vscodium-settings.json" "$TARGET/etc/fioren-templates/vscodium-settings.json"
+install -m 644 "$REPO/etc/fioren-templates/qt6ct/qt6ct.conf"        "$TARGET/etc/fioren-templates/qt6ct/qt6ct.conf"
+install -m 644 "$REPO/etc/fioren-templates/qt6ct/colors/fioren.conf" "$TARGET/etc/fioren-templates/qt6ct/colors/fioren.conf"
+install -m 644 "$REPO/etc/fioren-templates/qt6ct/qss/fioren-custom.qss" "$TARGET/etc/fioren-templates/qt6ct/qss/fioren-custom.qss"
+install -m 644 "$REPO/etc/fioren-templates/pcmanfm-qt/default/settings.conf" "$TARGET/etc/fioren-templates/pcmanfm-qt/default/settings.conf"
 install -m 644 "$REPO/etc/nix/nix.conf"                 "$TARGET/etc/nix/nix.conf"
 install -m 755 "$REPO/etc/local.d/vivobook-sysfs.start" "$TARGET/etc/local.d/vivobook-sysfs.start"
 install -m 644 "$REPO/etc/modprobe.d/asus-wmi.conf"     "$TARGET/etc/modprobe.d/asus-wmi.conf"
@@ -372,7 +376,6 @@ install -m 755 "$REPO/install-nix-apps.sh"   "$TARGET/usr/local/bin/fioren-nix-a
 install -m 755 "$REPO/bin/wifi-tui"          "$TARGET/usr/local/sbin/wifi-tui"
 install -m 755 "$REPO/bin/fioren-suspend"    "$TARGET/usr/local/sbin/fioren-suspend"
 install -m 644 "$REPO/share/applications/wifi-tui.desktop" "$TARGET/usr/share/applications/wifi-tui.desktop"
-install -m 644 "$REPO/share/applications/fioren-fm.desktop" "$TARGET/usr/share/applications/fioren-fm.desktop"
 install -m 644 "$REPO/share/applications/fioren-view.desktop" "$TARGET/usr/share/applications/fioren-view.desktop"
 
 echo "[2b/8] Building & installing fioren-hwctl, fioren-numpad, fioren-volume & fioren-brightness (pure C)"
@@ -516,10 +519,9 @@ if [ "$VIA_NIX" -eq 1 ]; then
     mkdir -p "$FLAKE_WORK"
     cp -a "$REPO/flake.nix" "$FLAKE_WORK/"
     [ -f "$REPO/flake.lock" ] && cp -a "$REPO/flake.lock" "$FLAKE_WORK/"
-    cp -a "$REPO/fioren-bar" "$REPO/fioren-fm" "$REPO/fioren-rec" "$REPO/progressive" "$FLAKE_WORK/"
+    cp -a "$REPO/fioren-bar" "$REPO/fioren-rec" "$REPO/progressive" "$FLAKE_WORK/"
     # Strip any local pre-built binaries or generated files before feeding Nix.
     rm -rf "$FLAKE_WORK/fioren-bar/gen" "$FLAKE_WORK/fioren-bar/fioren-bar" \
-           "$FLAKE_WORK/fioren-fm/gen" "$FLAKE_WORK/fioren-fm/fioren-fm" \
            "$FLAKE_WORK/fioren-rec/gen" "$FLAKE_WORK/fioren-rec/fioren-rec" \
            "$FLAKE_WORK/progressive/__pycache__"
     chmod -R a+rX "$FLAKE_WORK"
@@ -626,20 +628,6 @@ else
     strip --strip-unneeded /usr/bin/fioren-bar 2>/dev/null || true
     ' _ "$WORK_IN_TARGET/fioren-bar-build"
     verify_ldd BAR /usr/bin/fioren-bar
-
-    echo "[6d/8] Building & installing fioren-fm"
-    rm -rf "$FM_WORK"
-    mkdir -m 0700 -p "$FM_WORK"
-    cp -a "$REPO/fioren-fm"/{fioren-fm.c,config.h,fs_ops.h,zip_ops.h,img_ops.h,render.h,stb_image.h,Makefile} "$FM_WORK/"
-    cp -a "$REPO/fioren-fm"/{fioren-fm.c,config.h,fs_ops.h,zip_ops.h,img_ops.h,render.h,stb_image.h,Makefile} "$TARGET/usr/src/fioren-fm/"
-    run_in_target /bin/bash -c '
-    set -euo pipefail
-    cd "$1"
-    make clean && make
-    install -m 755 fioren-fm /usr/bin/fioren-fm
-    strip --strip-unneeded /usr/bin/fioren-fm 2>/dev/null || true
-    ' _ "$WORK_IN_TARGET/fioren-fm-build"
-    verify_ldd FM /usr/bin/fioren-fm
 
     if [ "$SKIP_REC" -eq 0 ]; then
         echo "[6e/8] Building & installing fioren-rec"

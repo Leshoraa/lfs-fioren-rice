@@ -82,7 +82,7 @@ anchor = '    ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],\n'
 if anchor in s:
     ins_at = anchor
     for key, line in [
-        ('["MODKEY", "e", "spawn", "fioren-fm"]', '    ["MODKEY", "e", "spawn", "fioren-fm"],\n'),
+        ('["MODKEY", "e", "spawn",', '    ["MODKEY", "e", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/pcmanfm-qt\\" ]; then exec \\"$HOME/.local/bin/pcmanfm-qt\\"; fi; exec pcmanfm-qt\'"],\n'),
         ('    ["MODKEY", "b", "spawn",', '    ["MODKEY", "b", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/firefox\\" ]; then exec \\"$HOME/.local/bin/firefox\\"; fi; exec firefox\'"],\n'),
         ('["MODKEY", "c", "spawn",', '    ["MODKEY", "c", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/codium\\" ]; then exec \\"$HOME/.local/bin/codium\\"; fi; f=\\"\\"; [ -e /proc/self/ns/user ] || f=\\"--no-sandbox\\"; exec codium --ozone-platform-hint=auto $f\'"],\n'),
         ('["MODKEY|ALT", "c", "orbitcenter", None]', '    ["MODKEY|ALT", "c", "orbitcenter", None],\n'),

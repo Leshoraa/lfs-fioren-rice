@@ -4178,7 +4178,7 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["MODKEY", "Return", "cameracenter", None],\n'
             '    ["MODKEY", "t", "spawn", "underterm"],\n'
             '    ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],\n'
-            '    ["MODKEY", "e", "spawn", "fioren-fm"],\n'
+            '    ["MODKEY", "e", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/pcmanfm-qt\\" ]; then exec \\"$HOME/.local/bin/pcmanfm-qt\\"; fi; exec pcmanfm-qt\'"],\n'
             '    ["MODKEY", "b", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/firefox\\" ]; then exec \\"$HOME/.local/bin/firefox\\"; fi; exec firefox\'"],\n'
             '    ["MODKEY", "c", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/codium\\" ]; then exec \\"$HOME/.local/bin/codium\\"; fi; f=\\"\\"; [ -e /proc/self/ns/user ] || f=\\"--no-sandbox\\"; exec codium --ozone-platform-hint=auto $f\'"],\n'
             '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'

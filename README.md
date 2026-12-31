@@ -1,6 +1,6 @@
 # lfs-fioren-rice
 
-System-wide Wayland desktop stack for **Linux From Scratch 13.0 (OpenRC)** running **Progressive** (no XWayland), **underterm**, **fioren-bar**, **fioren-fm**, **fioren-view**, **fioren-lock**, and **fioren-rec**. Works both natively on LFS+BLFS and out of the box on a fresh **pure LFS** (or any other x86_64 Linux device) via automatic `flake.nix` fallback.
+System-wide Wayland desktop stack for **Linux From Scratch 13.0 (OpenRC)** running **Progressive** (no XWayland), **underterm**, **fioren-bar**, **PCManFM-Qt** (`qt6ct` + `Papirus-Dark`), **fioren-view**, **fioren-lock**, and **fioren-rec**. Works both natively on LFS+BLFS and out of the box on a fresh **pure LFS** (or any other x86_64 Linux device) via automatic `flake.nix` fallback.
 
 ![fioren-bar showcase collage](assets/00-collage.png)
 
@@ -11,10 +11,10 @@ System-wide Wayland desktop stack for **Linux From Scratch 13.0 (OpenRC)** runni
 | `progressive` | `progressive/` | Patched `nszmak35/progressive` (`85ff702`): no XWayland, live PIPC/1 palette updates, sharp corners (`scenefx_corner_radius = 0`), native `scale = 1.0`, smart camera focus (flies directly to newly opened windows from fullscreen / `Shift+F` fill / fit view instead of staying on the orbit center; keeps camera still when zoomed out, panned away, or in overview), signal-unmasked child spawns, lockscreen input/grab isolation, and layer-shell keyboard focus fixes |
 | `underterm` | built via `install.sh` / `flake.nix` | Wayland-only `tarilka0gg/underterm` (`5e32030`) with live `$UNDERTERM_COLORS` `inotify` reload and 1.2× crisp sizing |
 | `fioren-bar` | `fioren-bar/` | Pure C top bar + C2 morph launcher (`Super+D`), wallpaper carousel (`Super+Alt+W`), clipboard gallery (`Super+V`), Control Center (`Super+N`: single slider card, music player in notifications column, 2-line wrap + smooth expandable chevron, hidden scrollbar), power menu (`Alt+P`: `Poweroff` / `Reboot` / `Suspend` default / `Lock` / `Logout`), critically damped spring OSD/notifications (`notify.h`, seamless toast↔panel morph, exit ghost fade, `SIGRTMIN+6` instant backlight wake), 60 FPS double-buffered SHM + SIMD panel cache, exact ALC294 `Master`+`PCM` volume curve, live recording timer, dynamic palette extraction (`palette.h`) with live VSCodium sync, and automatic Wayland + sandbox handling for Electron/Chromium apps |
-| `fioren-fm` | `fioren-fm/` | Native C Wayland file manager with row-aware keyboard nav, `ui_scale` scaling, icon/thumb/detail/compact views, ZIP/TAR ops, image compression, drag-and-drop, and direct `fioren-view` launch for images/videos |
+| `pcmanfm-qt` + `qt6ct` | installed via `install-nix-apps.sh` / `flake.nix` | Lightweight Qt6 file manager (Wayland-native) paired with `qt6ct` (`~/.config/qt6ct/colors/fioren.conf`, live-synced from wallpaper by `fioren-bar`, plus optional QSS stylesheet) and `Papirus-Dark` icon theme (customizable in `qt6ct` or PCManFM-Qt preferences) |
 | `fioren-view` | `fioren-view/` | Pure C Wayland image & video viewer (`libpng16`/`libjpeg`/`libwebp`/`stb_image` lossless decode + `ffmpeg`/`ffprobe` BT.709/BT.601 fixed-point YUV420P video pipe + PipeWire audio, diamond timeline/volume sliders, frame step, speed control, Properties/Media Info drawer) |
 | `fioren-lock` | `fioren-lock/` | Pure C Wayland Horizon session lockscreen (`ext-session-lock-v1` + `zwlr_output_power_manager_v1` idle/suspend DPMS + `cairo`/`pangocairo` + fail-closed `flock`-serialized setuid-root `fioren-lock-auth`), pre-baked backdrop/text layer caches, Liberation Sans Bold clock, `fioren-bar`-matched pills (`y=4..33`, `color1 * 0.32` border), Wi-Fi SSID status pill, ink-centered icons, ketupat diamond bullets, damped shake error, and `Super+N` / hover top-capsule morphing music controller (with Pango ellipsis) |
-| `fioren-portal` | `fioren-portal/` | Lightweight native C `org.freedesktop.portal.Desktop` (`OpenURI` v4 + `FileChooser` v3) paired with `/usr/local/bin/xdg-open` so OAuth/Google logins and file pickers open the Wayland browser and `fioren-fm` seamlessly |
+| `fioren-portal` | `fioren-portal/` | Lightweight native C `org.freedesktop.portal.Desktop` (`OpenURI` v4 + `FileChooser` v3) paired with `/usr/local/bin/xdg-open`, `pcmanfm-qt` (directories), and `kdialog` (`zenity` fallback) so OAuth/Google logins and file pickers follow your Qt6 theme cleanly |
 | `fioren-rec` | `fioren-rec/` | Native C Wayland screen recorder wrapper (`Super+R`): supports `gpu-screen-recorder` KMS/DRM direct scanout (`60.00 FPS` locked, GPU-only AMD VCN H.264, `-fallback-cpu-encoding no`), `wf-recorder` VA-API, and `wlr-screencopy-v1` + `libx264` SHM |
 | `fioren-hwctl` / `fioren-numpad` | `fioren-hwctl/` | Zero-dep pure-C ASUS Vivobook hardware CLI (`kbd`, `touch`, `numpad`), zero-fork native `fioren-volume` (`alsa-lib` exact `Master`+`PCM` stepping) and `fioren-brightness` (direct sysfs + `SIGRTMIN+6` bar wake), plus `poll()`-driven NumberPad 2.0 daemon (`hidraw` `HIDIOCSFEATURE` primary, `i2c-dev` fallback, `/dev/uinput` virtual keyboard) |
 | `fioren-wifictl` | `fioren-wifictl/` | On-demand pure-C Wi-Fi helper (`0 B` idle RAM) speaking directly to `/run/wpa_supplicant/<iface>` with `flock` serialization, caller-pipe cancellation, canonical public CA cert validation, RFC 1320 MD4 NT-hash for 802.1X/`eduroam` MSCHAPv2, bounded HTTP/1.0 no-redirect captive portal probe + Option 114, `dhcpcd` renew, `rfkill`, static IP/DNS, and `sysfs`+`pci.ids` adapter detection |
@@ -39,7 +39,7 @@ What happens automatically:
 1. Detects that BLFS Wayland/graphics libraries are not installed in `/usr`.
 2. Installs `/etc` configs, `/etc/asound.conf`, `/etc/fonts/local.conf`, helpers, fonts, and wallpapers.
 3. Builds & installs OpenDoas (`--with-doas`) and single-user Nix 2.36.1.
-4. Installs the complete `flake.nix` desktop bundle (`progressive` wrapped with Nix Mesa DRI/GBM/EGL + XKB keymaps, `underterm`, `fioren-bar`, `fioren-fm`, `fioren-rec`, `seatd`, `dbus`, `pipewire`, `wireplumber`, `playerctl`, `cava`, `libnotify`, `grim`, `slurp`, `wl-clipboard`, `starship`, JetBrainsMono Nerd Font, Noto Fonts).
+4. Installs the complete `flake.nix` desktop bundle (`progressive` wrapped with Nix Mesa DRI/GBM/EGL + XKB keymaps, `underterm`, `fioren-bar`, `pcmanfm-qt`, `qt6ct`, `papirus-icon-theme`, `kdialog`, `fioren-rec`, `seatd`, `dbus`, `pipewire`, `wireplumber`, `playerctl`, `cava`, `libnotify`, `grim`, `slurp`, `wl-clipboard`, `starship`, JetBrainsMono Nerd Font, Noto Fonts).
 5. Creates & enables the OpenRC `seatd` and `local` services and adds your user to `video`, `audio`, `input`, and `wheel`.
 6. Installs desktop apps (`firefox`, `vscodium`, `antigravity-ide`, `btop`, `git`, `gh`) and default app configs (`--with-apps`).
 
@@ -53,7 +53,7 @@ Run the exact same command inside LFS:
 doas ./install.sh --with-doas --with-nix --with-apps
 ```
 
-When BLFS dev libraries (`wlroots-0.20`, `scenefx-0.5`, `cairo`, `pango`, `alsa-lib`, `libdrm`, `libinput`, `xkbcommon`, etc.) are present in `/usr`, `install.sh` automatically compiles `progressive`, `underterm`, `fioren-bar`, `fioren-fm`, and `fioren-rec` natively into `/usr/bin/`.
+When BLFS dev libraries (`wlroots-0.20`, `scenefx-0.5`, `cairo`, `pango`, `alsa-lib`, `libdrm`, `libinput`, `xkbcommon`, etc.) are present in `/usr`, `install.sh` automatically compiles `progressive`, `underterm`, `fioren-bar`, and `fioren-rec` natively into `/usr/bin/`.
 
 ### 3. Installing from Another Host OS (`--host`)
 
@@ -96,7 +96,7 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 | Compositor, animations, blur, borders, keybinds (`progressive`) | `/etc/progressive/config.py` | `~/.config/progressive/config.py` — hot-reloads live via `inotify` |
 | Screen recorder (`fioren-rec`) | `Super+R` binding in `/etc/progressive/config.py` | CLI flags: `fioren-rec toggle [--fps 60] [--crf 18] [--no-audio] [-o file.mp4]`; saves to `~/Videos/Recordings/` |
 | Screenshots (`fioren-shot`) | `/usr/local/bin/fioren-shot` | Bindings in `/etc/progressive/config.py`; saves to `~/Pictures/Screenshots/` |
-| File manager (`fioren-fm`) | `/etc/fioren-fm/config.conf` | `~/.config/fioren-fm/config.conf` — hot-reloads every 500 ms |
+| File manager & Qt6 theme (`pcmanfm-qt`, `qt6ct`) | `~/.config/pcmanfm-qt/default/settings.conf`, `~/.config/qt6ct/qt6ct.conf` | Templates in `/etc/fioren-templates/{pcmanfm-qt,qt6ct}/`; colors live-sync to `~/.config/qt6ct/colors/fioren.conf` (edit colors, QSS `~/.config/qt6ct/qss/fioren-custom.qss`, or icon theme in `qt6ct`) |
 | Terminal (`underterm`) | `/etc/underterm/config` | Live palette exported to `/tmp/fioren-theme/colors` (`$UNDERTERM_COLORS`) |
 | Shell prompt (`starship`) | `/etc/starship.toml` | Loaded via `/etc/profile.d/starship.sh` |
 | GTK3/GTK4 & GSettings (dark theme, file dialogs, DPI/cursor for GUI apps) | `/etc/gtk-{3,4}.0/settings.ini` | `~/.config/gtk-{3,4}.0/settings.ini`, `~/.config/glib-2.0/settings/keyfile` (read by Firefox, Electron/VSCodium, and other GTK apps; native desktop components do not use GTK; zero daemon) |
@@ -111,7 +111,7 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 | Binding | Action |
 |---|---|
 | `Super+T` | Open `underterm` |
-| `Super+E` | Open `fioren-fm` |
+| `Super+E` | Open `pcmanfm-qt` |
 | `Super+B` | Open default browser (`firefox`) |
 | `Super+C` | Open VSCodium (`codium`, auto Wayland + sandbox fallback) |
 | `Super+D` | Toggle C2 launcher (`Apps` / `Run` / `Walls` / `Clip`) |
@@ -159,7 +159,7 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 
 ## Credits
 
-- **Fioren (`Leshoraa`)** — `lfs-fioren-rice`, `fioren-bar`, `fioren-fm`, `fioren-view`, `fioren-lock`, `fioren-rec`, `progressive` patcher, and LFS installer.
+- **Fioren (`Leshoraa`)** — `lfs-fioren-rice`, `fioren-bar`, `fioren-view`, `fioren-lock`, `fioren-portal`, `fioren-rec`, `progressive` patcher, and LFS installer.
 - **nszmak35** — [`progressive`](https://github.com/nszmak35/progressive) (`85ff702`).
 - **tarilka0gg** — [`underterm`](https://github.com/tarilka0gg/underterm) (`5e32030`).
 - **Drew DeVault / wayland-protocols** — Wayland protocol XML specs.

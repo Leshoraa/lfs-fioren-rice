@@ -347,7 +347,7 @@ clean_user_cache() {
                 if [ -d "$FK_HOME/.cache/nix" ] && [ ! -L "$FK_HOME/.cache/nix" ]; then
                     find -P "$FK_HOME/.cache/nix" -xdev -type f -mtime +"$FK_CACHE_DAYS" -delete 2>/dev/null || true
                 fi
-                for td in "$FK_HOME/.cache/thumbnails" "$FK_HOME/.cache/fioren-fm"; do
+                for td in "$FK_HOME/.cache/thumbnails" "$FK_HOME/.cache/pcmanfm-qt"; do
                     [ -d "$td" ] && [ ! -L "$td" ] && \
                         find -P "$td" -xdev -type f -mtime +"$FK_THUMB_DAYS" -delete 2>/dev/null || true
                 done

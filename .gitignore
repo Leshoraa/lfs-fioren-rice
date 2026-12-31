@@ -2,8 +2,6 @@ __pycache__/
 *.pyc
 fioren-bar/gen/
 fioren-bar/fioren-bar
-fioren-fm/gen/
-fioren-fm/fioren-fm
 fioren-view/gen/
 fioren-view/fioren-view
 fioren-rec/gen/

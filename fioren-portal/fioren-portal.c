@@ -2,10 +2,13 @@
  * fioren-portal — Ultra-lightweight on-demand XDG Desktop Portal
  * (FileChooser + OpenURI).
  * D-Bus activated for org.freedesktop.portal.Desktop, delegates file dialogs
- * to fioren-fm picker mode, opens HTTP/HTTPS URLs and custom OAuth schemes
- * cleanly under Wayland, and auto-exits after 60s idle (0 RAM when unused).
+ * to kdialog (Qt6, honoring qt6ct) with zenity fallback, opens directories in
+ * pcmanfm-qt, opens HTTP/HTTPS URLs and custom OAuth schemes cleanly under
+ * Wayland, and auto-exits after 60s idle (0 RAM when unused).
  */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
 #include <glib-unix.h>
@@ -91,12 +94,17 @@ static const char *REQ_XML =
 typedef struct {
     char *handle_path;
     char *sender;
-    char *out_file;
+    GIOChannel *stdout_ch;
+    GString *out_buf;
+    guint stdout_watch;
     guint reg_id;
     guint watch_id;
     guint idle_id;
     guint32 idle_code;
     GPid pid;
+    int exit_status;
+    bool child_done;
+    bool stdout_done;
     bool finished;
     bool closed;
 } PortalReq;
@@ -217,9 +225,17 @@ static void req_free(PortalReq *r) {
         g_dbus_connection_unregister_object(g_conn, r->reg_id);
     }
     r->reg_id = 0;
-    if (r->out_file) {
-        unlink(r->out_file);
-        g_free(r->out_file);
+    if (r->stdout_watch) {
+        g_source_remove(r->stdout_watch);
+        r->stdout_watch = 0;
+    }
+    if (r->stdout_ch) {
+        g_io_channel_unref(r->stdout_ch);
+        r->stdout_ch = NULL;
+    }
+    if (r->out_buf) {
+        g_string_free(r->out_buf, TRUE);
+        r->out_buf = NULL;
     }
     g_free(r->handle_path);
     g_free(r->sender);
@@ -274,29 +290,26 @@ static const GDBusInterfaceVTable g_req_vtable = {
     .method_call = on_req_method,
 };
 
-static void on_child_exit(GPid pid, gint status, gpointer user_data) {
-    PortalReq *r = user_data;
-    r->watch_id = 0;
-    g_spawn_close_pid(pid);
-    r->pid = 0;
+static void maybe_finish_picker(PortalReq *r) {
+    if (!r->child_done || !r->stdout_done || r->finished) return;
     r->finished = true;
 
     GPtrArray *uris = g_ptr_array_new_with_free_func(g_free);
     guint32 code = 1;
-    if (!r->closed && g_spawn_check_wait_status(status, NULL) && r->out_file) {
-        char *content = NULL;
-        gsize len = 0;
-        if (g_file_get_contents(r->out_file, &content, &len, NULL) && content) {
-            char **lines = g_strsplit(content, "\n", -1);
-            for (int i = 0; lines && lines[i]; i++) {
-                if (!lines[i][0]) continue;
-                char *uri = g_filename_to_uri(lines[i], NULL, NULL);
-                if (uri) g_ptr_array_add(uris, uri);
-            }
-            g_strfreev(lines);
-            g_free(content);
-            if (uris->len > 0) code = 0;
+    if (!r->closed && g_spawn_check_wait_status(r->exit_status, NULL) &&
+        r->out_buf && r->out_buf->len > 0) {
+        char **lines = g_strsplit(r->out_buf->str, "\n", -1);
+        for (int i = 0; lines && lines[i]; i++) {
+            char *line = lines[i];
+            gsize ln = strlen(line);
+            while (ln > 0 && (line[ln - 1] == '\r' || line[ln - 1] == '\n'))
+                line[--ln] = '\0';
+            if (!line[0]) continue;
+            char *uri = g_filename_to_uri(line, NULL, NULL);
+            if (uri) g_ptr_array_add(uris, uri);
         }
+        g_strfreev(lines);
+        if (uris->len > 0) code = 0;
     }
 
     emit_response(r, code, (char **)uris->pdata, uris->len);
@@ -304,6 +317,39 @@ static void on_child_exit(GPid pid, gint status, gpointer user_data) {
     req_free(r);
     if (g_active_reqs > 0) g_active_reqs--;
     schedule_idle_exit();
+}
+
+static gboolean on_picker_stdout(GIOChannel *ch, GIOCondition cond, gpointer user_data) {
+    PortalReq *r = user_data;
+    char chunk[4096];
+    gsize nread = 0;
+    for (;;) {
+        GError *err = NULL;
+        GIOStatus st = g_io_channel_read_chars(ch, chunk, sizeof(chunk), &nread, &err);
+        g_clear_error(&err);
+        if (nread > 0 && r->out_buf && r->out_buf->len < 4 * 1024 * 1024)
+            g_string_append_len(r->out_buf, chunk, (gssize)nread);
+        if (st == G_IO_STATUS_NORMAL) continue;
+        if (st == G_IO_STATUS_AGAIN && !(cond & (G_IO_HUP | G_IO_ERR | G_IO_NVAL)))
+            return G_SOURCE_CONTINUE;
+        break;
+    }
+    r->stdout_watch = 0;
+    g_io_channel_unref(r->stdout_ch);
+    r->stdout_ch = NULL;
+    r->stdout_done = true;
+    maybe_finish_picker(r);
+    return G_SOURCE_REMOVE;
+}
+
+static void on_child_exit(GPid pid, gint status, gpointer user_data) {
+    PortalReq *r = user_data;
+    r->watch_id = 0;
+    g_spawn_close_pid(pid);
+    r->pid = 0;
+    r->exit_status = status;
+    r->child_done = true;
+    maybe_finish_picker(r);
 }
 
 static gboolean emit_deferred_response_idle(gpointer user_data) {
@@ -339,10 +385,23 @@ static char *find_binary_with_fallbacks(const char *name, const char *const *ext
     return NULL;
 }
 
-static char *find_fioren_fm(void) {
-    static const char *const cands[] = { "/usr/bin/fioren-fm", "/usr/local/bin/fioren-fm", NULL };
-    char *p = find_binary_with_fallbacks("fioren-fm", cands);
-    return p ? p : g_strdup("fioren-fm");
+static char *find_pcmanfm_qt(void) {
+    static const char *const cands[] = { "/usr/bin/pcmanfm-qt", "/usr/local/bin/pcmanfm-qt", NULL };
+    char *p = find_binary_with_fallbacks("pcmanfm-qt", cands);
+    return p ? p : g_strdup("pcmanfm-qt");
+}
+
+static char *find_file_picker(bool *out_is_kdialog) {
+    static const char *const kd_cands[] = { "/usr/bin/kdialog", "/usr/local/bin/kdialog", NULL };
+    char *kd = find_binary_with_fallbacks("kdialog", kd_cands);
+    if (kd) {
+        *out_is_kdialog = true;
+        return kd;
+    }
+    static const char *const zn_cands[] = { "/usr/bin/zenity", "/usr/local/bin/zenity", NULL };
+    char *zn = find_binary_with_fallbacks("zenity", zn_cands);
+    *out_is_kdialog = false;
+    return zn;
 }
 
 static char *find_fioren_view(void) {
@@ -464,7 +523,7 @@ static bool open_local_path(const char *path, bool force_dir) {
 
     if (force_dir) {
         char *dir = S_ISDIR(st.st_mode) ? g_strdup(path) : g_path_get_dirname(path);
-        char *fm = find_fioren_fm();
+        char *fm = find_pcmanfm_qt();
         char *argv[] = { fm, dir, NULL };
         bool ok = spawn_detached_argv(argv);
         g_free(fm);
@@ -472,7 +531,7 @@ static bool open_local_path(const char *path, bool force_dir) {
         return ok;
     }
     if (S_ISDIR(st.st_mode)) {
-        char *fm = find_fioren_fm();
+        char *fm = find_pcmanfm_qt();
         char *argv[] = { fm, (char *)path, NULL };
         bool ok = spawn_detached_argv(argv);
         g_free(fm);
@@ -730,27 +789,28 @@ static void on_portal_method(GDBusConnection *conn, const char *sender, const ch
         }
     }
 
+    bool is_kdialog = false;
+    char *picker = find_file_picker(&is_kdialog);
+    if (!picker) {
+        g_free(start_dir);
+        g_free(save_name);
+        g_dbus_method_invocation_return_error(
+            inv, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "no file picker found (install kdialog or zenity)");
+        return;
+    }
+
     PortalReq *r = g_new0(PortalReq, 1);
     r->handle_path = make_handle_path(sender, opts);
     r->sender = g_strdup(sender);
+    r->out_buf = g_string_new(NULL);
     if (opts) g_variant_unref(opts);
-
-    int tmp_fd = g_file_open_tmp("fioren-portal-XXXXXX", &r->out_file, NULL);
-    if (tmp_fd < 0 || !r->out_file) {
-        g_free(start_dir);
-        g_free(save_name);
-        req_free(r);
-        g_dbus_method_invocation_return_error(
-            inv, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "failed to create picker temp file");
-        return;
-    }
-    close(tmp_fd);
 
     GError *err = NULL;
     r->reg_id = g_dbus_connection_register_object(
         conn, r->handle_path, g_req_node->interfaces[0], &g_req_vtable, r, NULL, &err);
     if (err || r->reg_id == 0) {
         g_clear_error(&err);
+        g_free(picker);
         g_free(start_dir);
         g_free(save_name);
         req_free(r);
@@ -763,34 +823,58 @@ static void on_portal_method(GDBusConnection *conn, const char *sender, const ch
     g_active_reqs++;
     g_dbus_method_invocation_return_value(inv, g_variant_new("(o)", r->handle_path));
 
-    GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
-    g_ptr_array_add(argv, find_fioren_fm());
-    if (is_save) g_ptr_array_add(argv, g_strdup("--pick-save"));
-    else if (directory) g_ptr_array_add(argv, g_strdup("--pick-dir"));
-    else if (multiple) g_ptr_array_add(argv, g_strdup("--pick-multi"));
-    else g_ptr_array_add(argv, g_strdup("--pick"));
+    const char *base_dir = (start_dir && start_dir[0] && g_file_test(start_dir, G_FILE_TEST_IS_DIR))
+                           ? start_dir : g_get_home_dir();
+    char *target_path = (is_save && save_name && save_name[0])
+                        ? g_build_filename(base_dir, save_name, NULL)
+                        : g_strdup(base_dir);
 
-    if (title && title[0]) {
-        g_ptr_array_add(argv, g_strdup("--title"));
-        g_ptr_array_add(argv, g_strdup(title));
+    GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(argv, picker);
+    if (is_kdialog) {
+        if (title && title[0]) {
+            g_ptr_array_add(argv, g_strdup("--title"));
+            g_ptr_array_add(argv, g_strdup(title));
+        }
+        if (is_save) {
+            g_ptr_array_add(argv, g_strdup("--getsavefilename"));
+            g_ptr_array_add(argv, target_path);
+        } else if (directory) {
+            g_ptr_array_add(argv, g_strdup("--getexistingdirectory"));
+            g_ptr_array_add(argv, target_path);
+        } else {
+            if (multiple) {
+                g_ptr_array_add(argv, g_strdup("--multiple"));
+                g_ptr_array_add(argv, g_strdup("--separate-output"));
+            }
+            g_ptr_array_add(argv, g_strdup("--getopenfilename"));
+            g_ptr_array_add(argv, target_path);
+        }
+    } else {
+        g_ptr_array_add(argv, g_strdup("--file-selection"));
+        if (title && title[0])
+            g_ptr_array_add(argv, g_strdup_printf("--title=%s", title));
+        if (is_save) {
+            g_ptr_array_add(argv, g_strdup("--save"));
+            g_ptr_array_add(argv, g_strdup("--confirm-overwrite"));
+        } else if (directory) {
+            g_ptr_array_add(argv, g_strdup("--directory"));
+        } else if (multiple) {
+            g_ptr_array_add(argv, g_strdup("--multiple"));
+            g_ptr_array_add(argv, g_strdup("--separator=\n"));
+        }
+        g_ptr_array_add(argv, g_strdup_printf("--filename=%s", target_path));
+        g_free(target_path);
     }
-    if (start_dir && start_dir[0] && g_file_test(start_dir, G_FILE_TEST_IS_DIR)) {
-        g_ptr_array_add(argv, g_strdup("--start-dir"));
-        g_ptr_array_add(argv, g_strdup(start_dir));
-    }
-    if (is_save && save_name && save_name[0]) {
-        g_ptr_array_add(argv, g_strdup("--save-name"));
-        g_ptr_array_add(argv, g_strdup(save_name));
-    }
-    g_ptr_array_add(argv, g_strdup("--out"));
-    g_ptr_array_add(argv, g_strdup(r->out_file));
     g_ptr_array_add(argv, NULL);
     g_free(start_dir);
     g_free(save_name);
 
+    int out_fd = -1;
     GError *serr = NULL;
-    if (!g_spawn_async(NULL, (char **)argv->pdata, NULL, G_SPAWN_DO_NOT_REAP_CHILD,
-                       NULL, NULL, &r->pid, &serr)) {
+    if (!g_spawn_async_with_pipes(NULL, (char **)argv->pdata, NULL,
+                                  G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_STDERR_TO_DEV_NULL,
+                                  NULL, NULL, &r->pid, NULL, &out_fd, NULL, &serr)) {
         g_clear_error(&serr);
         g_ptr_array_free(argv, TRUE);
         emit_response(r, 2, NULL, 0);
@@ -800,6 +884,14 @@ static void on_portal_method(GDBusConnection *conn, const char *sender, const ch
         return;
     }
     g_ptr_array_free(argv, TRUE);
+    int fl = fcntl(out_fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(out_fd, F_SETFL, fl | O_NONBLOCK);
+    r->stdout_ch = g_io_channel_unix_new(out_fd);
+    g_io_channel_set_encoding(r->stdout_ch, NULL, NULL);
+    g_io_channel_set_buffered(r->stdout_ch, FALSE);
+    g_io_channel_set_close_on_unref(r->stdout_ch, TRUE);
+    r->stdout_watch = g_io_add_watch(r->stdout_ch, G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL,
+                                     on_picker_stdout, r);
     r->watch_id = g_child_watch_add(r->pid, on_child_exit, r);
 }
 

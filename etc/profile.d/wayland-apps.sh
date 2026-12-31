@@ -8,6 +8,7 @@ export GDK_BACKEND=wayland
 export GTK_THEME=Adwaita:dark
 export GSETTINGS_BACKEND=keyfile
 export QT_QPA_PLATFORM=wayland
+export QT_QPA_PLATFORMTHEME=qt6ct
 export SDL_VIDEODRIVER=wayland
 if [ -z "${UNDERTERM_CONFIG:-}" ]; then
     if [ -n "${HOME:-}" ] && [ -r "$HOME/.config/underterm/config" ]; then

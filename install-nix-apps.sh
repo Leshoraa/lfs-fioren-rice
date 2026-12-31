@@ -27,7 +27,7 @@ command -v nix >/dev/null 2>&1 || { echo "ERROR: nix not found in PATH" >&2; exi
 
 PKGS="nixpkgs#pipewire nixpkgs#wireplumber nixpkgs#grim nixpkgs#slurp nixpkgs#wl-clipboard nixpkgs#ffmpeg-headless nixpkgs#wf-recorder nixpkgs#gpu-screen-recorder nixpkgs#nvme-cli nixpkgs#git nixpkgs#gh nixpkgs#btop nixpkgs#zsh nixpkgs#zsh-autosuggestions nixpkgs#zsh-syntax-highlighting nixpkgs#fzf nixpkgs#zoxide"
 if [ "$CORE_ONLY" -eq 0 ]; then
-    PKGS="$PKGS nixpkgs#mesa nixpkgs#firefox nixpkgs#vscodium nixpkgs#antigravity-ide"
+    PKGS="$PKGS nixpkgs#mesa nixpkgs#firefox nixpkgs#vscodium nixpkgs#antigravity-ide nixpkgs#lxqt.pcmanfm-qt nixpkgs#qt6Packages.qt6ct nixpkgs#papirus-icon-theme nixpkgs#kdePackages.kdialog"
 fi
 
 echo "Installing Nix packages: $PKGS"
@@ -60,6 +60,21 @@ if [ -f "$TPL/vscodium-settings.json" ] && [ ! -e "$HOME/.config/VSCodium/User/s
 fi
 if [ ! -e "$HOME/.config/Antigravity IDE/User/settings.json" ]; then
     printf '{\n    "window.zoomLevel": 1\n}\n' > "$HOME/.config/Antigravity IDE/User/settings.json"
+fi
+
+# Default customizable Qt6 theme (qt6ct) and PCManFM-Qt settings.
+mkdir -p "$HOME/.config/qt6ct/colors" "$HOME/.config/qt6ct/qss" "$HOME/.config/pcmanfm-qt/default"
+if [ -f "$TPL/qt6ct/qt6ct.conf" ] && [ ! -e "$HOME/.config/qt6ct/qt6ct.conf" ]; then
+    sed "s|@HOME@|$HOME|g" "$TPL/qt6ct/qt6ct.conf" > "$HOME/.config/qt6ct/qt6ct.conf"
+fi
+if [ -f "$TPL/qt6ct/colors/fioren.conf" ] && [ ! -e "$HOME/.config/qt6ct/colors/fioren.conf" ]; then
+    cp "$TPL/qt6ct/colors/fioren.conf" "$HOME/.config/qt6ct/colors/fioren.conf"
+fi
+if [ -f "$TPL/qt6ct/qss/fioren-custom.qss" ] && [ ! -e "$HOME/.config/qt6ct/qss/fioren-custom.qss" ]; then
+    cp "$TPL/qt6ct/qss/fioren-custom.qss" "$HOME/.config/qt6ct/qss/fioren-custom.qss"
+fi
+if [ -f "$TPL/pcmanfm-qt/default/settings.conf" ] && [ ! -e "$HOME/.config/pcmanfm-qt/default/settings.conf" ]; then
+    cp "$TPL/pcmanfm-qt/default/settings.conf" "$HOME/.config/pcmanfm-qt/default/settings.conf"
 fi
 
 mkdir -p "$HOME/.local/share/applications"
@@ -141,6 +156,41 @@ if command -v gio >/dev/null 2>&1; then
     if [ -f "$HOME/.local/share/applications/codium-url-handler.desktop" ]; then
         gio mime x-scheme-handler/vscodium codium-url-handler.desktop >/dev/null 2>&1 || true
     fi
+fi
+
+# Wrap Qt6 apps (pcmanfm-qt, qt6ct, kdialog) so they run native Wayland and load qt6ct plugins + Papirus icons.
+for qapp in pcmanfm-qt qt6ct kdialog; do
+    if [ -x "$HOME/.nix-profile/bin/$qapp" ]; then
+        cat > "$HOME/.local/bin/$qapp" <<EOF
+#!/bin/sh
+export QT_QPA_PLATFORM="\${QT_QPA_PLATFORM:-wayland}"
+export QT_QPA_PLATFORMTHEME="\${QT_QPA_PLATFORMTHEME:-qt6ct}"
+NIX_P="\$HOME/.nix-profile"
+if [ -x "\$NIX_P/bin/qt6ct" ]; then
+    QT6CT_BIN="\$(readlink -f "\$NIX_P/bin/qt6ct" 2>/dev/null || printf '%s' "\$NIX_P/bin/qt6ct")"
+    QT6CT_PLUG="\$(dirname "\$(dirname "\$QT6CT_BIN")")/lib/qt-6/plugins"
+    if [ -d "\$QT6CT_PLUG" ]; then
+        export QT_PLUGIN_PATH="\$QT6CT_PLUG\${QT_PLUGIN_PATH:+:\$QT_PLUGIN_PATH}"
+    fi
+fi
+if [ -d "\$NIX_P/share" ]; then
+    case ":\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:" in
+        *":\$NIX_P/share:"*) ;;
+        *) export XDG_DATA_DIRS="\$NIX_P/share:\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" ;;
+    esac
+fi
+exec "\$NIX_P/bin/$qapp" "\$@"
+EOF
+        chmod 755 "$HOME/.local/bin/$qapp"
+        if [ "$qapp" != "kdialog" ] && [ -f "$HOME/.nix-profile/share/applications/$qapp.desktop" ]; then
+            sed "s|^Exec=$qapp|Exec=$HOME/.local/bin/$qapp|g" \
+                "$HOME/.nix-profile/share/applications/$qapp.desktop" \
+                > "$HOME/.local/share/applications/$qapp.desktop"
+        fi
+    fi
+done
+if command -v gio >/dev/null 2>&1 && [ -f "$HOME/.local/share/applications/pcmanfm-qt.desktop" ]; then
+    gio mime inode/directory pcmanfm-qt.desktop >/dev/null 2>&1 || true
 fi
 
 mkdir -p "$HOME/.config/glib-2.0/settings"

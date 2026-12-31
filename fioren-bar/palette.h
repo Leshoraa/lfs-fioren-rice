@@ -433,8 +433,95 @@ static void pal_sync_vscodium(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB 
     free(orig);
 }
 
+static PalRGB pal_mix(PalRGB a, PalRGB b, double t) {
+    t = pal_clamp(t, 0.0, 1.0);
+    return (PalRGB){
+        (uint8_t)lround(a.r + (b.r - a.r) * t),
+        (uint8_t)lround(a.g + (b.g - a.g) * t),
+        (uint8_t)lround(a.b + (b.b - a.b) * t),
+    };
+}
+
+static void pal_fmt_argb(char out[10], uint8_t a, PalRGB c) {
+    snprintf(out, 10, "#%02x%02x%02x%02x", a, c.r, c.g, c.b);
+}
+
+/* Keep ~/.config/qt6ct/colors/fioren.conf synced to the wallpaper palette when qt6ct is set up.
+ * Never edits qt6ct.conf itself, so selecting another color scheme in qt6ct is preserved. */
+static void pal_sync_qt6ct(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ansi[16]) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return;
+    char dir[512], path[576];
+    snprintf(dir, sizeof(dir), "%s/.config/qt6ct/colors", home);
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    snprintf(path, sizeof(path), "%s/fioren.conf", dir);
+
+    PalRGB black = { 0x05, 0x05, 0x06 };
+    PalRGB win = pal_mix(bg, fg, 0.03);
+    PalRGB btn = pal_mix(bg, fg, 0.06);
+    PalRGB alt = pal_mix(bg, fg, 0.045);
+    PalRGB tip = pal_mix(bg, fg, 0.08);
+    PalRGB light = pal_mix(bg, fg, 0.22);
+    PalRGB midlight = pal_mix(bg, fg, 0.14);
+    PalRGB mid = pal_mix(bg, fg, 0.10);
+    PalRGB dark = pal_mix(bg, black, 0.55);
+    PalRGB bright = pal_mix(fg, (PalRGB){ 255, 255, 255 }, 0.45);
+    PalRGB fg_inact = pal_mix(fg, bg, 0.18);
+    PalRGB fg_dis = pal_mix(fg, bg, 0.50);
+    PalRGB acc_inact = pal_mix(accent, bg, 0.42);
+    PalRGB acc_dis = pal_mix(accent, bg, 0.62);
+    double acc_lum = (0.2126 * accent.r + 0.7152 * accent.g + 0.0722 * accent.b) / 255.0;
+    PalRGB hi_txt = (acc_lum > 0.45) ? bg : fg;
+    PalRGB link = ansi[12];
+    PalRGB vlink = ansi[13];
+
+    char c_fg[10], c_fg_i[10], c_fg_d[10], c_btn[10], c_btn_i[10], c_btn_d[10];
+    char c_lt[10], c_ml[10], c_dk[10], c_md[10], c_br[10], c_bg[10], c_win[10], c_sh[10];
+    char c_acc[10], c_acc_i[10], c_acc_d[10], c_ht[10], c_lnk[10], c_vlk[10];
+    char c_alt[10], c_tip[10], c_ph[10], c_ph_i[10], c_ph_d[10];
+    pal_fmt_argb(c_fg, 0xff, fg);
+    pal_fmt_argb(c_fg_i, 0xff, fg_inact);
+    pal_fmt_argb(c_fg_d, 0xff, fg_dis);
+    pal_fmt_argb(c_btn, 0xff, btn);
+    pal_fmt_argb(c_btn_i, 0xff, pal_mix(bg, fg, 0.045));
+    pal_fmt_argb(c_btn_d, 0xff, alt);
+    pal_fmt_argb(c_lt, 0xff, light);
+    pal_fmt_argb(c_ml, 0xff, midlight);
+    pal_fmt_argb(c_dk, 0xff, dark);
+    pal_fmt_argb(c_md, 0xff, mid);
+    pal_fmt_argb(c_br, 0xff, bright);
+    pal_fmt_argb(c_bg, 0xff, bg);
+    pal_fmt_argb(c_win, 0xff, win);
+    pal_fmt_argb(c_sh, 0xff, black);
+    pal_fmt_argb(c_acc, 0xff, accent);
+    pal_fmt_argb(c_acc_i, 0xff, acc_inact);
+    pal_fmt_argb(c_acc_d, 0xff, acc_dis);
+    pal_fmt_argb(c_ht, 0xff, hi_txt);
+    pal_fmt_argb(c_lnk, 0xff, link);
+    pal_fmt_argb(c_vlk, 0xff, vlink);
+    pal_fmt_argb(c_alt, 0xff, alt);
+    pal_fmt_argb(c_tip, 0xff, tip);
+    pal_fmt_argb(c_ph, 0x80, fg);
+    pal_fmt_argb(c_ph_i, 0x80, fg_inact);
+    pal_fmt_argb(c_ph_d, 0x80, fg_dis);
+
+    char buf[1024];
+    int n = snprintf(buf, sizeof(buf),
+        "[ColorScheme]\n"
+        "active_colors=%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s\n"
+        "disabled_colors=%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s\n"
+        "inactive_colors=%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s\n",
+        c_fg, c_btn, c_lt, c_ml, c_dk, c_md, c_fg, c_br, c_fg, c_bg, c_win, c_sh, c_acc, c_ht, c_lnk, c_vlk, c_alt, c_bg, c_tip, c_fg, c_ph,
+        c_fg_d, c_btn_d, c_lt, c_ml, c_dk, c_md, c_fg_d, c_br, c_fg_d, c_bg, c_win, c_sh, c_acc_d, c_fg_d, c_lnk, c_vlk, c_alt, c_bg, c_tip, c_fg, c_ph_d,
+        c_fg_i, c_btn_i, c_lt, c_ml, c_dk, c_md, c_fg_i, c_br, c_fg_i, c_bg, c_win, c_sh, c_acc_i, c_fg, c_lnk, c_vlk, c_alt, c_bg, c_tip, c_fg, c_ph_i);
+    if (n > 0 && n < (int)sizeof(buf))
+        pal_write_atomic(path, buf);
+}
+
 static void pal_export_files(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ansi[16]) {
     pal_sync_vscodium(bg, fg, accent, ansi);
+    pal_sync_qt6ct(bg, fg, accent, ansi);
     char ut_path[384], css_path[384];
     cfg_resolve_theme_export(g_cfg.palette_export_underterm, "colors", ut_path, sizeof(ut_path));
     cfg_resolve_theme_export(g_cfg.palette_export_css, "colors-waybar.css", css_path, sizeof(css_path));
