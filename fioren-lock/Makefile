@@ -8,7 +8,9 @@ WSCAN    := $(shell $(PKGCFG) --variable=wayland_scanner wayland-scanner)
 WPROTO   := $(shell $(PKGCFG) --variable=pkgdatadir wayland-protocols)
 
 GEN := gen/ext-session-lock-v1-client-protocol.h \
-       gen/ext-session-lock-v1-client-protocol.c
+       gen/ext-session-lock-v1-client-protocol.c \
+       gen/wlr-output-power-management-unstable-v1-client-protocol.h \
+       gen/wlr-output-power-management-unstable-v1-client-protocol.c
 
 .PHONY: all install clean
 
@@ -22,10 +24,19 @@ gen/ext-session-lock-v1-client-protocol.c:
 	@mkdir -p gen
 	$(WSCAN) private-code $(WPROTO)/staging/ext-session-lock/ext-session-lock-v1.xml $@
 
+gen/wlr-output-power-management-unstable-v1-client-protocol.h: wlr-output-power-management-unstable-v1.xml
+	@mkdir -p gen
+	$(WSCAN) client-header $< $@
+
+gen/wlr-output-power-management-unstable-v1-client-protocol.c: wlr-output-power-management-unstable-v1.xml
+	@mkdir -p gen
+	$(WSCAN) private-code $< $@
+
 fioren-lock: fioren-lock.c ../fioren-bar/stb_image.h $(GEN)
 	$(CC) $(CFLAGS) -I. -Igen $(shell $(PKGCFG) --cflags $(PKGS)) \
 		fioren-lock.c \
 		gen/ext-session-lock-v1-client-protocol.c \
+		gen/wlr-output-power-management-unstable-v1-client-protocol.c \
 		-o $@ $(LDFLAGS) $(shell $(PKGCFG) --libs $(PKGS)) -ljpeg -lm
 
 fioren-lock-auth: fioren-lock-auth.c

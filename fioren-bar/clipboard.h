@@ -66,10 +66,11 @@ typedef struct {
     bool thumb_tried;
 } ClipItem;
 
-typedef struct {
+typedef struct ClipOfferInfo {
     struct ext_data_control_offer_v1 *offer;
     bool has_png, has_jpeg, has_bmp, has_utf8, has_plain;
     char img_mime[48];
+    struct ClipOfferInfo *next;
 } ClipOfferInfo;
 
 typedef struct {
@@ -88,16 +89,69 @@ typedef struct {
 static struct ext_data_control_manager_v1 *g_clip_mgr = NULL;
 static struct ext_data_control_device_v1 *g_clip_dev = NULL;
 static struct ext_data_control_source_v1 *g_clip_src = NULL;
-static ClipOfferInfo *g_clip_pending_offer = NULL;
+static ClipOfferInfo *g_clip_offers = NULL;
 
 static pthread_mutex_t g_clip_lock = PTHREAD_MUTEX_INITIALIZER;
 static ClipItem g_clip_items[CLIP_MAX_CAP];
 static int g_clip_count = 0;
 static uint32_t g_clip_next_id = 1;
+static uint64_t g_clip_gen = 1;
+static uint64_t g_clip_filt_gen = 0;
 static bool g_clip_loaded = false;
 static uint64_t g_clip_own_hash = 0;
 static char g_clip_src_path[512] = "";
 static char g_clip_src_mime[48] = "";
+static _Atomic uint64_t g_clip_tmp_seq = 0;
+static _Atomic int g_clip_active_threads = 0;
+static const cairo_user_data_key_t g_clip_px_key = {0};
+
+/* Cairo surfaces evicted by background receiver threads are queued here and
+ * destroyed exclusively on the main UI thread (Cairo surfaces are not thread-safe). */
+static cairo_surface_t **g_clip_orphan_surfs = NULL;
+static int g_clip_norphan = 0;
+static int g_clip_cap_orphan = 0;
+
+static void clip_queue_orphan_surf_locked(cairo_surface_t *s) {
+    if (!s) return;
+    if (g_clip_norphan >= g_clip_cap_orphan) {
+        int ncap = g_clip_cap_orphan > 0 ? g_clip_cap_orphan * 2 : 64;
+        cairo_surface_t **arr = realloc(g_clip_orphan_surfs, (size_t)ncap * sizeof(*arr));
+        if (!arr) return; /* Never destroy Cairo surfaces off the main thread, even under OOM. */
+        g_clip_orphan_surfs = arr;
+        g_clip_cap_orphan = ncap;
+    }
+    g_clip_orphan_surfs[g_clip_norphan++] = s;
+}
+
+static void clip_drain_orphan_surfs(void) {
+    cairo_surface_t **list = NULL;
+    int n = 0;
+    pthread_mutex_lock(&g_clip_lock);
+    list = g_clip_orphan_surfs;
+    n = g_clip_norphan;
+    g_clip_orphan_surfs = NULL;
+    g_clip_norphan = 0;
+    g_clip_cap_orphan = 0;
+    pthread_mutex_unlock(&g_clip_lock);
+    for (int i = 0; i < n; i++)
+        cairo_surface_destroy(list[i]);
+    free(list);
+}
+
+static void clip_offer_destroy(ClipOfferInfo *oi) {
+    if (!oi) return;
+    ClipOfferInfo **pp = &g_clip_offers;
+    while (*pp) {
+        if (*pp == oi) {
+            *pp = oi->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    if (oi->offer)
+        ext_data_control_offer_v1_destroy(oi->offer);
+    free(oi);
+}
 
 static int g_clip_filt[CLIP_MAX_CAP];
 static int g_clip_nfilt = 0;
@@ -120,7 +174,8 @@ static const char *clip_dir(void) {
             snprintf(resolved, sizeof(resolved), "%.190s%.190s", home, raw + 1);
             return resolved;
         }
-        return "/tmp/fioren-clip";
+        snprintf(resolved, sizeof(resolved), "/tmp/fioren-clip-%u", (unsigned)getuid());
+        return resolved;
     }
     return raw;
 }
@@ -275,22 +330,23 @@ static uint32_t *clip_decode_cover(const unsigned char *data, size_t len,
 }
 
 static void clip_save_thumb(const char *dir, uint32_t id, const uint32_t *px) {
-    char p[512], tmp[544];
+    char p[512], tmp[560];
     clip_thumb_path(dir, id, p, sizeof(p));
-    snprintf(tmp, sizeof(tmp), "%.520s.tmp", p);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    snprintf(tmp, sizeof(tmp), "%.500s.tmp.%ld.%llu", p, (long)getpid(),
+             (unsigned long long)atomic_fetch_add(&g_clip_tmp_seq, 1));
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     FILE *f = fdopen(fd, "wb");
     if (!f) { close(fd); unlink(tmp); return; }
     ClipThumbHdr hdr = { CLIP_THUMB_MAGIC, CLIP_THUMB_W, CLIP_THUMB_H };
     size_t npx = (size_t)CLIP_THUMB_W * (size_t)CLIP_THUMB_H;
-    if (fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
-        fwrite(px, sizeof(uint32_t), npx, f) == npx &&
-        fflush(f) == 0) {
-        fclose(f);
+    bool ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+               fwrite(px, sizeof(uint32_t), npx, f) == npx &&
+               fflush(f) == 0 && !ferror(f));
+    if (fclose(f) != 0) ok = false;
+    if (ok) {
         if (rename(tmp, p) != 0) unlink(tmp);
     } else {
-        fclose(f);
         unlink(tmp);
     }
 }
@@ -318,10 +374,11 @@ static uint32_t *clip_load_thumb_file(const char *dir, uint32_t id) {
 
 static void clip_save_index_locked(const char *dir) {
     mkdir(dir, 0700);
-    char p[512], tmp[544];
+    char p[512], tmp[560];
     clip_index_path(dir, p, sizeof(p));
-    snprintf(tmp, sizeof(tmp), "%.520s.tmp", p);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    snprintf(tmp, sizeof(tmp), "%.500s.tmp.%ld.%llu", p, (long)getpid(),
+             (unsigned long long)atomic_fetch_add(&g_clip_tmp_seq, 1));
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     FILE *f = fdopen(fd, "wb");
     if (!f) { close(fd); unlink(tmp); return; }
@@ -329,9 +386,12 @@ static void clip_save_index_locked(const char *dir) {
     bool ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1);
     for (int i = 0; ok && i < g_clip_count; i++)
         ok = (fwrite(&g_clip_items[i].m, sizeof(ClipMeta), 1, f) == 1);
-    if (ok && fflush(f) == 0) {
-        fclose(f);
-        if (rename(tmp, p) != 0) unlink(tmp);
+    if (ok && fflush(f) == 0 && !ferror(f)) {
+        if (fclose(f) == 0) {
+            if (rename(tmp, p) != 0) unlink(tmp);
+        } else {
+            unlink(tmp);
+        }
     } else {
         fclose(f);
         unlink(tmp);
@@ -405,9 +465,11 @@ static void clip_free_preview(void) {
 
 static void clip_free_surfaces(void) {
     clip_free_preview();
+    clip_drain_orphan_surfs();
     pthread_mutex_lock(&g_clip_lock);
     for (int i = 0; i < g_clip_count; i++) {
         if (g_clip_items[i].thumb_surf) {
+            /* Pixel buffer is owned by thumb_surf user-data destructor when attached. */
             cairo_surface_destroy(g_clip_items[i].thumb_surf);
             g_clip_items[i].thumb_surf = NULL;
         }
@@ -435,6 +497,7 @@ static void clip_refilter(void) {
         }
         g_clip_filt[g_clip_nfilt++] = i;
     }
+    g_clip_filt_gen = g_clip_gen;
     pthread_mutex_unlock(&g_clip_lock);
 
     if (g_clip_sel >= g_clip_nfilt) g_clip_sel = g_clip_nfilt > 0 ? g_clip_nfilt - 1 : 0;
@@ -445,6 +508,52 @@ static void clip_refilter(void) {
     if (g_clip_row_scroll < 0) g_clip_row_scroll = 0;
 }
 
+static void clip_sync_filter_if_stale(void) {
+    pthread_mutex_lock(&g_clip_lock);
+    bool stale = (g_clip_filt_gen != g_clip_gen);
+    pthread_mutex_unlock(&g_clip_lock);
+    if (stale) clip_refilter();
+}
+
+static void clip_sweep_orphans(const char *dir, bool prune_unindexed) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    uint32_t ids[CLIP_MAX_CAP];
+    int nids = 0;
+    if (prune_unindexed) {
+        pthread_mutex_lock(&g_clip_lock);
+        for (int i = 0; i < g_clip_count && nids < CLIP_MAX_CAP; i++)
+            ids[nids++] = g_clip_items[i].m.id;
+        pthread_mutex_unlock(&g_clip_lock);
+    }
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        const char *nm = de->d_name;
+        if (nm[0] == '.') continue;
+        bool rm = false;
+        if (strstr(nm, ".tmp.") != NULL) {
+            rm = true;
+        } else if (prune_unindexed) {
+            unsigned long id = 0;
+            char tail = 0;
+            if ((sscanf(nm, "item_%lu.dat%c", &id, &tail) == 1) ||
+                (sscanf(nm, "thumb_%lu.raw%c", &id, &tail) == 1)) {
+                bool found = false;
+                for (int i = 0; i < nids; i++) {
+                    if (ids[i] == (uint32_t)id) { found = true; break; }
+                }
+                if (!found) rm = true;
+            }
+        }
+        if (rm) {
+            char fp[512];
+            int fn = snprintf(fp, sizeof(fp), "%s/%s", dir, nm);
+            if (fn > 0 && (size_t)fn < sizeof(fp)) unlink(fp);
+        }
+    }
+    closedir(d);
+}
+
 static void clip_load_index(void) {
     if (g_clip_loaded) return;
     g_clip_loaded = true;
@@ -453,10 +562,14 @@ static void clip_load_index(void) {
     char ip[512];
     clip_index_path(dir, ip, sizeof(ip));
     FILE *f = fopen(ip, "rb");
-    if (!f) return;
+    if (!f) {
+        clip_sweep_orphans(dir, false);
+        return;
+    }
     ClipIndexHdr hdr;
     if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != CLIP_INDEX_MAGIC || hdr.version != 1) {
         fclose(f);
+        clip_sweep_orphans(dir, false);
         return;
     }
     pthread_mutex_lock(&g_clip_lock);
@@ -476,6 +589,7 @@ static void clip_load_index(void) {
     clip_sort_locked();
     pthread_mutex_unlock(&g_clip_lock);
     fclose(f);
+    clip_sweep_orphans(dir, true);
 }
 
 static void clip_store_bytes(const char *dir, uint32_t max_items, const char *mime,
@@ -506,6 +620,7 @@ static void clip_store_bytes(const char *dir, uint32_t max_items, const char *mi
         if (g_clip_items[i].m.hash == hash && g_clip_items[i].m.size == len) {
             g_clip_items[i].m.ts = (int64_t)time(NULL);
             clip_sort_locked();
+            g_clip_gen++;
             clip_save_index_locked(dir);
             pthread_mutex_unlock(&g_clip_lock);
             free(thumb);
@@ -515,7 +630,7 @@ static void clip_store_bytes(const char *dir, uint32_t max_items, const char *mi
         }
     }
 
-    /* Make room by evicting oldest unpinned item */
+    /* Make room by evicting oldest unpinned item; defer Cairo destruction to UI thread. */
     uint32_t limit = max_items < 8 ? 8 : (max_items > CLIP_MAX_CAP ? CLIP_MAX_CAP : max_items);
     while (g_clip_count >= (int)limit) {
         int ev = -1;
@@ -525,11 +640,12 @@ static void clip_store_bytes(const char *dir, uint32_t max_items, const char *mi
         if (ev < 0) break;
         uint32_t eid = g_clip_items[ev].m.id;
         if (g_clip_items[ev].thumb_surf)
-            cairo_surface_destroy(g_clip_items[ev].thumb_surf);
+            clip_queue_orphan_surf_locked(g_clip_items[ev].thumb_surf);
         free(g_clip_items[ev].thumb_px);
         for (int j = ev; j + 1 < g_clip_count; j++)
             g_clip_items[j] = g_clip_items[j + 1];
         g_clip_count--;
+        g_clip_gen++;
         clip_unlink_files(dir, eid);
     }
     if (g_clip_count >= CLIP_MAX_CAP) {
@@ -541,11 +657,12 @@ static void clip_store_bytes(const char *dir, uint32_t max_items, const char *mi
     uint32_t id = g_clip_next_id++;
     pthread_mutex_unlock(&g_clip_lock);
 
-    /* Write payload atomically outside lock */
-    char dp[512], tmp[544];
+    /* Write payload atomically outside lock with unique temp filename. */
+    char dp[512], tmp[560];
     clip_item_path(dir, id, dp, sizeof(dp));
-    snprintf(tmp, sizeof(tmp), "%.520s.tmp", dp);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    snprintf(tmp, sizeof(tmp), "%.500s.tmp.%ld.%llu", dp, (long)getpid(),
+             (unsigned long long)atomic_fetch_add(&g_clip_tmp_seq, 1));
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) { free(thumb); return; }
     size_t off = 0;
     while (off < len) {
@@ -559,8 +676,7 @@ static void clip_store_bytes(const char *dir, uint32_t max_items, const char *mi
         }
         off += (size_t)w;
     }
-    close(fd);
-    if (rename(tmp, dp) != 0) { unlink(tmp); free(thumb); return; }
+    if (close(fd) != 0 || rename(tmp, dp) != 0) { unlink(tmp); free(thumb); return; }
     if (thumb) clip_save_thumb(dir, id, thumb);
 
     ClipMeta m;
@@ -592,19 +708,37 @@ static void clip_store_bytes(const char *dir, uint32_t max_items, const char *mi
         }
     }
 
+    bool unlink_orphan = false;
     pthread_mutex_lock(&g_clip_lock);
-    if (g_clip_count < CLIP_MAX_CAP) {
+    int dup_idx = -1;
+    for (int i = 0; i < g_clip_count; i++) {
+        if (g_clip_items[i].m.hash == hash && g_clip_items[i].m.size == len) {
+            dup_idx = i;
+            break;
+        }
+    }
+    if (dup_idx >= 0) {
+        g_clip_items[dup_idx].m.ts = m.ts;
+        clip_sort_locked();
+        g_clip_gen++;
+        clip_save_index_locked(dir);
+        free(thumb);
+        unlink_orphan = true;
+    } else if (g_clip_count < CLIP_MAX_CAP) {
         ClipItem *it = &g_clip_items[g_clip_count++];
         memset(it, 0, sizeof(*it));
         it->m = m;
         it->thumb_px = thumb;
         it->thumb_tried = (thumb != NULL);
         clip_sort_locked();
+        g_clip_gen++;
         clip_save_index_locked(dir);
     } else {
         free(thumb);
+        unlink_orphan = true;
     }
     pthread_mutex_unlock(&g_clip_lock);
+    if (unlink_orphan) clip_unlink_files(dir, id);
 
     g_dirty = true;
     nt_wake_main();
@@ -617,6 +751,7 @@ static void *clip_recv_thread(void *arg) {
     if (!buf) {
         close(job->fd);
         free(job);
+        atomic_fetch_sub(&g_clip_active_threads, 1);
         return NULL;
     }
 
@@ -629,7 +764,11 @@ static void *clip_recv_thread(void *arg) {
             ok = false;
             break;
         }
-        if (pr == 0) break;
+        if (pr == 0) {
+            /* Timeout means truncated/stalled producer — never persist partial payload. */
+            ok = false;
+            break;
+        }
         if (len + 4096 > cap) {
             size_t ncap = cap * 2;
             if (ncap > CLIP_MAX_BYTES) ncap = CLIP_MAX_BYTES;
@@ -659,26 +798,40 @@ static void *clip_recv_thread(void *arg) {
     }
     free(buf);
     free(job);
+    atomic_fetch_sub(&g_clip_active_threads, 1);
     return NULL;
 }
 
 static void *clip_send_thread(void *arg) {
     ClipSendJob *job = arg;
+    int fl = fcntl(job->fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(job->fd, F_SETFL, fl | O_NONBLOCK);
     FILE *f = fopen(job->path, "rb");
     if (f) {
         unsigned char buf[16384];
         size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        bool aborted = false;
+        while (!aborted && (n = fread(buf, 1, sizeof(buf), f)) > 0) {
             size_t off = 0;
             while (off < n) {
-                ssize_t w = write(job->fd, buf + off, n - off);
-                if (w <= 0) {
-                    if (w < 0 && errno == EINTR) continue;
-                    fclose(f);
-                    close(job->fd);
-                    free(job);
-                    return NULL;
+                struct pollfd pfd = { .fd = job->fd, .events = POLLOUT };
+                int pr = poll(&pfd, 1, 3000);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    aborted = true;
+                    break;
                 }
+                if (pr == 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    aborted = true;
+                    break;
+                }
+                ssize_t w = write(job->fd, buf + off, n - off);
+                if (w < 0) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                    aborted = true;
+                    break;
+                }
+                if (w == 0) { aborted = true; break; }
                 off += (size_t)w;
             }
         }
@@ -686,6 +839,7 @@ static void *clip_send_thread(void *arg) {
     }
     close(job->fd);
     free(job);
+    atomic_fetch_sub(&g_clip_active_threads, 1);
     return NULL;
 }
 
@@ -703,7 +857,9 @@ static void clip_src_send(void *data, struct ext_data_control_source_v1 *src,
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    atomic_fetch_add(&g_clip_active_threads, 1);
     if (pthread_create(&th, &attr, clip_send_thread, job) != 0) {
+        atomic_fetch_sub(&g_clip_active_threads, 1);
         close(fd);
         free(job);
     }
@@ -756,24 +912,21 @@ static void clip_dev_data_offer(void *data, struct ext_data_control_device_v1 *d
                                 struct ext_data_control_offer_v1 *offer) {
     (void)data; (void)dev;
     ClipOfferInfo *oi = calloc(1, sizeof(*oi));
-    if (!oi) return;
+    if (!oi) {
+        ext_data_control_offer_v1_destroy(offer);
+        return;
+    }
     oi->offer = offer;
+    oi->next = g_clip_offers;
+    g_clip_offers = oi;
     ext_data_control_offer_v1_add_listener(offer, &g_clip_offer_listener, oi);
-    g_clip_pending_offer = oi;
 }
 
 static void clip_dev_selection(void *data, struct ext_data_control_device_v1 *dev,
                                struct ext_data_control_offer_v1 *offer) {
     (void)data; (void)dev;
-    if (!offer) {
-        if (g_clip_pending_offer) {
-            free(g_clip_pending_offer);
-            g_clip_pending_offer = NULL;
-        }
-        return;
-    }
+    if (!offer) return;
     ClipOfferInfo *oi = ext_data_control_offer_v1_get_user_data(offer);
-    if (g_clip_pending_offer == oi) g_clip_pending_offer = NULL;
     if (!oi) {
         ext_data_control_offer_v1_destroy(offer);
         return;
@@ -802,7 +955,9 @@ static void clip_dev_selection(void *data, struct ext_data_control_device_v1 *de
                 pthread_attr_t attr;
                 pthread_attr_init(&attr);
                 pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                atomic_fetch_add(&g_clip_active_threads, 1);
                 if (pthread_create(&th, &attr, clip_recv_thread, job) != 0) {
+                    atomic_fetch_sub(&g_clip_active_threads, 1);
                     close(fds[0]);
                     free(job);
                 }
@@ -812,8 +967,7 @@ static void clip_dev_selection(void *data, struct ext_data_control_device_v1 *de
             }
         }
     }
-    ext_data_control_offer_v1_destroy(offer);
-    free(oi);
+    clip_offer_destroy(oi);
 }
 
 static void clip_dev_primary(void *data, struct ext_data_control_device_v1 *dev,
@@ -821,9 +975,8 @@ static void clip_dev_primary(void *data, struct ext_data_control_device_v1 *dev,
     (void)data; (void)dev;
     if (!offer) return;
     ClipOfferInfo *oi = ext_data_control_offer_v1_get_user_data(offer);
-    if (g_clip_pending_offer == oi) g_clip_pending_offer = NULL;
-    ext_data_control_offer_v1_destroy(offer);
-    free(oi);
+    if (oi) clip_offer_destroy(oi);
+    else ext_data_control_offer_v1_destroy(offer);
 }
 
 static void clip_dev_finished(void *data, struct ext_data_control_device_v1 *dev) {
@@ -852,7 +1005,15 @@ static void clip_try_init_wl(void) {
 static cairo_pattern_t *g_clip_checker_pat = NULL;
 
 static void clip_shutdown(void) {
+    /* Briefly drain detached transfer threads before freeing shared state. */
+    for (int i = 0; i < 40 && atomic_load(&g_clip_active_threads) > 0; i++) {
+        struct timespec ts = { 0, 5000000 }; /* 5 ms */
+        nanosleep(&ts, NULL);
+    }
+    while (g_clip_offers)
+        clip_offer_destroy(g_clip_offers);
     clip_free_surfaces();
+    clip_drain_orphan_surfs();
     if (g_clip_checker_pat) { cairo_pattern_destroy(g_clip_checker_pat); g_clip_checker_pat = NULL; }
     if (g_clip_src) { ext_data_control_source_v1_destroy(g_clip_src); g_clip_src = NULL; }
     if (g_clip_dev) { ext_data_control_device_v1_destroy(g_clip_dev); g_clip_dev = NULL; }
@@ -862,6 +1023,7 @@ static void clip_shutdown(void) {
 /* ---- Actions ---- */
 
 static int clip_selected_item_idx(void) {
+    clip_sync_filter_if_stale();
     if (g_clip_nfilt <= 0 || g_clip_sel < 0 || g_clip_sel >= g_clip_nfilt) return -1;
     return g_clip_filt[g_clip_sel];
 }
@@ -871,9 +1033,14 @@ static void clip_copy_selected(void) {
     if (idx < 0 || !g_clip_mgr || !g_clip_dev) return;
 
     pthread_mutex_lock(&g_clip_lock);
+    if (idx >= g_clip_count) {
+        pthread_mutex_unlock(&g_clip_lock);
+        return;
+    }
     ClipMeta m = g_clip_items[idx].m;
     g_clip_items[idx].m.ts = (int64_t)time(NULL);
     clip_sort_locked();
+    g_clip_gen++;
     clip_save_index_locked(clip_dir());
     pthread_mutex_unlock(&g_clip_lock);
 
@@ -905,16 +1072,20 @@ static void clip_toggle_pin_at(int item_idx) {
     uint32_t id = g_clip_items[item_idx].m.id;
     g_clip_items[item_idx].m.pinned = g_clip_items[item_idx].m.pinned ? 0 : 1;
     clip_sort_locked();
+    g_clip_gen++;
     clip_save_index_locked(clip_dir());
     pthread_mutex_unlock(&g_clip_lock);
 
     clip_refilter();
+    pthread_mutex_lock(&g_clip_lock);
     for (int i = 0; i < g_clip_nfilt; i++) {
-        if (g_clip_items[g_clip_filt[i]].m.id == id) {
+        int gi = g_clip_filt[i];
+        if (gi >= 0 && gi < g_clip_count && g_clip_items[gi].m.id == id) {
             g_clip_sel = i;
             break;
         }
     }
+    pthread_mutex_unlock(&g_clip_lock);
     g_dirty = true;
 }
 
@@ -936,6 +1107,7 @@ static void clip_remove_at(int item_idx) {
     for (int j = item_idx; j + 1 < g_clip_count; j++)
         g_clip_items[j] = g_clip_items[j + 1];
     g_clip_count--;
+    g_clip_gen++;
     clip_unlink_files(clip_dir(), rid);
     clip_save_index_locked(clip_dir());
     pthread_mutex_unlock(&g_clip_lock);
@@ -965,6 +1137,7 @@ static void clip_clear(bool include_pinned) {
         }
     }
     g_clip_count = w;
+    g_clip_gen++;
     clip_save_index_locked(clip_dir());
     pthread_mutex_unlock(&g_clip_lock);
 
@@ -978,6 +1151,10 @@ static void clip_open_preview(void) {
     clip_free_preview();
 
     pthread_mutex_lock(&g_clip_lock);
+    if (idx >= g_clip_count) {
+        pthread_mutex_unlock(&g_clip_lock);
+        return;
+    }
     ClipMeta m = g_clip_items[idx].m;
     pthread_mutex_unlock(&g_clip_lock);
 
@@ -992,7 +1169,7 @@ static void clip_open_preview(void) {
         if (raw && fread(raw, 1, sz, f) == sz) {
             int iw = 0, ih = 0, comp = 0;
             unsigned char *rgba = stbi_load_from_memory(raw, (int)sz, &iw, &ih, &comp, 4);
-            if (rgba && iw > 0 && ih > 0) {
+            if (rgba && iw > 0 && ih > 0 && iw <= 32767 && ih <= 32767) {
                 /* Cap preview surface to 1280px so 4K/8K clipboard images don't stall or eat ~90 MB. */
                 int dw = iw, dh = ih;
                 const int max_dim = 1280;
@@ -1003,25 +1180,30 @@ static void clip_open_preview(void) {
                     if (dh < 1) dh = 1;
                 }
                 cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
-                unsigned char *dst = cairo_image_surface_get_data(s);
-                int st = cairo_image_surface_get_stride(s);
-                for (int y = 0; y < dh; y++) {
-                    int sy = (int)((long long)y * ih / dh);
-                    uint32_t *row = (uint32_t *)(dst + y * st);
-                    for (int x = 0; x < dw; x++) {
-                        int sx = (int)((long long)x * iw / dw);
-                        const unsigned char *p = rgba + ((size_t)sy * iw + sx) * 4;
-                        unsigned a = p[3];
-                        unsigned r = (p[0] * a + 127u) / 255u;
-                        unsigned g = (p[1] * a + 127u) / 255u;
-                        unsigned b = (p[2] * a + 127u) / 255u;
-                        row[x] = (a << 24) | (r << 16) | (g << 8) | b;
+                unsigned char *dst = (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS)
+                                     ? cairo_image_surface_get_data(s) : NULL;
+                int st = dst ? cairo_image_surface_get_stride(s) : 0;
+                if (dst && st > 0) {
+                    for (int y = 0; y < dh; y++) {
+                        int sy = (int)((long long)y * ih / dh);
+                        uint32_t *row = (uint32_t *)(dst + (size_t)y * (size_t)st);
+                        for (int x = 0; x < dw; x++) {
+                            int sx = (int)((long long)x * iw / dw);
+                            const unsigned char *p = rgba + ((size_t)sy * (size_t)iw + (size_t)sx) * 4;
+                            unsigned a = p[3];
+                            unsigned r = (p[0] * a + 127u) / 255u;
+                            unsigned g = (p[1] * a + 127u) / 255u;
+                            unsigned b = (p[2] * a + 127u) / 255u;
+                            row[x] = (a << 24) | (r << 16) | (g << 8) | b;
+                        }
                     }
+                    cairo_surface_mark_dirty(s);
+                    g_clip_pv_surf = s;
+                    g_clip_pv_img_w = iw;
+                    g_clip_pv_img_h = ih;
+                } else {
+                    cairo_surface_destroy(s);
                 }
-                cairo_surface_mark_dirty(s);
-                g_clip_pv_surf = s;
-                g_clip_pv_img_w = iw;
-                g_clip_pv_img_h = ih;
                 stbi_image_free(rgba);
             } else if (rgba) {
                 stbi_image_free(rgba);
@@ -1089,30 +1271,68 @@ static void clip_on_open(void) {
     clip_refilter();
 }
 
-static cairo_surface_t *clip_item_surface(int idx) {
+/* Returns a new Cairo reference (caller must cairo_surface_destroy when done).
+ * Looks up by stable item ID after releasing the lock so concurrent qsort/eviction
+ * on clip_recv_thread can never invalidate an item pointer or backing pixel buffer. */
+static cairo_surface_t *clip_item_surface_by_id(uint32_t id) {
     pthread_mutex_lock(&g_clip_lock);
-    ClipItem *it = &g_clip_items[idx];
+    ClipItem *it = NULL;
+    for (int i = 0; i < g_clip_count; i++) {
+        if (g_clip_items[i].m.id == id) { it = &g_clip_items[i]; break; }
+    }
+    if (!it) {
+        pthread_mutex_unlock(&g_clip_lock);
+        return NULL;
+    }
     if (it->thumb_surf) {
-        cairo_surface_t *s = it->thumb_surf;
+        cairo_surface_t *s = cairo_surface_reference(it->thumb_surf);
         pthread_mutex_unlock(&g_clip_lock);
         return s;
     }
     if (!it->thumb_px && !it->thumb_tried && it->m.kind == CLIP_IMAGE) {
         it->thumb_tried = true;
-        uint32_t id = it->m.id;
         pthread_mutex_unlock(&g_clip_lock);
         uint32_t *px = clip_load_thumb_file(clip_dir(), id);
         pthread_mutex_lock(&g_clip_lock);
-        if (px) it->thumb_px = px;
-        else it->thumb_failed = true;
+        /* Re-locate item by ID after re-acquiring lock; never reuse old `it`. */
+        it = NULL;
+        for (int i = 0; i < g_clip_count; i++) {
+            if (g_clip_items[i].m.id == id) { it = &g_clip_items[i]; break; }
+        }
+        if (!it) {
+            pthread_mutex_unlock(&g_clip_lock);
+            free(px);
+            return NULL;
+        }
+        if (px) {
+            if (!it->thumb_surf && !it->thumb_px) it->thumb_px = px;
+            else free(px);
+        } else {
+            it->thumb_failed = true;
+        }
     }
-    if (it->thumb_px) {
-        it->thumb_surf = cairo_image_surface_create_for_data(
-            (unsigned char *)it->thumb_px, CAIRO_FORMAT_ARGB32,
-            CLIP_THUMB_W, CLIP_THUMB_H, CLIP_THUMB_W * 4);
-        cairo_surface_t *s = it->thumb_surf;
+    if (it->thumb_surf) {
+        cairo_surface_t *s = cairo_surface_reference(it->thumb_surf);
         pthread_mutex_unlock(&g_clip_lock);
         return s;
+    }
+    if (it->thumb_px) {
+        uint32_t *px = it->thumb_px;
+        cairo_surface_t *s = cairo_image_surface_create_for_data(
+            (unsigned char *)px, CAIRO_FORMAT_ARGB32,
+            CLIP_THUMB_W, CLIP_THUMB_H, CLIP_THUMB_W * 4);
+        if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS ||
+            cairo_surface_set_user_data(s, &g_clip_px_key, px, free) != CAIRO_STATUS_SUCCESS) {
+            cairo_surface_destroy(s);
+            pthread_mutex_unlock(&g_clip_lock);
+            return NULL;
+        }
+        /* Backing pixel buffer is now lifetime-bound to `s`. */
+        it->thumb_px = NULL;
+        it->thumb_surf = s;
+        cairo_surface_t *ret = cairo_surface_reference(s);
+        pthread_mutex_unlock(&g_clip_lock);
+        return ret;
     }
     pthread_mutex_unlock(&g_clip_lock);
     return NULL;
@@ -1204,6 +1424,11 @@ static void draw_clip_preview_body(cairo_t *cr, double x, double y, double w, do
         return;
     }
     pthread_mutex_lock(&g_clip_lock);
+    if (idx >= g_clip_count) {
+        pthread_mutex_unlock(&g_clip_lock);
+        g_clip_preview = false;
+        return;
+    }
     ClipMeta m = g_clip_items[idx].m;
     pthread_mutex_unlock(&g_clip_lock);
 
@@ -1316,6 +1541,8 @@ static void draw_clip_preview_body(cairo_t *cr, double x, double y, double w, do
 
 static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, double a) {
     if (a <= 0.01) return;
+    clip_drain_orphan_surfs();
+    clip_sync_filter_if_stale();
 
     set_color(cr, with_alpha(g_pal.fg, 0.10 * a));
     cairo_rectangle(cr, x + 14.0, y, w - 28.0, 1.0);
@@ -1389,6 +1616,10 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
             if (fi >= g_clip_nfilt) break;
             int idx = g_clip_filt[fi];
             pthread_mutex_lock(&g_clip_lock);
+            if (idx < 0 || idx >= g_clip_count) {
+                pthread_mutex_unlock(&g_clip_lock);
+                continue;
+            }
             ClipMeta m = g_clip_items[idx].m;
             pthread_mutex_unlock(&g_clip_lock);
 
@@ -1403,7 +1634,7 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
 
             if (m.kind == CLIP_IMAGE) {
                 clip_draw_checker(cr, cx, cy, CLIP_CARD_W, CLIP_CARD_H, 4.0);
-                cairo_surface_t *ts = clip_item_surface(idx);
+                cairo_surface_t *ts = clip_item_surface_by_id(m.id);
                 if (ts) {
                     cairo_save(cr);
                     rounded_rect(cr, cx, cy, CLIP_CARD_W, CLIP_CARD_H, 4.0);
@@ -1414,6 +1645,7 @@ static void draw_clip_body(cairo_t *cr, double x, double y, double w, double h, 
                     cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
                     cairo_paint_with_alpha(cr, (sel ? 1.0 : 0.92) * a);
                     cairo_restore(cr);
+                    cairo_surface_destroy(ts);
                 } else {
                     draw_ln_text_c(cr, "\uf03e", g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
                                    16.0, cx + CLIP_CARD_W * 0.5, cy + CLIP_CARD_H * 0.5, with_alpha(g_pal.fg, 0.25 * a));

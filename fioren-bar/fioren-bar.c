@@ -10,6 +10,7 @@
 #include <pango/pangocairo.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,9 +31,8 @@
 #include "fractional-scale-v1-client-protocol.h"
 
 #define MAX_TAGS 26
-#define MAX_HITS 96
+#define MAX_HITS 128
 #define CAVA_BARS 9
-#define MANUAL_PAUSE_FILE "/tmp/waybar_manual_pause"
 
 typedef struct {
     double r, g, b, a;
@@ -183,7 +183,6 @@ typedef struct {
     char path[160];
 } ProfileState;
 
-#define WEATHER_CACHE "/tmp/fioren-weather"
 #define PROFILE_STATE_FILE "/etc/fioren-power-profile"
 
 typedef struct {
@@ -343,7 +342,7 @@ static double g_scroll_acc_bl = 0.0;
 static double g_scroll_acc_wp = 0.0;
 static double g_scroll_acc_clip = 0.0;
 static bool g_clock_alt = false;
-static bool g_dirty = true;
+static _Atomic bool g_dirty = true;
 
 /* Forward declarations for notify.h (included after g_frac_listener) */
 static void osd_show_volume(int vol, bool muted);
@@ -376,6 +375,9 @@ static void nt_dock_set_blend_alpha(double a);
 static void nt_dock_clear_blend(void);
 static void nt_dock_handoff_from_panel(double cur_w, double cur_ext_h,
                                        double target_w, double target_h, double start_a);
+static void cc_refresh_state(bool force);
+static void cc_mcache_invalidate(void);
+static int cc_split_poll_ms(void);
 
 /* Wayland VSync frame callback for smooth animations & drain bar */
 static struct wl_callback *g_frame_cb = NULL;
@@ -400,20 +402,22 @@ static bool g_media_seek_dragging = false;
 static double g_media_seek_x = 0.0;
 static double g_media_seek_w = 100.0;
 static double g_media_seek_hov_x = 0.0;
+static double g_media_seek_last_x = 0.0;
 static double g_media_pos_sec = 0.0;
 static double g_media_pos_ts = 0.0;
 #define MEDIA_CARD_W 432.0
 #define MEDIA_CARD_H 104.0
-#define MEDIA_ART_TMP "/tmp/fioren-bar-art.img"
 static cairo_surface_t *g_media_art_surf = NULL;
 static char g_media_art_loaded_url[512] = "";
 static time_t g_media_art_mtime = 0;
 static pid_t g_media_art_pid = -1;
+static double g_media_art_start_ts = 0.0;
 static char g_media_art_fetch_url[512] = "";
 static char g_media_art_failed_url[512] = "";
 static int g_cava_bars[CAVA_BARS];
 static bool g_cava_live = false;
 static bool g_cava_show = false; /* true when live stream active or manual-pause flat bars */
+static int g_has_cava = -1;      /* cached $PATH lookup: -1=unknown, 0=no, 1=yes */
 static int g_pctl_fd = -1;
 static pid_t g_pctl_pid = -1;
 static char g_pctl_buf[2048];
@@ -456,11 +460,6 @@ static void on_sig(int sig) {
         g_open_power = 1;
     else
         g_running = 0;
-}
-
-static void on_sigchld(int sig) {
-    (void)sig;
-    while (waitpid(-1, NULL, WNOHANG) > 0) {}
 }
 
 static Color hex_color(const char *s, double alpha) {
@@ -516,28 +515,172 @@ static void load_palette(void) {
     g_pal_gen++;
 }
 
+/* Double-fork fire-and-forget subprocess spawners so we never need a global SIGCHLD
+ * reaper (which would race with tracked children's waitpid() and clobber errno).
+ * Environment sanitization runs inside /bin/sh after exec() to avoid non-async-signal-safe
+ * setenv/unsetenv calls in a forked child of a multithreaded process. */
 static void spawn_cmd(const char *cmd) {
+    if (!cmd || !cmd[0]) return;
+    static const char k_spawn_wrap[] =
+        "unset ELECTRON_RUN_AS_NODE ELECTRON_NO_ATTACH_CONSOLE "
+        "VSCODE_IPC_HOOK_CLI VSCODE_NLS_CONFIG VSCODE_CODE_CACHE_PATH; "
+        "export NIXOS_OZONE_WL=\"${NIXOS_OZONE_WL:-1}\" "
+        "ELECTRON_OZONE_PLATFORM_HINT=\"${ELECTRON_OZONE_PLATFORM_HINT:-auto}\" "
+        "MOZ_ENABLE_WAYLAND=\"${MOZ_ENABLE_WAYLAND:-1}\" "
+        "GDK_BACKEND=\"${GDK_BACKEND:-wayland}\" "
+        "GTK_THEME=\"${GTK_THEME:-Adwaita:dark}\" "
+        "GSETTINGS_BACKEND=\"${GSETTINGS_BACKEND:-keyfile}\" "
+        "QT_QPA_PLATFORM=\"${QT_QPA_PLATFORM:-wayland}\"; "
+        "exec /bin/sh -c \"$1\"";
     pid_t pid = fork();
+    if (pid < 0) return;
     if (pid == 0) {
-        setsid();
-        signal(SIGPIPE, SIG_DFL);
-        signal(SIGCHLD, SIG_DFL);
-        unsetenv("ELECTRON_RUN_AS_NODE");
-        unsetenv("ELECTRON_NO_ATTACH_CONSOLE");
-        unsetenv("VSCODE_IPC_HOOK_CLI");
-        unsetenv("VSCODE_NLS_CONFIG");
-        unsetenv("VSCODE_CODE_CACHE_PATH");
-        setenv("NIXOS_OZONE_WL", "1", 0);
-        setenv("ELECTRON_OZONE_PLATFORM_HINT", "auto", 0);
-        setenv("MOZ_ENABLE_WAYLAND", "1", 0);
-        setenv("GDK_BACKEND", "wayland", 0);
-        setenv("GTK_THEME", "Adwaita:dark", 0);
-        setenv("GSETTINGS_BACKEND", "keyfile", 0);
-        setenv("QT_QPA_PLATFORM", "wayland", 0);
-        execl("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
-        _exit(127);
+        pid_t gp = fork();
+        if (gp == 0) {
+            setsid();
+            signal(SIGPIPE, SIG_DFL);
+            signal(SIGCHLD, SIG_DFL);
+            execl("/bin/sh", "/bin/sh", "-c", k_spawn_wrap, "_", cmd, (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+static void spawn_argv_detached(char *const argv[]) {
+    if (!argv || !argv[0]) return;
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        pid_t gp = fork();
+        if (gp == 0) {
+            setsid();
+            signal(SIGPIPE, SIG_DFL);
+            signal(SIGCHLD, SIG_DFL);
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, STDIN_FILENO);
+                dup2(dn, STDOUT_FILENO);
+                dup2(dn, STDERR_FILENO);
+                if (dn > STDERR_FILENO) close(dn);
+            }
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+/* Reap a tracked child process with bounded escalation so stops never leak zombies or hang. */
+static void reap_child_bounded(pid_t pid) {
+    if (pid <= 0) return;
+    int st = 0;
+    pid_t wr = waitpid(pid, &st, WNOHANG);
+    if (wr == pid || (wr < 0 && errno == ECHILD)) return;
+    if (kill(pid, SIGTERM) < 0 && errno == EPERM) {
+        /* Privileged child (e.g. setuid helper): cannot signal, never block Wayland thread. */
+        return;
+    }
+    for (int i = 0; i < 10; i++) {
+        wr = waitpid(pid, &st, WNOHANG);
+        if (wr == pid || (wr < 0 && errno == ECHILD)) return;
+        struct timespec ts = { 0, 5000000 }; /* 5 ms */
+        nanosleep(&ts, NULL);
+    }
+    if (kill(pid, SIGKILL) < 0 && errno == EPERM) return;
+    for (int i = 0; i < 40; i++) {
+        wr = waitpid(pid, &st, WNOHANG);
+        if (wr == pid || (wr < 0 && errno == ECHILD)) return;
+        struct timespec ts = { 0, 5000000 }; /* 5 ms */
+        nanosleep(&ts, NULL);
     }
 }
+
+/* Run an argument vector directly (no shell) and capture stdout up to timeout_ms. */
+static bool run_cmd_capture_timeout(char *const argv[], char *out, size_t cap, int timeout_ms) {
+    if (!argv || !argv[0] || !out || cap == 0) return false;
+    out[0] = 0;
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC | O_NONBLOCK) < 0) return false;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]); close(pfd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        int fl = fcntl(pfd[1], F_GETFL, 0);
+        if (fl >= 0) fcntl(pfd[1], F_SETFL, fl & ~O_NONBLOCK);
+        if (pfd[0] != STDOUT_FILENO) close(pfd[0]);
+        if (pfd[1] == STDOUT_FILENO) {
+            fcntl(STDOUT_FILENO, F_SETFD, 0);
+        } else {
+            dup2(pfd[1], STDOUT_FILENO);
+            close(pfd[1]);
+        }
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            if (dn != STDIN_FILENO) dup2(dn, STDIN_FILENO);
+            if (dn != STDERR_FILENO) dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+
+    double deadline = anim_now_sec() + (double)(timeout_ms > 0 ? timeout_ms : 100) / 1000.0;
+    size_t len = 0;
+    bool eof = false;
+    while (len + 1 < cap) {
+        int rem_ms = (int)ceil((deadline - anim_now_sec()) * 1000.0);
+        if (rem_ms <= 0) break;
+        struct pollfd p = { .fd = pfd[0], .events = POLLIN };
+        int pr = poll(&p, 1, rem_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) break;
+        ssize_t r = read(pfd[0], out + len, cap - 1 - len);
+        if (r > 0) {
+            len += (size_t)r;
+        } else if (r == 0) {
+            eof = true;
+            break;
+        } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            break;
+        }
+    }
+    close(pfd[0]);
+    out[len] = 0;
+    if (eof) {
+        int st = 0;
+        pid_t wr = waitpid(pid, &st, WNOHANG);
+        if (wr == 0) reap_child_bounded(pid);
+    } else {
+        reap_child_bounded(pid);
+    }
+    return len > 0;
+}
+
+static void manual_pause_path(char *out, size_t cap) {
+    bar_runtime_path("waybar_manual_pause", out, cap);
+}
+
+static void weather_cache_path(char *out, size_t cap) {
+    bar_runtime_path("fioren-weather", out, cap);
+}
+
+static void media_art_tmp_path(char *out, size_t cap) {
+    bar_runtime_path("fioren-bar-art.img", out, cap);
+}
+
+static void state_save_str(const char *path, const char *val);
 
 /* ---- System readers (zero fork) ---- */
 
@@ -739,15 +882,8 @@ static void apply_profile_values(const char *acpi, const char *epp, bool save) {
             fclose(bf);
         }
     }
-    if (save && wrote) {
-        FILE *sf = fopen(PROFILE_STATE_FILE, "w");
-        if (sf) {
-            fprintf(sf, "%s\n", acpi);
-            fclose(sf);
-        } else {
-            fprintf(stderr, "fioren-bar: cannot save %s: %s\n", PROFILE_STATE_FILE, strerror(errno));
-        }
-    }
+    if (save && wrote)
+        state_save_str(PROFILE_STATE_FILE, acpi);
     if (wrote) {
         update_profile();
         osd_show_profile(g_prof.name);
@@ -777,8 +913,9 @@ static void set_profile_mode(int idx) {
 }
 
 static void read_weather_cache(void) {
-    char buf[32];
-    if (read_small_file(WEATHER_CACHE, buf, sizeof(buf)) && buf[0])
+    char wp[256], buf[32];
+    weather_cache_path(wp, sizeof(wp));
+    if (read_small_file(wp, buf, sizeof(buf)) && buf[0])
         snprintf(g_weather, sizeof(g_weather), "%s", buf);
 }
 
@@ -787,32 +924,43 @@ static void maybe_refresh_weather(void) {
     time_t now = time(NULL);
     if (now < g_weather_next) return;
     g_weather_next = now + g_cfg.weather_interval_sec;
-    char cmd[1200];
-    snprintf(cmd, sizeof(cmd),
-        "python3 -c '"
-        "import json,urllib.request\n"
+    char wp[256], lat_s[32], lon_s[32];
+    weather_cache_path(wp, sizeof(wp));
+    snprintf(lat_s, sizeof(lat_s), "%.4f", g_cfg.weather_lat);
+    snprintf(lon_s, sizeof(lon_s), "%.4f", g_cfg.weather_lon);
+    /* Preserves documented config.conf fallback coordinates when ipwho.is is unreachable,
+     * while writing the cache atomically into the user's private runtime directory. */
+    static const char weather_py[] =
+        "import json,os,sys,urllib.request\n"
+        "dst,fb_lat,fb_lon=sys.argv[1],float(sys.argv[2]),float(sys.argv[3])\n"
         "def get(u):\n"
-        "  with urllib.request.urlopen(u,timeout=4) as r: return json.loads(r.read().decode())\n"
+        "  with urllib.request.urlopen(u,timeout=4) as r: return json.loads(r.read(65536).decode())\n"
         "try:\n"
-        "  loc=get(\"https://ipwho.is/\")\n"
-        "  lat,lon=loc.get(\"latitude\"),loc.get(\"longitude\")\n"
+        "  loc=get('https://ipwho.is/')\n"
+        "  lat,lon=loc.get('latitude'),loc.get('longitude')\n"
         "except Exception:\n"
-        "  lat,lon=%.4f,%.4f\n"
-        "if lat is None or lon is None: lat,lon=%.4f,%.4f\n"
-        "cur=get(f\"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code,is_day\")[\"current\"]\n"
-        "t=round(cur[\"temperature_2m\"])\n"
-        "c=int(cur[\"weather_code\"])\n"
-        "day=int(cur.get(\"is_day\",1))==1\n"
-        "if c in (0,1): ico=\"\\U000f0599\" if day else \"\\U000f0594\"\n"
-        "elif c in (2,3,45,48): ico=\"\\ue303\" if day else \"\\ue346\"\n"
-        "elif c in (51,53,55,56,57,61,63,65,66,67,80,81,82): ico=\"\\ue306\" if day else \"\\ue331\"\n"
-        "elif c in (71,73,75,77,85,86): ico=\"\\ue30a\" if day else \"\\ue327\"\n"
-        "elif c in (95,96,99): ico=\"\\U000f0593\"\n"
-        "else: ico=\"\\ue302\"\n"
-        "open(\"/tmp/fioren-weather\",\"w\",encoding=\"utf-8\").write(f\"{ico} {t}\\u00b0\\n\")\n"
-        "' >/dev/null 2>&1",
-        g_cfg.weather_lat, g_cfg.weather_lon, g_cfg.weather_lat, g_cfg.weather_lon);
-    spawn_cmd(cmd);
+        "  lat,lon=fb_lat,fb_lon\n"
+        "if lat is None or lon is None: lat,lon=fb_lat,fb_lon\n"
+        "cur=get(f'https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code,is_day')['current']\n"
+        "t=round(cur['temperature_2m'])\n"
+        "c=int(cur['weather_code'])\n"
+        "day=int(cur.get('is_day',1))==1\n"
+        "if c in (0,1): ico='\\U000f0599' if day else '\\U000f0594'\n"
+        "elif c in (2,3,45,48): ico='\\ue303' if day else '\\ue346'\n"
+        "elif c in (51,53,55,56,57,61,63,65,66,67,80,81,82): ico='\\ue306' if day else '\\ue331'\n"
+        "elif c in (71,73,75,77,85,86): ico='\\ue30a' if day else '\\ue327'\n"
+        "elif c in (95,96,99): ico='\\U000f0593'\n"
+        "else: ico='\\ue302'\n"
+        "tmp=f'{dst}.tmp.{os.getpid()}'\n"
+        "fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
+        "try:\n"
+        "  with os.fdopen(fd,'w',encoding='utf-8') as f: f.write(f'{ico} {t}\\u00b0\\n')\n"
+        "  os.replace(tmp,dst)\n"
+        "except Exception:\n"
+        "  try: os.unlink(tmp)\n"
+        "  except OSError: pass\n";
+    char *const argv[] = { "python3", "-c", (char *)weather_py, wp, lat_s, lon_s, NULL };
+    spawn_argv_detached(argv);
 }
 
 static const char *backlight_icon(int pct) {
@@ -1165,12 +1313,24 @@ static int alsa_fill_pollfds(struct pollfd *dst, int cap) {
 static bool g_audio_restored = false;
 static double g_start_mono = 0.0;
 
+/* /etc/fioren-* state files are pre-created 0664 root:video inside root-owned /etc,
+ * so open in-place with O_NOFOLLOW|O_TRUNC instead of creating a temp file in /etc. */
 static void state_save_str(const char *path, const char *val) {
-    FILE *f = fopen(path, "w");
-    if (f) {
-        fprintf(f, "%s\n", val);
-        fclose(f);
+    char buf[160];
+    int len = snprintf(buf, sizeof(buf), "%s\n", val);
+    if (len <= 0 || len >= (int)sizeof(buf)) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0664);
+    if (fd < 0) return;
+    size_t off = 0;
+    while (off < (size_t)len) {
+        ssize_t w = write(fd, buf + off, (size_t)len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)w;
     }
+    close(fd);
 }
 
 static void save_audio_state(void) {
@@ -1521,7 +1681,7 @@ static void cava_stop(void) {
         g_cava_fd = -1;
     }
     if (g_cava_pid > 0) {
-        kill(g_cava_pid, SIGTERM);
+        reap_child_bounded(g_cava_pid);
         g_cava_pid = -1;
     }
     if (g_cava_conf[0]) {
@@ -1551,18 +1711,26 @@ static bool cmd_in_path(const char *cmd, char *out, size_t cap) {
 }
 
 static void cava_sync(void) {
-    char cava_bin[256] = "";
-    bool can_cava = cmd_in_path("cava", cava_bin, sizeof(cava_bin));
+    /* Fast path: zero syscalls on every main-loop iteration when no media is active. */
+    if (!g_media.active && g_cava_fd < 0 && !g_cava_live && !g_cava_show)
+        return;
+
+    if (g_has_cava < 0)
+        g_has_cava = cmd_in_path("cava", NULL, 0) ? 1 : 0;
     const char *method = NULL;
-    bool has_sock = can_cava && has_audio_daemon_sock(&method);
+    bool has_sock = (g_has_cava == 1) && has_audio_daemon_sock(&method);
 
     if (g_media.active && g_media.playing && has_sock) {
         g_cava_show = true;
         if (g_cava_fd >= 0 || time(NULL) < g_cava_retry_at)
             return;
-        snprintf(g_cava_conf, sizeof(g_cava_conf), "/tmp/fioren-bar-cava-%ld.conf", (long)getpid());
-        FILE *cf = fopen(g_cava_conf, "w");
+        char cname[64];
+        snprintf(cname, sizeof(cname), "fioren-bar-cava-%ld.conf", (long)getpid());
+        bar_runtime_path(cname, g_cava_conf, sizeof(g_cava_conf));
+        int cfd = open(g_cava_conf, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        FILE *cf = (cfd >= 0) ? fdopen(cfd, "w") : NULL;
         if (!cf) {
+            if (cfd >= 0) close(cfd);
             g_cava_conf[0] = 0;
             g_cava_retry_at = time(NULL) + 10;
             return;
@@ -1644,6 +1812,7 @@ static void cava_read(void) {
             g_cava_len = 0;
         ssize_t n = read(g_cava_fd, g_cava_buf + g_cava_len, sizeof(g_cava_buf) - 1 - g_cava_len);
         if (n < 0) {
+            if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             cava_stop();
             g_cava_show = false;
@@ -1706,9 +1875,11 @@ static void cava_read(void) {
 static void media_recompute_active(void) {
     bool playing = !strcmp(g_media.status, "Playing");
     bool paused = !strcmp(g_media.status, "Paused");
+    char mp[256];
+    manual_pause_path(mp, sizeof(mp));
     if (g_media.paused && playing)
-        unlink(MANUAL_PAUSE_FILE);
-    bool manual = paused && (access(MANUAL_PAUSE_FILE, F_OK) == 0);
+        unlink(mp);
+    bool manual = paused && (access(mp, F_OK) == 0);
     bool active = playing || manual;
     if (g_media.active != active || g_media.playing != playing || g_media.paused != paused) {
         g_media.active = active;
@@ -1725,7 +1896,7 @@ static void pctl_stop(void) {
         g_pctl_fd = -1;
     }
     if (g_pctl_pid > 0) {
-        kill(g_pctl_pid, SIGTERM);
+        reap_child_bounded(g_pctl_pid);
         g_pctl_pid = -1;
     }
     g_pctl_len = 0;
@@ -1824,6 +1995,7 @@ static void pctl_read(void) {
             g_pctl_len = 0;
         ssize_t n = read(g_pctl_fd, g_pctl_buf + g_pctl_len, sizeof(g_pctl_buf) - 1 - g_pctl_len);
         if (n < 0) {
+            if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             pctl_stop();
             g_pctl_retry_at = time(NULL) + 5;
@@ -1860,12 +2032,14 @@ static void pctl_read(void) {
 
 static void toggle_media_playpause(void) {
     if (!cmd_in_path("playerctl", NULL, 0)) return;
+    char mp[256];
+    manual_pause_path(mp, sizeof(mp));
     if (g_media.playing) {
-        FILE *f = fopen(MANUAL_PAUSE_FILE, "w");
-        if (f) fclose(f);
+        int fd = open(mp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) close(fd);
         spawn_cmd("playerctl play-pause");
     } else {
-        unlink(MANUAL_PAUSE_FILE);
+        unlink(mp);
         spawn_cmd("playerctl play-pause");
     }
 }
@@ -1981,7 +2155,7 @@ static void ipc_handle_line(const char *line) {
             g_wp_restored_once = true;
             char saved[384];
             if (read_small_file("/etc/fioren-wallpaper", saved, sizeof(saved)) &&
-                saved[0] && access(saved, R_OK) == 0) {
+                saved[0] && strpbrk(saved, "\r\n") == NULL && access(saved, R_OK) == 0) {
                 if (!got || strcmp(saved, wp) != 0) {
                     snprintf(g_ipc_wp_path, sizeof(g_ipc_wp_path), "%s", saved);
                     char cmd[420];
@@ -2030,6 +2204,7 @@ static void ipc_read(void) {
             g_ipc_len = 0;
         ssize_t n = read(g_ipc_fd, g_ipc_buf + g_ipc_len, sizeof(g_ipc_buf) - 1 - g_ipc_len);
         if (n < 0) {
+            if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             ipc_disconnect();
             return;
@@ -2044,6 +2219,8 @@ static void ipc_read(void) {
         while ((nl = strchr(start, '\n'))) {
             *nl = 0;
             ipc_handle_line(start);
+            /* ipc_handle_line may call ipc_send_cmd -> ipc_disconnect on write error. */
+            if (g_ipc_fd < 0) return;
             start = nl + 1;
         }
         size_t rem = strlen(start);
@@ -2193,14 +2370,14 @@ static void media_art_free(void) {
     g_media_art_loaded_url[0] = 0;
     g_media_art_mtime = 0;
     if (g_media_art_pid > 0) {
-        int st = 0;
-        if (waitpid(g_media_art_pid, &st, WNOHANG) == 0) {
-            kill(g_media_art_pid, SIGTERM);
-            waitpid(g_media_art_pid, &st, WNOHANG);
-        }
+        reap_child_bounded(g_media_art_pid);
         g_media_art_pid = -1;
     }
+    g_media_art_start_ts = 0.0;
     g_media_art_fetch_url[0] = 0;
+    char tmp[256];
+    media_art_tmp_path(tmp, sizeof(tmp));
+    unlink(tmp);
 }
 
 static int media_hex_val(int c) {
@@ -2226,14 +2403,24 @@ static void media_url_decode(const char *in, char *out, size_t cap) {
 static cairo_surface_t *media_decode_square_art(const char *path) {
     int iw = 0, ih = 0, comp = 0;
     unsigned char *src = stbi_load(path, &iw, &ih, &comp, 4);
-    if (!src || iw <= 0 || ih <= 0) {
+    if (!src || iw <= 0 || ih <= 0 || iw > 32767 || ih > 32767) {
         if (src) stbi_image_free(src);
         return NULL;
     }
     const int dst_sz = 160;
     cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dst_sz, dst_sz);
+    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surf);
+        stbi_image_free(src);
+        return NULL;
+    }
     unsigned char *dst = cairo_image_surface_get_data(surf);
     int stride = cairo_image_surface_get_stride(surf);
+    if (!dst || stride <= 0) {
+        cairo_surface_destroy(surf);
+        stbi_image_free(src);
+        return NULL;
+    }
 
     /* Center-crop cover scale so 16:9 YouTube thumbnails fill square frames cleanly. */
     int side = iw < ih ? iw : ih;
@@ -2241,10 +2428,10 @@ static cairo_surface_t *media_decode_square_art(const char *path) {
     int sy0 = (ih - side) / 2;
     for (int y = 0; y < dst_sz; y++) {
         int sy = sy0 + (y * side) / dst_sz;
-        uint32_t *row = (uint32_t *)(dst + y * stride);
+        uint32_t *row = (uint32_t *)(dst + (size_t)y * (size_t)stride);
         for (int x = 0; x < dst_sz; x++) {
             int sx = sx0 + (x * side) / dst_sz;
-            unsigned char *p = src + (sy * iw + sx) * 4;
+            unsigned char *p = src + ((size_t)sy * (size_t)iw + (size_t)sx) * 4;
             uint32_t a = p[3];
             uint32_t r = (p[0] * a + 127) / 255;
             uint32_t g = (p[1] * a + 127) / 255;
@@ -2258,13 +2445,18 @@ static cairo_surface_t *media_decode_square_art(const char *path) {
 }
 
 static void media_art_ensure(void) {
+    char art_tmp[256];
+    media_art_tmp_path(art_tmp, sizeof(art_tmp));
+
     if (g_media_art_pid > 0) {
         int st = 0;
-        if (waitpid(g_media_art_pid, &st, WNOHANG) == g_media_art_pid) {
+        pid_t wr = waitpid(g_media_art_pid, &st, WNOHANG);
+        if (wr == g_media_art_pid) {
             g_media_art_pid = -1;
+            g_media_art_start_ts = 0.0;
             if (WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
                 !strcmp(g_media_art_fetch_url, g_media.art_url)) {
-                cairo_surface_t *ns = media_decode_square_art(MEDIA_ART_TMP);
+                cairo_surface_t *ns = media_decode_square_art(art_tmp);
                 if (ns) {
                     if (g_media_art_surf) cairo_surface_destroy(g_media_art_surf);
                     g_media_art_surf = ns;
@@ -2276,6 +2468,18 @@ static void media_art_ensure(void) {
             } else {
                 snprintf(g_media_art_failed_url, sizeof(g_media_art_failed_url), "%s", g_media_art_fetch_url);
             }
+            g_media_art_fetch_url[0] = 0;
+        } else if (wr < 0 && errno == ECHILD) {
+            /* Defensively reset PID slot if child disappeared unexpectedly. */
+            g_media_art_pid = -1;
+            g_media_art_start_ts = 0.0;
+            g_media_art_fetch_url[0] = 0;
+        } else if (wr == 0 && g_media_art_start_ts > 0.0 &&
+                   (anim_now_sec() - g_media_art_start_ts) > 15.0) {
+            reap_child_bounded(g_media_art_pid);
+            g_media_art_pid = -1;
+            g_media_art_start_ts = 0.0;
+            snprintf(g_media_art_failed_url, sizeof(g_media_art_failed_url), "%s", g_media_art_fetch_url);
             g_media_art_fetch_url[0] = 0;
         }
     }
@@ -2319,18 +2523,43 @@ static void media_art_ensure(void) {
         snprintf(g_media_art_fetch_url, sizeof(g_media_art_fetch_url), "%s", g_media.art_url);
         pid_t pid = fork();
         if (pid == 0) {
-            int dn = open("/dev/null", O_WRONLY);
-            if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); close(dn); }
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            signal(SIGPIPE, SIG_DFL);
+            signal(SIGCHLD, SIG_DFL);
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, 0); dup2(dn, 1); dup2(dn, 2);
+                if (dn > 2) close(dn);
+            }
+            static const char fetch_py[] =
+                "import os,sys,urllib.request\n"
+                "url,dst=sys.argv[1],sys.argv[2]\n"
+                "tmp=f'{dst}.tmp.{os.getpid()}'\n"
+                "req=urllib.request.Request(url,headers={'User-Agent':'fioren-bar'})\n"
+                "with urllib.request.urlopen(req,timeout=5) as r:\n"
+                "  data=r.read(8*1024*1024+1)\n"
+                "if not data or len(data)>8*1024*1024: sys.exit(1)\n"
+                "fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
+                "try:\n"
+                "  with os.fdopen(fd,'wb') as f: f.write(data)\n"
+                "  os.replace(tmp,dst)\n"
+                "except Exception:\n"
+                "  try: os.unlink(tmp)\n"
+                "  except OSError: pass\n"
+                "  sys.exit(1)\n";
             char *const argv[] = {
-                "python3", "-c",
-                "import sys,urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])",
-                g_media_art_fetch_url, MEDIA_ART_TMP, NULL
+                "python3", "-c", (char *)fetch_py,
+                g_media_art_fetch_url, art_tmp, NULL
             };
             execvp("python3", argv);
             _exit(1);
         }
-        if (pid > 0) g_media_art_pid = pid;
-        else g_media_art_fetch_url[0] = 0;
+        if (pid > 0) {
+            g_media_art_pid = pid;
+            g_media_art_start_ts = anim_now_sec();
+        } else {
+            g_media_art_fetch_url[0] = 0;
+        }
         return;
     }
 
@@ -2409,13 +2638,14 @@ static void media_card_tick(void) {
     if (!g_media_seek_dragging && g_media_card_anim.cur > 0.05 && g_media.active &&
         g_media.length_us > 0 && (now - g_media_pos_ts) >= 1.0) {
         g_media_pos_ts = now;
-        FILE *fp = popen("playerctl position 2>/dev/null", "r");
-        if (fp) {
-            char buf[64];
-            if (fgets(buf, sizeof(buf), fp))
-                g_media_pos_sec = atof(buf);
-            pclose(fp);
-            g_dirty = true;
+        char buf[64];
+        char *const argv[] = { "playerctl", "position", NULL };
+        if (run_cmd_capture_timeout(argv, buf, sizeof(buf), 80)) {
+            double pos = atof(buf);
+            if (isfinite(pos) && pos >= 0.0) {
+                g_media_pos_sec = pos;
+                g_dirty = true;
+            }
         }
     }
     if (g_media_art_pid > 0) media_art_ensure();
@@ -2588,7 +2818,9 @@ static const struct wl_buffer_listener g_buf_listener = {
 };
 
 static ShmBuf *create_shm_buf(int w, int h) {
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || !g_shm) return NULL;
     int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
+    if (stride <= 0) return NULL;
     size_t size = (size_t)stride * (size_t)h;
     int fd = memfd_create("fioren-bar", MFD_CLOEXEC);
     if (fd < 0) return NULL;
@@ -2602,14 +2834,29 @@ static ShmBuf *create_shm_buf(int w, int h) {
         return NULL;
     }
     ShmBuf *sb = calloc(1, sizeof(*sb));
+    if (!sb) {
+        munmap(data, size);
+        close(fd);
+        return NULL;
+    }
     sb->data = data;
     sb->size = size;
     sb->w = w;
     sb->h = h;
     struct wl_shm_pool *pool = wl_shm_create_pool(g_shm, fd, (int32_t)size);
+    close(fd);
+    if (!pool) {
+        munmap(data, size);
+        free(sb);
+        return NULL;
+    }
     sb->buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
-    close(fd);
+    if (!sb->buf) {
+        munmap(data, size);
+        free(sb);
+        return NULL;
+    }
     wl_buffer_add_listener(sb->buf, &g_buf_listener, sb);
     return sb;
 }
@@ -2646,7 +2893,9 @@ static const struct wl_buffer_listener g_bar_slot_listener = {
 };
 
 static BarShmSlot *bar_slot_alloc(int w, int h) {
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || !g_shm) return NULL;
     int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
+    if (stride <= 0) return NULL;
     size_t size = (size_t)stride * (size_t)h;
     int fd = memfd_create("fioren-bar", MFD_CLOEXEC);
     if (fd < 0) return NULL;
@@ -2661,9 +2910,11 @@ static BarShmSlot *bar_slot_alloc(int w, int h) {
     s->h = h;
     s->stride = stride;
     struct wl_shm_pool *pool = wl_shm_create_pool(g_shm, fd, (int32_t)size);
+    close(fd);
+    if (!pool) { munmap(data, size); free(s); return NULL; }
     s->buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
-    close(fd);
+    if (!s->buf) { munmap(data, size); free(s); return NULL; }
     wl_buffer_add_listener(s->buf, &g_bar_slot_listener, s);
     return s;
 }
@@ -2801,12 +3052,15 @@ static void draw_panel_body_dispatch(cairo_t *cr, double x, double y, double w, 
 
 static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_paint) {
     time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
-    char clk_txt[64];
-    if (g_clock_alt)
-        strftime(clk_txt, sizeof(clk_txt), g_cfg.clock_format_alt, tm);
-    else
-        strftime(clk_txt, sizeof(clk_txt), g_cfg.clock_format, tm);
+    struct tm tm_buf;
+    struct tm *tm = localtime_r(&now, &tm_buf);
+    char clk_txt[64] = "";
+    if (tm) {
+        if (g_clock_alt)
+            strftime(clk_txt, sizeof(clk_txt), g_cfg.clock_format_alt, tm);
+        else
+            strftime(clk_txt, sizeof(clk_txt), g_cfg.clock_format, tm);
+    }
 
     const char *snd_ico = g_media.active
         ? (g_sound.muted ? "\U000f038a" : "\U000f0387")   /* 󰎊 / 󰎇 (speaker hidden when playing!) */
@@ -2997,8 +3251,10 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
                                                    (double)dw, (double)dh, start_a);
                         g_ln_prog = 0.0;
                         g_ln_animating = false;
-                        ln_free_entries();
-                        wp_free_all();
+                        /* Never block rendering on pthread_join() or wipe the launcher cache here;
+                         * signal cancellation and defer wp_free_all() to the main loop. */
+                        wp_request_cancel();
+                        g_wp_need_free = true;
                         clip_free_surfaces();
                     }
                     lt = 0.0;
@@ -3096,7 +3352,8 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
         g_nhits = 0;
 
         /* Clock */
-        g_hits[g_nhits++] = (HitBox){ x - 6.0, 0, clk_w + 12.0, hdr_h, HIT_CLOCK, 0 };
+        if (g_nhits < MAX_HITS)
+            g_hits[g_nhits++] = (HitBox){ x - 6.0, 0, clk_w + 12.0, hdr_h, HIT_CLOCK, 0 };
         draw_layout_left_vcenter(cr, l_clk, x, cy, g_pal.fg_clock);
         x += clk_w + g_cfg.sep_gap_l;
 
@@ -3130,7 +3387,7 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
             double gap_next = 0.0;
             if (i + 1 < nws)
                 gap_next = g_cfg.ws_pill_gap * fmax(ws_pill_t[i], ws_pill_t[i + 1]);
-            if (g_nhits < 64)
+            if (g_nhits < MAX_HITS)
                 g_hits[g_nhits++] = (HitBox){ x, 0, w + gap_next * 0.5, hdr_h, HIT_WS, i + 1 };
             x += w + gap_next;
         }
@@ -3202,7 +3459,7 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
                 cairo_fill(cr);
                 x += cava_w;
             }
-            if (g_nhits < 64 && x > mx0)
+            if (g_nhits < MAX_HITS && x > mx0)
                 g_hits[g_nhits++] = (HitBox){ mx0 + 2.0, 0, (x - mx0) + 2.0, hdr_h, HIT_MEDIA, 0 };
 
             /* Separator 3 */
@@ -3216,7 +3473,7 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
         }
 
         /* Network */
-        if (g_nhits < 64)
+        if (g_nhits < MAX_HITS)
             g_hits[g_nhits++] = (HitBox){ x - 4.0, 0, net_mod_w + 8.0, hdr_h, HIT_NET, 0 };
         draw_layout_left_vcenter(cr, l_net, x, cy, g_pal.fg);
         if (wf_portal_needed()) {
@@ -3251,7 +3508,7 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
                 }
                 if (l_bl) {
                     dx += g_cfg.drawer_gap;
-                    if (bat_e > 0.35 && g_nhits < 64)
+                    if (bat_e > 0.35 && g_nhits < MAX_HITS)
                         g_hits[g_nhits++] = (HitBox){ dx - 3.0, 0, bl_w + 6.0, hdr_h, HIT_BL, 0 };
                     draw_layout_left_vcenter(cr, l_bl, dx, cy, dc);
                     dx += bl_w;
@@ -3268,14 +3525,14 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
                 }
                 if (l_prof) {
                     dx += g_cfg.drawer_gap;
-                    if (bat_e > 0.35 && g_nhits < 64)
+                    if (bat_e > 0.35 && g_nhits < MAX_HITS)
                         g_hits[g_nhits++] = (HitBox){ dx - 3.0, 0, prof_w + 6.0, hdr_h, HIT_PROFILE, 0 };
                     draw_layout_left_vcenter(cr, l_prof, dx, cy, with_alpha(g_pal.fg, bat_e));
                     dx += prof_w;
                 }
                 cairo_restore(cr);
             }
-            if (g_nhits < 64)
+            if (g_nhits < MAX_HITS)
                 g_hits[g_nhits++] = (HitBox){ bx0 - 4.0, 0, bat_mod_w + 8.0, hdr_h, HIT_BAT, 0 };
             x += bat_mod_w;
         }
@@ -3444,10 +3701,12 @@ static bool bar_panel_open(void) {
 }
 
 static bool bar_needs_continuous_redraw(void) {
+    /* Media card open/close/seek transitions are already tracked in ui_anims_active();
+     * when settled open, position updates at 1 Hz without spinning at display refresh rate. */
     return g_ln_animating || g_ln_w_anim.anim || g_ln_h_anim.anim ||
            g_ln_content_a.anim || g_ln_sel_anim || g_wp_scroll.anim ||
            ui_anims_active() || nt_dock_needs_frame() || cc_split_needs_frame() ||
-           wf_needs_frame() || g_media_card_want || g_media_card_anim.cur > 0.005;
+           wf_needs_frame();
 }
 
 static void on_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
@@ -3657,9 +3916,12 @@ static void ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
     g_ptr_serial = serial;
     double x = wl_fixed_to_double(sx);
     double y = wl_fixed_to_double(sy);
-    nt_set_ptr_surface(surface, x, y);
-    if (nt_is_toast_surface(surface)) return;
     double ui_sc = bar_ui_scale();
+    if (nt_is_toast_surface(surface)) {
+        nt_set_ptr_surface(surface, x / ui_sc, y / ui_sc);
+        return;
+    }
+    nt_set_ptr_surface(surface, x, y);
     x = x / ui_sc - g_canvas_x_off;
     y /= ui_sc;
     g_ptr_x = x;
@@ -3683,16 +3945,17 @@ static void ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, wl_fix
     (void)data; (void)ptr; (void)time;
     double x = wl_fixed_to_double(sx);
     double y = wl_fixed_to_double(sy);
+    double ui_sc = bar_ui_scale();
     if (nt_ptr_is_toast()) {
-        nt_toast_motion(x, y);
+        nt_toast_motion(x / ui_sc, y / ui_sc);
         return;
     }
-    double ui_sc = bar_ui_scale();
     x = x / ui_sc - g_canvas_x_off;
     y /= ui_sc;
     g_ptr_x = x;
     g_ptr_y = y;
     if (g_media_seek_dragging) {
+        g_media_seek_last_x = x;
         media_seek_apply(x, false);
         return;
     }
@@ -3711,7 +3974,9 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             g_cc_drag_slider = -1;
             if (g_media_seek_dragging) {
                 g_media_seek_dragging = false;
-                media_seek_apply(g_ptr_x, true);
+                /* Use last in-surface drag coordinate so releasing after ptr_leave
+                 * does not jump the track to 0:00 via g_ptr_x == -1. */
+                media_seek_apply(g_media_seek_last_x, true);
                 update_hover();
             }
         }
@@ -3739,6 +4004,7 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             toggle_media_playpause();
         } else if (h->kind == HIT_MEDIA_SEEK) {
             g_media_seek_dragging = true;
+            g_media_seek_last_x = g_ptr_x;
             media_seek_apply(g_ptr_x, false);
         } else if (h->kind == HIT_NET) {
             ln_toggle_wifi();
@@ -3958,6 +4224,26 @@ static const struct wl_seat_listener g_seat_listener = {
     .name = seat_name,
 };
 
+#define MAX_WL_OUTPUTS 16
+typedef struct {
+    uint32_t name;
+    struct wl_output *out;
+    int scale;
+} BarOutput;
+static BarOutput g_outputs[MAX_WL_OUTPUTS];
+static int g_noutputs = 0;
+
+static void outputs_recompute_scale(void) {
+    int mx = 1;
+    for (int i = 0; i < g_noutputs; i++) {
+        if (g_outputs[i].scale > mx) mx = g_outputs[i].scale;
+    }
+    if (mx != g_output_scale) {
+        g_output_scale = mx;
+        g_dirty = true;
+    }
+}
+
 static void output_geom(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph,
                         int32_t sub, const char *mk, const char *md, int32_t tr) {
     (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr;
@@ -3967,11 +4253,15 @@ static void output_mode(void *d, struct wl_output *o, uint32_t f, int32_t w, int
 }
 static void output_done(void *d, struct wl_output *o) { (void)d; (void)o; }
 static void output_scale(void *d, struct wl_output *o, int32_t factor) {
-    (void)d; (void)o;
-    if (factor > 0 && factor != g_output_scale) {
-        g_output_scale = factor;
-        g_dirty = true;
+    (void)d;
+    if (factor <= 0) return;
+    for (int i = 0; i < g_noutputs; i++) {
+        if (g_outputs[i].out == o) {
+            g_outputs[i].scale = factor;
+            break;
+        }
     }
+    outputs_recompute_scale();
 }
 
 static const struct wl_output_listener g_output_listener = {
@@ -4028,8 +4318,13 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
         g_seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5);
         wl_seat_add_listener(g_seat, &g_seat_listener, NULL);
     } else if (!strcmp(iface, wl_output_interface.name)) {
-        struct wl_output *out = wl_registry_bind(reg, name, &wl_output_interface, ver < 2 ? ver : 2);
-        wl_output_add_listener(out, &g_output_listener, NULL);
+        if (g_noutputs < MAX_WL_OUTPUTS) {
+            struct wl_output *out = wl_registry_bind(reg, name, &wl_output_interface, ver < 2 ? ver : 2);
+            if (out) {
+                g_outputs[g_noutputs++] = (BarOutput){ .name = name, .out = out, .scale = 1 };
+                wl_output_add_listener(out, &g_output_listener, NULL);
+            }
+        }
     } else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) {
         g_layer_shell_ver = ver < 4 ? ver : 4;
         g_layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, g_layer_shell_ver);
@@ -4042,7 +4337,19 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
     }
 }
 
-static void reg_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
+static void reg_remove(void *d, struct wl_registry *r, uint32_t n) {
+    (void)d; (void)r;
+    for (int i = 0; i < g_noutputs; i++) {
+        if (g_outputs[i].name == n) {
+            wl_output_destroy(g_outputs[i].out);
+            for (int j = i; j + 1 < g_noutputs; j++)
+                g_outputs[j] = g_outputs[j + 1];
+            g_noutputs--;
+            outputs_recompute_scale();
+            break;
+        }
+    }
+}
 
 static const struct wl_registry_listener g_reg_listener = {
     .global = reg_global,
@@ -4062,7 +4369,6 @@ int main(void) {
     signal(SIGRTMIN + 6, on_sig);
     signal(SIGRTMIN + 7, on_sig);
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGCHLD, on_sigchld);
 
     g_start_mono = anim_now_sec();
     load_palette();
@@ -4169,6 +4475,8 @@ int main(void) {
                 }
             }
             nt_apply_config_geom();
+            cc_mcache_invalidate();
+            g_has_cava = -1;
             g_dirty = true;
         }
         if (g_toggle_launcher) {
@@ -4210,7 +4518,14 @@ int main(void) {
             }
         }
         ln_tick_anim();
+        clip_drain_orphan_surfs();
+        if (g_wp_need_free) {
+            g_wp_need_free = false;
+            wp_free_all();
+        }
         wp_poll_pending_pal();
+        if (g_ln_open && g_ln_mode == 4 && !g_ln_animating)
+            cc_refresh_state(false);
         if (anim_tick(&g_wp_scroll)) g_dirty = true;
         ln_kbd_repeat_tick();
         if (ui_anims_tick()) g_dirty = true;
@@ -4247,8 +4562,9 @@ int main(void) {
         }
 
         time_t now = time(NULL);
-        struct tm *tm = localtime(&now);
-        if (tm->tm_min != last_min) {
+        struct tm tm_buf;
+        struct tm *tm = localtime_r(&now, &tm_buf);
+        if (tm && tm->tm_min != last_min) {
             last_min = tm->tm_min;
             g_dirty = true;
         }
@@ -4329,13 +4645,34 @@ int main(void) {
         media_card_tick();
         nt_tick_and_render();
         if (g_dirty) render();
-        if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) break;
+        if (g_wp_need_free) {
+            g_wp_need_free = false;
+            wp_free_all();
+        }
+
+        while (wl_display_prepare_read(g_dpy) != 0) {
+            if (wl_display_dispatch_pending(g_dpy) < 0) {
+                g_running = 0;
+                break;
+            }
+        }
+        if (!g_running) break;
+
+        bool wl_need_write = false;
+        if (wl_display_flush(g_dpy) < 0) {
+            if (errno == EAGAIN) {
+                wl_need_write = true;
+            } else {
+                wl_display_cancel_read(g_dpy);
+                break;
+            }
+        }
 
         struct pollfd fds[16];
         int idx_ipc = -1, idx_pctl = -1, idx_cava = -1, idx_nt = -1;
         int idx_alsa = -1, n_alsa = 0, idx_wf[2] = { -1, -1 };
         int nfds = 0;
-        fds[nfds++] = (struct pollfd){ .fd = wl_fd, .events = POLLIN };
+        fds[nfds++] = (struct pollfd){ .fd = wl_fd, .events = (short)(POLLIN | (wl_need_write ? POLLOUT : 0)) };
         if (g_ipc_fd >= 0) {
             idx_ipc = nfds;
             fds[nfds++] = (struct pollfd){ .fd = g_ipc_fd, .events = POLLIN };
@@ -4366,56 +4703,94 @@ int main(void) {
             nfds += n_alsa;
         }
 
+        int idle_ms = g_cfg.fast_poll_ms < 500 ? 500 : g_cfg.fast_poll_ms;
         int poll_ms = g_frame_cb ? 50
                     : (bar_needs_continuous_redraw() ? 8
-                    : (g_ln_open ? (g_kbd_rep_key ? 15 : g_cfg.fast_poll_ms) : g_cfg.fast_poll_ms));
+                    : (g_ln_open ? (g_kbd_rep_key ? 15 : g_cfg.fast_poll_ms) : idle_ms));
         int np = nt_poll_ms();
         if (np < poll_ms) poll_ms = np;
+        int csp = cc_split_poll_ms();
+        if (csp < poll_ms) poll_ms = csp;
         if (g_ln_open && ln_cursor_tick()) g_dirty = true;
         int pr = poll(fds, (nfds_t)nfds, poll_ms);
         if (pr < 0) {
+            wl_display_cancel_read(g_dpy);
             if (errno == EINTR) continue;
             break;
         }
-        if (fds[0].revents & (POLLERR | POLLHUP)) break;
-        if (fds[0].revents & POLLIN) {
-            if (wl_display_dispatch(g_dpy) < 0) break;
-        } else {
-            wl_display_dispatch_pending(g_dpy);
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            wl_display_cancel_read(g_dpy);
+            break;
         }
-        if (idx_ipc >= 0 && (fds[idx_ipc].revents & (POLLIN | POLLERR | POLLHUP)))
+        if (fds[0].revents & POLLIN) {
+            if (wl_display_read_events(g_dpy) < 0) break;
+            if (wl_display_dispatch_pending(g_dpy) < 0) break;
+        } else {
+            wl_display_cancel_read(g_dpy);
+        }
+        if (fds[0].revents & POLLOUT) {
+            if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) break;
+        }
+        if (idx_ipc >= 0 && (fds[idx_ipc].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)))
             ipc_read();
-        if (idx_pctl >= 0 && (fds[idx_pctl].revents & (POLLIN | POLLERR | POLLHUP)))
+        if (idx_pctl >= 0 && (fds[idx_pctl].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)))
             pctl_read();
-        if (idx_cava >= 0 && (fds[idx_cava].revents & (POLLIN | POLLERR | POLLHUP)))
+        if (idx_cava >= 0 && (fds[idx_cava].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)))
             cava_read();
-        if (idx_nt >= 0 && (fds[idx_nt].revents & POLLIN))
-            nt_drain_queue();
+        if (idx_nt >= 0) {
+            if (fds[idx_nt].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                pthread_mutex_lock(&g_nt_lock);
+                if (g_nt_pipe[0] >= 0) { close(g_nt_pipe[0]); g_nt_pipe[0] = -1; }
+                pthread_mutex_unlock(&g_nt_lock);
+            } else if (fds[idx_nt].revents & POLLIN) {
+                nt_drain_queue();
+            }
+        }
         for (int i = 0; i < 2; i++) {
-            if (idx_wf[i] >= 0 && (fds[idx_wf[i]].revents & (POLLIN | POLLERR | POLLHUP)))
+            if (idx_wf[i] >= 0 && (fds[idx_wf[i]].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)))
                 wf_job_read(i);
         }
         if (n_alsa > 0) {
+            bool alsa_bad = false;
+            for (int i = 0; i < n_alsa; i++) {
+                if (fds[idx_alsa + i].revents & (POLLERR | POLLHUP | POLLNVAL))
+                    alsa_bad = true;
+            }
             unsigned short rev = 0;
-            if (snd_mixer_poll_descriptors_revents(g_alsa_mx, &fds[idx_alsa], (unsigned int)n_alsa, &rev) == 0 &&
-                (rev & (POLLIN | POLLERR | POLLHUP))) {
+            if (alsa_bad || snd_mixer_poll_descriptors_revents(g_alsa_mx, &fds[idx_alsa], (unsigned int)n_alsa, &rev) < 0) {
+                alsa_close();
+                g_alsa_retry_at = time(NULL) + 2;
+            } else if (rev & (POLLERR | POLLHUP)) {
+                alsa_close();
+                g_alsa_retry_at = time(NULL) + 2;
+            } else if (rev & POLLIN) {
                 alsa_handle_events();
             }
         }
     }
 
+    /* Stop all worker threads and subprocesses BEFORE closing g_nt_pipe in nt_stop(). */
+    wp_free_all();
+    for (int i = 0; i < 40 && (atomic_load(&g_ln_wp_active_threads) > 0 ||
+                               atomic_load(&g_wp_active_threads) > 0); i++) {
+        struct timespec ts = { 0, 5000000 }; /* 5 ms */
+        nanosleep(&ts, NULL);
+    }
+    clip_shutdown();
     wf_job_stop(0);
     wf_job_stop(1);
     media_art_free();
-    nt_stop();
-    alsa_close();
     cava_stop();
     pctl_stop();
     ipc_disconnect();
-    clip_shutdown();
-    wp_free_all();
+    nt_stop();
+    alsa_close();
     ln_free_entries();
     ln_free_wp();
+    for (int i = 0; i < g_noutputs; i++) {
+        if (g_outputs[i].out) wl_output_destroy(g_outputs[i].out);
+    }
+    g_noutputs = 0;
     if (g_xkb_state) xkb_state_unref(g_xkb_state);
     if (g_xkb_keymap) xkb_keymap_unref(g_xkb_keymap);
     if (g_xkb_ctx) xkb_context_unref(g_xkb_ctx);

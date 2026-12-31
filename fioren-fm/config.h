@@ -2,13 +2,17 @@
 #define FIOREN_FM_CONFIG_H
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define FM_SYS_CONF "/etc/fioren-fm/config.conf"
 #define FM_THEME_COLORS "/tmp/fioren-theme/colors"
@@ -85,6 +89,7 @@ typedef struct {
 } FmStamp;
 
 static FmConfig g_cfg;
+static _Atomic int g_thumb_max_mb = 24;
 static FmStamp g_pal_stamp;
 static FmStamp g_cfg_stamp;
 static FmStamp g_user_cfg_stamp;
@@ -157,6 +162,30 @@ static void fm_expand_home(const char *in, char *out, size_t cap) {
     snprintf(out, cap, "%s", in);
 }
 
+static void fm_resolve_theme_colors(const char *spec, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (spec && spec[0] && strcasecmp(spec, "auto") != 0) {
+        fm_expand_home(spec, out, cap);
+        return;
+    }
+    const char *env = getenv("UNDERTERM_COLORS");
+    if (env && env[0]) {
+        snprintf(out, cap, "%s", env);
+        return;
+    }
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0]) {
+        snprintf(out, cap, "%s/fioren-theme/colors", rt);
+        if (access(out, R_OK) == 0) return;
+    }
+    if (access(FM_THEME_COLORS, R_OK) == 0) {
+        snprintf(out, cap, "%s", FM_THEME_COLORS);
+        return;
+    }
+    if (rt && rt[0]) snprintf(out, cap, "%s/fioren-theme/colors", rt);
+    else snprintf(out, cap, "%s", FM_THEME_COLORS);
+}
+
 static void fm_pal_defaults(FmPal *p) {
     p->bg     = fm_hex("#0B0B0C", 1.0);
     p->chrome = fm_hex("#0A0A0B", 1.0);
@@ -169,12 +198,23 @@ static void fm_pal_defaults(FmPal *p) {
     p->border = fm_hex("#3C3D3E", 0.48);
 }
 
-static void fm_load_palette(void) {
-    FmPal *p = &g_cfg.pal;
+static void fm_load_palette_into(FmConfig *cfg) {
+    FmPal *p = &cfg->pal;
     fm_pal_defaults(p);
-    g_pal_stamp = fm_stat_stamp(g_cfg.theme_colors);
-    FILE *f = fopen(g_cfg.theme_colors, "r");
-    if (!f) return;
+    char path[512];
+    fm_resolve_theme_colors(cfg->theme_colors, path, sizeof(path));
+    g_pal_stamp = fm_stat_stamp(path);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat sb;
+    uid_t me = geteuid();
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) ||
+        (sb.st_uid != me && sb.st_uid != 0)) {
+        close(fd);
+        return;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return; }
     char line[256];
     Color bg = p->bg, fg = p->fg, acc = p->accent, c8 = p->muted;
     bool got_bg = false, got_fg = false, got_acc = false;
@@ -205,44 +245,69 @@ static void fm_load_palette(void) {
     p->muted = fm_mix(p->fg, p->bg, 0.36, 1.0);
 }
 
+static void fm_load_palette(void) {
+    fm_load_palette_into(&g_cfg);
+}
+
 static bool fm_parse_bool(const char *v) {
     return !strcasecmp(v, "true") || !strcmp(v, "1") || !strcasecmp(v, "yes");
 }
 
-static void fm_cfg_defaults(void) {
-    memset(&g_cfg, 0, sizeof(g_cfg));
-    g_cfg.win_w = 1050;
-    g_cfg.win_h = 680;
-    g_cfg.sidebar_w = 205;
-    g_cfg.ui_scale = 1.40;
-    g_cfg.view_mode = VIEW_ICON;
-    g_cfg.icon_size = 72;
-    g_cfg.thumb_size = 128;
-    g_cfg.small_size = 22;
-    g_cfg.show_hidden = false;
-    g_cfg.folders_first = true;
-    g_cfg.sort_asc = true;
-    g_cfg.sort_col = SORT_NAME;
-    g_cfg.single_click = false;
-    g_cfg.use_trash = true;
-    g_cfg.confirm_delete = true;
-    g_cfg.show_thumbnails = true;
-    g_cfg.thumb_max_mb = 24;
-    g_cfg.jpeg_quality = 75;
-    snprintf(g_cfg.font_sans, sizeof(g_cfg.font_sans), "Inter");
-    snprintf(g_cfg.font_mono, sizeof(g_cfg.font_mono), "JetBrainsMono Nerd Font");
-    snprintf(g_cfg.terminal, sizeof(g_cfg.terminal), "underterm");
-    snprintf(g_cfg.theme_colors, sizeof(g_cfg.theme_colors), "%s", FM_THEME_COLORS);
-    fm_pal_defaults(&g_cfg.pal);
+static void fm_cfg_defaults_into(FmConfig *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->win_w = 1050;
+    cfg->win_h = 680;
+    cfg->sidebar_w = 205;
+    cfg->ui_scale = 1.40;
+    cfg->view_mode = VIEW_ICON;
+    cfg->icon_size = 72;
+    cfg->thumb_size = 128;
+    cfg->small_size = 22;
+    cfg->show_hidden = false;
+    cfg->folders_first = true;
+    cfg->sort_asc = true;
+    cfg->sort_col = SORT_NAME;
+    cfg->single_click = false;
+    cfg->use_trash = true;
+    cfg->confirm_delete = true;
+    cfg->show_thumbnails = true;
+    cfg->thumb_max_mb = 24;
+    cfg->jpeg_quality = 75;
+    snprintf(cfg->font_sans, sizeof(cfg->font_sans), "Inter");
+    snprintf(cfg->font_mono, sizeof(cfg->font_mono), "JetBrainsMono Nerd Font");
+    snprintf(cfg->terminal, sizeof(cfg->terminal), "underterm");
+    snprintf(cfg->theme_colors, sizeof(cfg->theme_colors), "auto");
+    fm_pal_defaults(&cfg->pal);
 }
 
-static void fm_cfg_load_file(const char *path) {
-    FILE *f = fopen(path, "r");
+/* Strip full-line comments and unquoted inline comments preceded by whitespace. */
+static void fm_strip_comment(char *line) {
+    char *p = line;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == '#') { *line = 0; return; }
+    char quote = 0;
+    for (char *q = p; *q; q++) {
+        if (quote) {
+            if (*q == quote) quote = 0;
+            continue;
+        }
+        if (*q == '"' || *q == '\'') {
+            quote = *q;
+            continue;
+        }
+        if (*q == '#' && q > line && isspace((unsigned char)q[-1])) {
+            *q = 0;
+            return;
+        }
+    }
+}
+
+static void fm_cfg_load_file_into(FmConfig *cfg, const char *path) {
+    FILE *f = fopen(path, "re");
     if (!f) return;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
-        char *hash = strchr(line, '#');
-        if (hash) *hash = 0;
+        fm_strip_comment(line);
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq = 0;
@@ -252,45 +317,48 @@ static void fm_cfg_load_file(const char *path) {
         fm_trim(k);
         fm_trim(v);
         if (!k[0]) continue;
-        if (!strcmp(k, "width")) { int x = atoi(v); g_cfg.win_w = x < 640 ? 640 : (x > 2560 ? 2560 : x); }
-        else if (!strcmp(k, "height")) { int x = atoi(v); g_cfg.win_h = x < 420 ? 420 : (x > 1600 ? 1600 : x); }
-        else if (!strcmp(k, "sidebar_width")) { int x = atoi(v); g_cfg.sidebar_w = x < 140 ? 140 : (x > 360 ? 360 : x); }
-        else if (!strcmp(k, "ui_scale")) { double s = atof(v); g_cfg.ui_scale = s < 0.75 ? 0.75 : (s > 2.5 ? 2.5 : s); }
+        if (!strcmp(k, "width")) { int x = atoi(v); cfg->win_w = x < 640 ? 640 : (x > 2560 ? 2560 : x); }
+        else if (!strcmp(k, "height")) { int x = atoi(v); cfg->win_h = x < 420 ? 420 : (x > 1600 ? 1600 : x); }
+        else if (!strcmp(k, "sidebar_width")) { int x = atoi(v); cfg->sidebar_w = x < 140 ? 140 : (x > 360 ? 360 : x); }
+        else if (!strcmp(k, "ui_scale")) {
+            double s = atof(v);
+            if (isfinite(s)) cfg->ui_scale = s < 0.75 ? 0.75 : (s > 2.5 ? 2.5 : s);
+        }
         else if (!strcmp(k, "view_mode")) {
-            if (!strcasecmp(v, "thumb") || !strcasecmp(v, "thumbnail")) g_cfg.view_mode = VIEW_THUMB;
-            else if (!strcasecmp(v, "compact")) g_cfg.view_mode = VIEW_COMPACT;
-            else if (!strcasecmp(v, "detail") || !strcasecmp(v, "detailed")) g_cfg.view_mode = VIEW_DETAIL;
-            else g_cfg.view_mode = VIEW_ICON;
+            if (!strcasecmp(v, "thumb") || !strcasecmp(v, "thumbnail")) cfg->view_mode = VIEW_THUMB;
+            else if (!strcasecmp(v, "compact")) cfg->view_mode = VIEW_COMPACT;
+            else if (!strcasecmp(v, "detail") || !strcasecmp(v, "detailed")) cfg->view_mode = VIEW_DETAIL;
+            else cfg->view_mode = VIEW_ICON;
         }
-        else if (!strcmp(k, "icon_size")) { int x = atoi(v); g_cfg.icon_size = x < 36 ? 36 : (x > 128 ? 128 : x); }
-        else if (!strcmp(k, "thumb_size")) { int x = atoi(v); g_cfg.thumb_size = x < 64 ? 64 : (x > 220 ? 220 : x); }
-        else if (!strcmp(k, "small_size")) { int x = atoi(v); g_cfg.small_size = x < 16 ? 16 : (x > 36 ? 36 : x); }
-        else if (!strcmp(k, "show_hidden")) g_cfg.show_hidden = fm_parse_bool(v);
-        else if (!strcmp(k, "folders_first")) g_cfg.folders_first = fm_parse_bool(v);
-        else if (!strcmp(k, "sort_order")) g_cfg.sort_asc = strcasecmp(v, "descending") != 0 && strcasecmp(v, "desc") != 0;
+        else if (!strcmp(k, "icon_size")) { int x = atoi(v); cfg->icon_size = x < 36 ? 36 : (x > 128 ? 128 : x); }
+        else if (!strcmp(k, "thumb_size")) { int x = atoi(v); cfg->thumb_size = x < 64 ? 64 : (x > 220 ? 220 : x); }
+        else if (!strcmp(k, "small_size")) { int x = atoi(v); cfg->small_size = x < 16 ? 16 : (x > 36 ? 36 : x); }
+        else if (!strcmp(k, "show_hidden")) cfg->show_hidden = fm_parse_bool(v);
+        else if (!strcmp(k, "folders_first")) cfg->folders_first = fm_parse_bool(v);
+        else if (!strcmp(k, "sort_order")) cfg->sort_asc = strcasecmp(v, "descending") != 0 && strcasecmp(v, "desc") != 0;
         else if (!strcmp(k, "sort_column")) {
-            if (!strcasecmp(v, "size")) g_cfg.sort_col = SORT_SIZE;
-            else if (!strcasecmp(v, "type")) g_cfg.sort_col = SORT_TYPE;
-            else if (!strcasecmp(v, "mtime") || !strcasecmp(v, "date")) g_cfg.sort_col = SORT_MTIME;
-            else g_cfg.sort_col = SORT_NAME;
+            if (!strcasecmp(v, "size")) cfg->sort_col = SORT_SIZE;
+            else if (!strcasecmp(v, "type")) cfg->sort_col = SORT_TYPE;
+            else if (!strcasecmp(v, "mtime") || !strcasecmp(v, "date")) cfg->sort_col = SORT_MTIME;
+            else cfg->sort_col = SORT_NAME;
         }
-        else if (!strcmp(k, "single_click")) g_cfg.single_click = fm_parse_bool(v);
-        else if (!strcmp(k, "use_trash")) g_cfg.use_trash = fm_parse_bool(v);
-        else if (!strcmp(k, "confirm_delete")) g_cfg.confirm_delete = fm_parse_bool(v);
-        else if (!strcmp(k, "show_thumbnails")) g_cfg.show_thumbnails = fm_parse_bool(v);
-        else if (!strcmp(k, "thumb_max_mb")) { int x = atoi(v); g_cfg.thumb_max_mb = x < 1 ? 1 : (x > 256 ? 256 : x); }
-        else if (!strcmp(k, "jpeg_quality")) { int x = atoi(v); g_cfg.jpeg_quality = x < 20 ? 20 : (x > 95 ? 95 : x); }
-        else if (!strcmp(k, "font_sans") && v[0]) snprintf(g_cfg.font_sans, sizeof(g_cfg.font_sans), "%s", v);
-        else if (!strcmp(k, "font_mono") && v[0]) snprintf(g_cfg.font_mono, sizeof(g_cfg.font_mono), "%s", v);
-        else if (!strcmp(k, "terminal") && v[0]) snprintf(g_cfg.terminal, sizeof(g_cfg.terminal), "%s", v);
-        else if (!strcmp(k, "theme_colors") && v[0]) snprintf(g_cfg.theme_colors, sizeof(g_cfg.theme_colors), "%s", v);
-        else if (!strcmp(k, "bookmark") && g_cfg.nbookmarks < FM_MAX_BOOKMARKS) {
+        else if (!strcmp(k, "single_click")) cfg->single_click = fm_parse_bool(v);
+        else if (!strcmp(k, "use_trash")) cfg->use_trash = fm_parse_bool(v);
+        else if (!strcmp(k, "confirm_delete")) cfg->confirm_delete = fm_parse_bool(v);
+        else if (!strcmp(k, "show_thumbnails")) cfg->show_thumbnails = fm_parse_bool(v);
+        else if (!strcmp(k, "thumb_max_mb")) { int x = atoi(v); cfg->thumb_max_mb = x < 1 ? 1 : (x > 256 ? 256 : x); }
+        else if (!strcmp(k, "jpeg_quality")) { int x = atoi(v); cfg->jpeg_quality = x < 20 ? 20 : (x > 95 ? 95 : x); }
+        else if (!strcmp(k, "font_sans") && v[0]) snprintf(cfg->font_sans, sizeof(cfg->font_sans), "%s", v);
+        else if (!strcmp(k, "font_mono") && v[0]) snprintf(cfg->font_mono, sizeof(cfg->font_mono), "%s", v);
+        else if (!strcmp(k, "terminal") && v[0]) snprintf(cfg->terminal, sizeof(cfg->terminal), "%s", v);
+        else if (!strcmp(k, "theme_colors") && v[0]) snprintf(cfg->theme_colors, sizeof(cfg->theme_colors), "%s", v);
+        else if (!strcmp(k, "bookmark") && cfg->nbookmarks < FM_MAX_BOOKMARKS) {
             char *sep = strchr(v, ':');
             if (sep) {
                 *sep = 0;
                 fm_trim(v);
                 fm_trim(sep + 1);
-                FmBookmark *bm = &g_cfg.bookmarks[g_cfg.nbookmarks++];
+                FmBookmark *bm = &cfg->bookmarks[cfg->nbookmarks++];
                 snprintf(bm->label, sizeof(bm->label), "%s", v);
                 fm_expand_home(sep + 1, bm->path, sizeof(bm->path));
             }
@@ -299,31 +367,57 @@ static void fm_cfg_load_file(const char *path) {
     fclose(f);
 }
 
-static void fm_load_bookmarks_file(const char *path) {
-    FILE *f = fopen(path, "r");
+static int fm_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void fm_uri_decode(const char *in, char *out, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; in[i] && j + 1 < cap; i++) {
+        if (in[i] == '%' && in[i + 1] && in[i + 2]) {
+            int a = fm_hex_digit(in[i + 1]), b = fm_hex_digit(in[i + 2]);
+            if (a >= 0 && b >= 0) {
+                char dec = (char)((a << 4) | b);
+                if (dec != '\0') out[j++] = dec;
+                i += 2;
+                continue;
+            }
+        }
+        out[j++] = in[i];
+    }
+    out[j] = 0;
+}
+
+static void fm_load_bookmarks_file_into(FmConfig *cfg, const char *path) {
+    FILE *f = fopen(path, "re");
     if (!f) return;
     char line[512];
-    while (fgets(line, sizeof(line), f) && g_cfg.nbookmarks < FM_MAX_BOOKMARKS) {
+    while (fgets(line, sizeof(line), f) && cfg->nbookmarks < FM_MAX_BOOKMARKS) {
         size_t n = strlen(line);
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
         if (!line[0]) continue;
         if (!strncmp(line, "file://", 7)) {
             char *sp = strchr(line + 7, ' ');
-            char url[384], lbl[64];
+            char raw_url[384], url[384], lbl[64];
             if (sp) {
                 *sp = 0;
-                snprintf(url, sizeof(url), "%s", line + 7);
+                snprintf(raw_url, sizeof(raw_url), "%s", line + 7);
+                fm_uri_decode(raw_url, url, sizeof(url));
                 snprintf(lbl, sizeof(lbl), "%s", sp + 1);
             } else {
-                snprintf(url, sizeof(url), "%s", line + 7);
+                snprintf(raw_url, sizeof(raw_url), "%s", line + 7);
+                fm_uri_decode(raw_url, url, sizeof(url));
                 const char *sl = strrchr(url, '/');
                 snprintf(lbl, sizeof(lbl), "%s", (sl && sl[1]) ? sl + 1 : url);
             }
             bool dup = false;
-            for (int i = 0; i < g_cfg.nbookmarks; i++)
-                if (!strcmp(g_cfg.bookmarks[i].path, url)) dup = true;
+            for (int i = 0; i < cfg->nbookmarks; i++)
+                if (!strcmp(cfg->bookmarks[i].path, url)) dup = true;
             if (!dup && access(url, F_OK) == 0) {
-                FmBookmark *bm = &g_cfg.bookmarks[g_cfg.nbookmarks++];
+                FmBookmark *bm = &cfg->bookmarks[cfg->nbookmarks++];
                 snprintf(bm->label, sizeof(bm->label), "%s", lbl);
                 snprintf(bm->path, sizeof(bm->path), "%s", url);
             }
@@ -333,15 +427,17 @@ static void fm_load_bookmarks_file(const char *path) {
 }
 
 static void fm_cfg_load_all(void) {
-    fm_cfg_defaults();
-    fm_cfg_load_file(FM_SYS_CONF);
+    /* Load into a staging struct so live reloads never expose half-zeroed state. */
+    FmConfig tmp;
+    fm_cfg_defaults_into(&tmp);
+    fm_cfg_load_file_into(&tmp, FM_SYS_CONF);
     char user_cfg[512];
     fm_expand_home("~/.config/fioren-fm/config.conf", user_cfg, sizeof(user_cfg));
-    fm_cfg_load_file(user_cfg);
+    fm_cfg_load_file_into(&tmp, user_cfg);
     g_cfg_stamp = fm_stat_stamp(FM_SYS_CONF);
     g_user_cfg_stamp = fm_stat_stamp(user_cfg);
 
-    if (g_cfg.nbookmarks == 0) {
+    if (tmp.nbookmarks == 0) {
         const char *defs[2][2] = {
             { "Walls", "/usr/share/wallpapers/Walls" },
             { "Projects", "~/Projects" },
@@ -349,8 +445,8 @@ static void fm_cfg_load_all(void) {
         for (int i = 0; i < 2; i++) {
             char ep[384];
             fm_expand_home(defs[i][1], ep, sizeof(ep));
-            if (access(ep, F_OK) == 0 && g_cfg.nbookmarks < FM_MAX_BOOKMARKS) {
-                FmBookmark *bm = &g_cfg.bookmarks[g_cfg.nbookmarks++];
+            if (access(ep, F_OK) == 0 && tmp.nbookmarks < FM_MAX_BOOKMARKS) {
+                FmBookmark *bm = &tmp.bookmarks[tmp.nbookmarks++];
                 snprintf(bm->label, sizeof(bm->label), "%s", defs[i][0]);
                 snprintf(bm->path, sizeof(bm->path), "%s", ep);
             }
@@ -358,8 +454,10 @@ static void fm_cfg_load_all(void) {
     }
     char gbm[512];
     fm_expand_home("~/.config/gtk-3.0/bookmarks", gbm, sizeof(gbm));
-    fm_load_bookmarks_file(gbm);
-    fm_load_palette();
+    fm_load_bookmarks_file_into(&tmp, gbm);
+    fm_load_palette_into(&tmp);
+    g_cfg = tmp;
+    atomic_store(&g_thumb_max_mb, g_cfg.thumb_max_mb);
 }
 
 #endif

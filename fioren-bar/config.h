@@ -147,13 +147,48 @@ static BarConfig g_cfg;
 static CfgStamp g_cfg_stamps[4];
 static int g_cava_fps_cur = 20;
 
+static void bar_runtime_path(const char *name, char *out, size_t cap) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0]) {
+        snprintf(out, cap, "%s/%s", rt, name);
+    } else {
+        snprintf(out, cap, "/tmp/%s-%u", name, (unsigned)getuid());
+    }
+}
+
+static void bar_thumb_cache_dir(char *out, size_t cap) {
+    bar_runtime_path("fioren-wall-thumbs", out, cap);
+}
+
+static void cfg_resolve_theme_export(const char *val, const char *fname, char *out, size_t cap) {
+    if (!cap) return;
+    out[0] = 0;
+    if (!val || !val[0]) return;
+    if (!strcasecmp(val, "auto")) {
+        if (!strcmp(fname, "colors")) {
+            const char *env = getenv("UNDERTERM_COLORS");
+            if (env && env[0]) {
+                snprintf(out, cap, "%s", env);
+                return;
+            }
+        }
+        const char *rt = getenv("XDG_RUNTIME_DIR");
+        if (rt && rt[0])
+            snprintf(out, cap, "%s/fioren-theme/%s", rt, fname);
+        else
+            snprintf(out, cap, "/tmp/fioren-theme-%u/%s", (unsigned)getuid(), fname);
+        return;
+    }
+    snprintf(out, cap, "%s", val);
+}
+
 static void cfg_set_defaults(void) {
     memset(&g_cfg, 0, sizeof(g_cfg));
 
     g_cfg.auto_palette = true;
     g_cfg.palette_saturation = 1.0;
-    snprintf(g_cfg.palette_export_underterm, sizeof(g_cfg.palette_export_underterm), "/tmp/fioren-theme/colors");
-    snprintf(g_cfg.palette_export_css, sizeof(g_cfg.palette_export_css), "/tmp/fioren-theme/colors-waybar.css");
+    snprintf(g_cfg.palette_export_underterm, sizeof(g_cfg.palette_export_underterm), "auto");
+    snprintf(g_cfg.palette_export_css, sizeof(g_cfg.palette_export_css), "auto");
 
     g_cfg.bg = hex_color("#0B0B0C", 1.0);
     g_cfg.fg = hex_color("#DBDCDE", 1.0);
@@ -335,7 +370,11 @@ static void cfg_apply_kv(const char *k, const char *v) {
     else if (!strcmp(k, "radius")) g_cfg.radius = cfg_clamp_d(atof(v), 0.0, 32.0);
     else if (!strcmp(k, "border_width")) g_cfg.border_w = cfg_clamp_d(atof(v), 0.0, 6.0);
     else if (!strcmp(k, "persistent_tags")) g_cfg.persistent_tags = cfg_clamp_i(atoi(v), 1, MAX_TAGS);
-    else if (!strcmp(k, "force_scale")) g_cfg.force_scale = atof(v);
+    else if (!strcmp(k, "force_scale")) {
+        double fs = atof(v);
+        if (!isfinite(fs) || fs <= 0.25) g_cfg.force_scale = 0.0;
+        else g_cfg.force_scale = cfg_clamp_d(fs, 0.5, 4.0);
+    }
 
     else if (!strcmp(k, "sep_h")) g_cfg.sep_h = cfg_clamp_d(atof(v), 2.0, 48.0);
     else if (!strcmp(k, "sep_w")) g_cfg.sep_w = cfg_clamp_d(atof(v), 0.5, 6.0);

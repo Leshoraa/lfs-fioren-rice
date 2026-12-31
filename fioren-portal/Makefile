@@ -2,8 +2,8 @@ CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter
 PREFIX  ?= /usr
 
-GIO_CFLAGS := $(shell pkg-config --cflags gio-2.0 glib-2.0)
-GIO_LIBS   := $(shell pkg-config --libs gio-2.0 glib-2.0)
+GIO_CFLAGS := $(shell pkg-config --cflags gio-unix-2.0 gio-2.0 glib-2.0)
+GIO_LIBS   := $(shell pkg-config --libs gio-unix-2.0 gio-2.0 glib-2.0)
 
 .PHONY: all install clean
 

@@ -19,10 +19,13 @@ typedef struct {
 #define CC_SPLIT_ANIM_CLOSE   0.26
 #define CC_CHG_STATE_FILE     "/etc/fioren-charge-limit"
 #define CC_CHG_LEGACY_FILE    "/etc/asus-battery-charge-threshold"
-#define CC_CHG_SOAK_FILE      "/tmp/fioren-charge-soak"
 #define CC_CHG_SOAK_SEC       7200
 
-/* g_cc_3d_mode, g_cc_expanded_app, g_cc_scroll, g_cc_drag_slider, g_cc_ngroups
+static void cc_soak_file_path(char *out, size_t cap) {
+    bar_runtime_path("fioren-charge-soak", out, cap);
+}
+
+/* g_cc_3d_mode, g_cc_expanded_app, g_cc_drag_slider, g_cc_ngroups
  * are declared in launcher.h / fioren-bar.c before this header is included. */
 static bool g_cc_bt_present = false;
 static bool g_cc_bt_on = false;
@@ -68,7 +71,6 @@ static double g_cc_scroll_max = 0.0;
 static double g_cc_scroll_last_ts = 0.0;
 
 static void cc_scroll_reset(void) {
-    g_cc_scroll = 0;
     g_cc_scroll_y = 0.0;
     g_cc_scroll_target = 0.0;
     g_cc_scroll_max = 0.0;
@@ -253,7 +255,9 @@ static void cc_write_charge_val(int val) {
     if (access(CC_CHG_LEGACY_FILE, W_OK) == 0)
         state_save_str(CC_CHG_LEGACY_FILE, buf);
     if (val == 80) {
-        unlink(CC_CHG_SOAK_FILE);
+        char sp[256];
+        cc_soak_file_path(sp, sizeof(sp));
+        unlink(sp);
         g_cc_chg_soak_rem = -1;
     }
     g_cc_chg_limit = val;
@@ -276,9 +280,11 @@ static void cc_restore_charge_limit(void) {
 /* Auto-revert 100% -> 80% after 2h (7200s) soaking at >= 99% on AC (matches Arch/LFS rule). */
 static void cc_tick_charge_soak(void) {
     if (!g_cc_chg_present || !g_cc_chg_bat_dir[0]) return;
+    char soak_path[256];
+    cc_soak_file_path(soak_path, sizeof(soak_path));
     if (g_cc_chg_limit != 100) {
         if (g_cc_chg_soak_rem >= 0) {
-            unlink(CC_CHG_SOAK_FILE);
+            unlink(soak_path);
             g_cc_chg_soak_rem = -1;
         }
         return;
@@ -292,12 +298,20 @@ static void cc_tick_charge_soak(void) {
         int64_t now = (int64_t)time(NULL);
         int64_t start = now;
         char tv[32] = "";
-        if (read_small_file(CC_CHG_SOAK_FILE, tv, sizeof(tv)) && tv[0]) {
+        if (read_small_file(soak_path, tv, sizeof(tv)) && tv[0]) {
             start = strtoll(tv, NULL, 10);
             if (start <= 0 || start > now) start = now;
         } else {
-            FILE *tf = fopen(CC_CHG_SOAK_FILE, "w");
-            if (tf) { fprintf(tf, "%lld\n", (long long)now); fclose(tf); }
+            int fd = open(soak_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                char line[32];
+                int ln = snprintf(line, sizeof(line), "%lld\n", (long long)now);
+                if (ln > 0) {
+                    ssize_t ign = write(fd, line, (size_t)ln);
+                    (void)ign;
+                }
+                close(fd);
+            }
         }
         int64_t rem = (int64_t)CC_CHG_SOAK_SEC - (now - start);
         if (rem <= 0) {
@@ -308,7 +322,7 @@ static void cc_tick_charge_soak(void) {
         }
     } else {
         if (g_cc_chg_soak_rem >= 0) {
-            unlink(CC_CHG_SOAK_FILE);
+            unlink(soak_path);
             g_cc_chg_soak_rem = -1;
         }
     }
@@ -333,25 +347,23 @@ static bool cc_apply_bt_state(bool on) {
             }
         }
     }
+    /* Fallback to asynchronous non-shell helper so bluetoothctl/rfkill can never stall the bar UI. */
     if (access("/usr/sbin/rfkill", X_OK) == 0) {
-        if (system(on ? "/usr/sbin/rfkill unblock bluetooth >/dev/null 2>&1"
-                      : "/usr/sbin/rfkill block bluetooth >/dev/null 2>&1") == 0) {
-            cc_refresh_bt();
-            return true;
-        }
+        char *const argv[] = { "/usr/sbin/rfkill", on ? "unblock" : "block", "bluetooth", NULL };
+        spawn_argv_detached(argv);
+        g_cc_bt_on = on;
+        return true;
     } else if (access("/usr/bin/rfkill", X_OK) == 0) {
-        if (system(on ? "/usr/bin/rfkill unblock bluetooth >/dev/null 2>&1"
-                      : "/usr/bin/rfkill block bluetooth >/dev/null 2>&1") == 0) {
-            cc_refresh_bt();
-            return true;
-        }
+        char *const argv[] = { "/usr/bin/rfkill", on ? "unblock" : "block", "bluetooth", NULL };
+        spawn_argv_detached(argv);
+        g_cc_bt_on = on;
+        return true;
     }
     if (access("/usr/bin/bluetoothctl", X_OK) == 0) {
-        if (system(on ? "/usr/bin/bluetoothctl power on >/dev/null 2>&1"
-                      : "/usr/bin/bluetoothctl power off >/dev/null 2>&1") == 0) {
-            g_cc_bt_on = on;
-            return true;
-        }
+        char *const argv[] = { "/usr/bin/bluetoothctl", "power", on ? "on" : "off", NULL };
+        spawn_argv_detached(argv);
+        g_cc_bt_on = on;
+        return true;
     }
     return false;
 }
@@ -366,32 +378,38 @@ static void cc_restore_bt(void) {
         cc_apply_bt_state(want_on);
 }
 
+static bool cc_valid_ifname(const char *s) {
+    if (!s || !s[0] || strlen(s) > 32) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (!isalnum(*p) && *p != '_' && *p != '-' && *p != '.')
+            return false;
+    }
+    return true;
+}
+
 static void cc_refresh_ssid(void) {
     g_cc_wifi_ssid[0] = 0;
     if (g_net.type == 2) {
         snprintf(g_cc_wifi_ssid, sizeof(g_cc_wifi_ssid), "Ethernet");
         return;
     }
-    if (g_net.type != 1 || !g_net.ifname[0]) {
+    if (g_net.type != 1 || !cc_valid_ifname(g_net.ifname)) {
         snprintf(g_cc_wifi_ssid, sizeof(g_cc_wifi_ssid), "Offline");
         return;
     }
-    if (access("/usr/sbin/iw", X_OK) == 0 || access("/usr/bin/iw", X_OK) == 0) {
-        char cmd[128], line[256];
-        snprintf(cmd, sizeof(cmd), "iw dev %.32s link 2>/dev/null", g_net.ifname);
-        FILE *fp = popen(cmd, "r");
-        if (fp) {
-            while (fgets(line, sizeof(line), fp)) {
-                char *p = strstr(line, "SSID: ");
-                if (p) {
-                    p += 6;
-                    size_t n = strlen(p);
-                    while (n > 0 && (p[n - 1] == '\n' || p[n - 1] == '\r')) p[--n] = 0;
-                    snprintf(g_cc_wifi_ssid, sizeof(g_cc_wifi_ssid), "%.63s", p);
-                    break;
-                }
+    const char *iw_bin = access("/usr/sbin/iw", X_OK) == 0 ? "/usr/sbin/iw"
+                       : (access("/usr/bin/iw", X_OK) == 0 ? "/usr/bin/iw" : NULL);
+    if (iw_bin) {
+        char out[1024];
+        char *const argv[] = { (char *)iw_bin, "dev", g_net.ifname, "link", NULL };
+        if (run_cmd_capture_timeout(argv, out, sizeof(out), 120)) {
+            char *p = strstr(out, "SSID: ");
+            if (p) {
+                p += 6;
+                char *nl = strpbrk(p, "\r\n");
+                if (nl) *nl = 0;
+                snprintf(g_cc_wifi_ssid, sizeof(g_cc_wifi_ssid), "%.63s", p);
             }
-            pclose(fp);
         }
     }
     if (!g_cc_wifi_ssid[0])
@@ -457,11 +475,13 @@ static bool cc_split_needs_frame(void) {
     double now = anim_now_sec();
     if (g_cc_split_active != 0) {
         double dt = now - g_cc_split_t0;
-        double total = CC_SPLIT_ANIM_OPEN + CC_SPLIT_ANIM_HOLD + CC_SPLIT_ANIM_CLOSE;
+        double hold_end = CC_SPLIT_ANIM_OPEN + CC_SPLIT_ANIM_HOLD;
+        double total = hold_end + CC_SPLIT_ANIM_CLOSE;
         if (dt >= total) {
             g_cc_split_active = 0;
             g_dirty = true;
-        } else {
+        } else if (dt < CC_SPLIT_ANIM_OPEN || dt >= hold_end) {
+            /* Only request VSync frames during the open/close ramps, not the static hold plateau. */
             active = true;
         }
     }
@@ -471,6 +491,17 @@ static bool cc_split_needs_frame(void) {
         if (g_cc_body_exp[i].anim) { active = true; break; }
     }
     return active;
+}
+
+static int cc_split_poll_ms(void) {
+    if (!g_ln_open || g_ln_mode != 4 || g_cc_split_active == 0) return 60000;
+    double dt = anim_now_sec() - g_cc_split_t0;
+    double hold_end = CC_SPLIT_ANIM_OPEN + CC_SPLIT_ANIM_HOLD;
+    if (dt >= CC_SPLIT_ANIM_OPEN && dt < hold_end) {
+        int ms = (int)ceil((hold_end - dt) * 1000.0);
+        return ms < 8 ? 8 : ms;
+    }
+    return 8;
 }
 
 static void cc_toggle_boost(void) {
@@ -491,8 +522,8 @@ static void cc_toggle_boost(void) {
 
 static void cc_on_open(void) {
     g_cc_drag_slider = -1;
-    g_cc_scroll = 0;
     g_cc_split_active = 0;
+    cc_scroll_reset();
     cc_refresh_state(true);
 }
 
@@ -784,6 +815,11 @@ typedef struct {
 static CcWrapCache g_cc_mcache[CC_MCACHE_SZ];
 static int g_cc_mcache_next = 0;
 
+static void cc_mcache_invalidate(void) {
+    memset(g_cc_mcache, 0, sizeof(g_cc_mcache));
+    g_cc_mcache_next = 0;
+}
+
 static uint32_t cc_fnv_str(const char *s, int *out_len) {
     uint32_t h = 2166136261u;
     int n = 0;
@@ -1051,8 +1087,6 @@ static double cc_draw_subrow(cairo_t *cr, double x, double y, double w,
 
 static void draw_control_body(cairo_t *cr, double x, double y, double w, double h, double a) {
     if (a <= 0.01) return;
-    if (!g_ln_animating)
-        cc_refresh_state(false);
     cc_tick_notif_anims(anim_now_sec());
     g_cc_panel_x = x;
     g_cc_panel_w = w;

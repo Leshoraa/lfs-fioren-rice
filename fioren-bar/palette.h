@@ -117,47 +117,103 @@ static void pal_ensure_parent_dir(const char *path) {
     char *slash = strrchr(dir, '/');
     if (!slash || slash == dir) return;
     *slash = 0;
-    mkdir(dir, 0755);
+    mkdir(dir, 0700);
 }
 
 static void pal_write_atomic(const char *path, const char *content) {
-    if (!path || !path[0]) return;
+    if (!path || !path[0] || !content) return;
     pal_ensure_parent_dir(path);
-    char tmp[544];
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
-    fputs(content, f);
-    if (fflush(f) == 0) {
-        fclose(f);
+    char tmp[560];
+    snprintf(tmp, sizeof(tmp), "%.512s.tmp.%ld", path, (long)getpid());
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        unlink(tmp);
+        return;
+    }
+    bool ok = (fputs(content, f) != EOF && fflush(f) == 0 && !ferror(f));
+    if (fclose(f) != 0) ok = false;
+    if (ok) {
         if (rename(tmp, path) != 0) unlink(tmp);
     } else {
-        fclose(f);
         unlink(tmp);
     }
 }
 
+/* Advance past whitespace and JSONC comments (// ... and / * ... * /). */
+static const char *pal_jsonc_skip_ws(const char *p) {
+    while (*p) {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+        } else if (p[0] == '/' && p[1] == '/') {
+            p += 2;
+            while (*p && *p != '\n') p++;
+        } else if (p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+            if (*p) p += 2;
+        } else {
+            break;
+        }
+    }
+    return p;
+}
+
 static char *pal_json_replace_object(const char *src, const char *key, const char *new_obj) {
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *k = strstr(src, pat);
-    if (!k) return NULL;
-    const char *p = k + strlen(pat);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != ':') return NULL;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != '{') return NULL;
-    const char *open_b = p;
+    if (!src || !key || !new_obj) return NULL;
+    size_t klen = strlen(key);
+    const char *p = src;
+    const char *open_b = NULL;
+
+    /* Locate `"key" : {` while skipping JSON strings and JSONC comments so
+     * commented-out settings or keys inside string values are never corrupted. */
+    while (*p) {
+        p = pal_jsonc_skip_ws(p);
+        if (!*p) break;
+        if (*p == '"') {
+            const char *ks = p + 1;
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p += 2;
+                else p++;
+            }
+            if (*p != '"') return NULL;
+            const char *ke = p;
+            p++;
+            const char *after = pal_jsonc_skip_ws(p);
+            if (*after == ':' && (size_t)(ke - ks) == klen && memcmp(ks, key, klen) == 0) {
+                const char *val = pal_jsonc_skip_ws(after + 1);
+                if (*val == '{') {
+                    open_b = val;
+                    break;
+                }
+            }
+        } else {
+            p++;
+        }
+    }
+    if (!open_b) return NULL;
+
     int depth = 0;
     bool in_str = false;
     bool esc = false;
     const char *close_b = NULL;
-    for (; *p; p++) {
+    for (p = open_b; *p; p++) {
         if (in_str) {
             if (esc) { esc = false; }
             else if (*p == '\\') { esc = true; }
             else if (*p == '"') { in_str = false; }
+        } else if (p[0] == '/' && p[1] == '/') {
+            p++;
+            while (p[1] && p[1] != '\n') p++;
+        } else if (p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+            if (!*p) return NULL;
+            p++; /* loop increments past '/' */
         } else {
             if (*p == '"') { in_str = true; }
             else if (*p == '{') { depth++; }
@@ -379,7 +435,10 @@ static void pal_sync_vscodium(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB 
 
 static void pal_export_files(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ansi[16]) {
     pal_sync_vscodium(bg, fg, accent, ansi);
-    if (g_cfg.palette_export_underterm[0]) {
+    char ut_path[384], css_path[384];
+    cfg_resolve_theme_export(g_cfg.palette_export_underterm, "colors", ut_path, sizeof(ut_path));
+    cfg_resolve_theme_export(g_cfg.palette_export_css, "colors-waybar.css", css_path, sizeof(css_path));
+    if (ut_path[0]) {
         char buf[1024];
         int n = snprintf(buf, sizeof(buf),
             "background = #%02x%02x%02x\n"
@@ -395,9 +454,9 @@ static void pal_export_files(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB a
                           "palette = %d=#%02x%02x%02x\n",
                           i, ansi[i].r, ansi[i].g, ansi[i].b);
         }
-        pal_write_atomic(g_cfg.palette_export_underterm, buf);
+        pal_write_atomic(ut_path, buf);
     }
-    if (g_cfg.palette_export_css[0]) {
+    if (css_path[0]) {
         char buf[1024];
         int n = snprintf(buf, sizeof(buf),
             "@define-color foreground #%02x%02x%02x;\n"
@@ -417,7 +476,7 @@ static void pal_export_files(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB a
                           "@define-color color%d #%02x%02x%02x;\n",
                           i, ansi[i].r, ansi[i].g, ansi[i].b);
         }
-        pal_write_atomic(g_cfg.palette_export_css, buf);
+        pal_write_atomic(css_path, buf);
     }
 }
 
@@ -594,11 +653,14 @@ static uint64_t pal_fnv1a(const char *s) {
 static uint32_t *pal_try_load_wp_thumb(const char *img_path, int *out_w, int *out_h) {
     struct stat st;
     if (stat(img_path, &st) != 0) return NULL;
-    char cp[256];
-    snprintf(cp, sizeof(cp), "/tmp/fioren-wall-thumbs/%016llx.raw",
+    char dir[256], cp[320];
+    bar_thumb_cache_dir(dir, sizeof(dir));
+    snprintf(cp, sizeof(cp), "%s/%016llx.raw", dir,
              (unsigned long long)pal_fnv1a(img_path));
-    FILE *f = fopen(cp, "rb");
-    if (!f) return NULL;
+    int fd = open(cp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return NULL; }
     struct { uint32_t magic, w, h; int64_t fsize, fmtime; } hdr;
     uint32_t *px = NULL;
     if (fread(&hdr, sizeof(hdr), 1, f) == 1 &&

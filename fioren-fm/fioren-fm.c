@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
+#include <limits.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <poll.h>
@@ -44,7 +45,15 @@ typedef struct {
     void *data;
     size_t size;
     int w, h;
+    bool busy;
 } ShmBuf;
+
+typedef struct FmOffer {
+    struct wl_data_offer *offer;
+    bool has_gnome;
+    bool has_uri;
+    struct FmOffer *next;
+} FmOffer;
 
 typedef enum {
     JOB_NONE = 0,
@@ -180,23 +189,26 @@ static struct wl_data_source *g_drag_src = NULL;
 static char **g_drag_paths = NULL;
 static int g_drag_n = 0;
 
-static struct wl_data_offer *g_sel_offer = NULL;
-static bool g_sel_has_gnome = false, g_sel_has_uri = false;
-
-static struct wl_data_offer *g_dnd_offer = NULL;
-static bool g_dnd_has_gnome = false, g_dnd_has_uri = false;
+static FmOffer *g_offers = NULL;
+static FmOffer *g_sel_offer = NULL;
+static FmOffer *g_dnd_offer = NULL;
+static uint32_t g_dnd_enter_serial = 0;
 static double g_dnd_x = 0.0, g_dnd_y = 0.0;
 
 /* Background worker */
 static pthread_t g_worker;
+static bool g_worker_started = false;
 static pthread_mutex_t g_jq_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_jq_cond = PTHREAD_COND_INITIALIZER;
 static bool g_worker_stop = false;
+static int g_active_jobs = 0;
 static FmJob g_jobs[FM_MAX_JOBS];
 static int g_jq_head = 0, g_jq_tail = 0, g_jq_cnt = 0;
 static FmJobResult g_res[FM_MAX_JOBS * 4];
 static int g_rq_head = 0, g_rq_tail = 0, g_rq_cnt = 0;
 static int g_wake_fd[2] = { -1, -1 };
+static _Atomic uint64_t g_tmp_seq = 0;
+static bool g_thumb_cache_pruned = false;
 
 /* Pending modal context */
 static char g_rename_target[1024];
@@ -229,8 +241,16 @@ static char **dup_selected_paths(int *out_n) {
     char **arr = calloc((size_t)cnt, sizeof(char *));
     if (!arr) { *out_n = 0; return NULL; }
     int k = 0;
-    for (int i = 0; i < g_st.nentries; i++)
-        if (g_st.entries[i].selected) arr[k++] = strdup(g_st.entries[i].full);
+    for (int i = 0; i < g_st.nentries; i++) {
+        if (!g_st.entries[i].selected) continue;
+        char *s = strdup(g_st.entries[i].full);
+        if (!s) {
+            free_str_list(arr, k);
+            *out_n = 0;
+            return NULL;
+        }
+        arr[k++] = s;
+    }
     *out_n = k;
     return arr;
 }
@@ -260,6 +280,7 @@ static bool enqueue_job(const FmJob *j) {
     g_jq_tail = (g_jq_tail + 1) % FM_MAX_JOBS;
     g_jq_cnt++;
     if (j->kind != JOB_THUMB) {
+        g_active_jobs++;
         g_st.job_busy = true;
     }
     pthread_cond_signal(&g_jq_cond);
@@ -329,12 +350,68 @@ static uint64_t thumb_hash_key(const char *path, const struct stat *st) {
     return h;
 }
 
+typedef struct {
+    char name[256];
+    time_t mtime;
+} ThumbCacheEntry;
+
+static int cmp_thumb_cache_mtime(const void *a, const void *b) {
+    const ThumbCacheEntry *ta = (const ThumbCacheEntry *)a;
+    const ThumbCacheEntry *tb = (const ThumbCacheEntry *)b;
+    if (ta->mtime < tb->mtime) return -1;
+    if (ta->mtime > tb->mtime) return 1;
+    return 0;
+}
+
+/* Keep the disk thumbnail cache bounded so it never grows indefinitely over months of use. */
+static void thumb_cache_prune_once(const char *dir) {
+    if (g_thumb_cache_pruned) return;
+    g_thumb_cache_pruned = true;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    size_t cap = 512, cnt = 0;
+    ThumbCacheEntry *arr = malloc(cap * sizeof(*arr));
+    if (!arr) { closedir(d); return; }
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char full[PATH_MAX];
+        int n = snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (cnt >= cap) {
+            size_t nc = cap * 2;
+            ThumbCacheEntry *na = realloc(arr, nc * sizeof(*na));
+            if (!na) break;
+            arr = na;
+            cap = nc;
+        }
+        snprintf(arr[cnt].name, sizeof(arr[cnt].name), "%s", de->d_name);
+        arr[cnt].mtime = st.st_mtime;
+        cnt++;
+    }
+    closedir(d);
+    const size_t max_files = 512;
+    if (cnt > max_files) {
+        qsort(arr, cnt, sizeof(*arr), cmp_thumb_cache_mtime);
+        size_t drop = cnt - max_files;
+        for (size_t i = 0; i < drop; i++) {
+            char full[PATH_MAX];
+            snprintf(full, sizeof(full), "%s/%s", dir, arr[i].name);
+            unlink(full);
+        }
+    }
+    free(arr);
+}
+
 static bool thumb_cache_path(const char *path, const struct stat *st, char *out, size_t cap) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) return false;
     char dir[512];
     snprintf(dir, sizeof(dir), "%s/.cache/fioren-fm/thumbs", home);
     zip_mkdir_p(dir);
+    thumb_cache_prune_once(dir);
     uint64_t h = thumb_hash_key(path, st);
     snprintf(out, cap, "%s/%016llx.jpg", dir, (unsigned long long)h);
     return true;
@@ -345,7 +422,8 @@ static bool extract_video_thumb_cache(const char *src, const char *cache_jpg, co
     const char *ff = get_ffmpeg_bin();
     if (!ff) return false;
     char tmp[1088];
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cache_jpg, (long)getpid());
+    uint64_t seq = atomic_fetch_add(&g_tmp_seq, 1);
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%llu", cache_jpg, (long)getpid(), (unsigned long long)seq);
     unlink(tmp);
 
     pid_t pid = fork();
@@ -353,7 +431,12 @@ static bool extract_video_thumb_cache(const char *src, const char *cache_jpg, co
     if (pid == 0) {
         setpriority(PRIO_PROCESS, 0, 10);
         int dn = open("/dev/null", O_RDWR);
-        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
+        if (dn >= 0) {
+            dup2(dn, 0);
+            dup2(dn, 1);
+            dup2(dn, 2);
+            if (dn > 2) close(dn);
+        }
         char *av[] = {
             (char *)ff, "-nostdin", "-hide_banner", "-loglevel", "error",
             "-threads", "1", "-ss", (char *)seek_ss, "-i", (char *)src,
@@ -371,15 +454,19 @@ static bool extract_video_thumb_cache(const char *src, const char *cache_jpg, co
     while (now_sec() < deadline) {
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid) { done = true; break; }
-        if (r < 0) { done = true; status = 1; break; }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            done = true; status = 1; break;
+        }
         usleep(12000);
     }
     if (!done) {
         kill(pid, SIGTERM);
         usleep(25000);
-        if (waitpid(pid, &status, WNOHANG) == 0) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == 0) {
             kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         }
         unlink(tmp);
         return false;
@@ -395,6 +482,7 @@ static bool extract_video_thumb_cache(const char *src, const char *cache_jpg, co
 
 static bool rgba_to_thumb_argb(const unsigned char *raw, int iw, int ih, int max_side,
                                unsigned char **out_px, int *out_w, int *out_h, int *out_stride) {
+    if (!raw || iw <= 0 || ih <= 0 || max_side <= 0) return false;
     int dw = iw, dh = ih;
     unsigned char *use = (unsigned char *)raw;
     bool free_use = false;
@@ -403,9 +491,15 @@ static bool rgba_to_thumb_argb(const unsigned char *raw, int iw, int ih, int max
         dw = (int)fmax(1.0, lround(iw * f));
         dh = (int)fmax(1.0, lround(ih * f));
         unsigned char *rs = img_box_resize(raw, iw, ih, 4, dw, dh);
-        if (rs) { use = rs; free_use = true; }
+        if (!rs) return false;
+        use = rs;
+        free_use = true;
     }
     int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, dw);
+    if (stride <= 0) {
+        if (free_use) free(use);
+        return false;
+    }
     unsigned char *dst = calloc((size_t)stride * (size_t)dh, 1);
     if (!dst) {
         if (free_use) free(use);
@@ -437,7 +531,8 @@ static bool decode_thumb_buf(const char *path, int max_side,
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
     bool is_vid = fs_is_video(path);
-    if (!is_vid && st.st_size > (off_t)g_cfg.thumb_max_mb * 1024 * 1024) return false;
+    int max_mb = atomic_load(&g_thumb_max_mb);
+    if (!is_vid && st.st_size > (off_t)max_mb * 1024 * 1024) return false;
 
     char cpath[1024] = "";
     bool have_cache = thumb_cache_path(path, &st, cpath, sizeof(cpath));
@@ -445,7 +540,8 @@ static bool decode_thumb_buf(const char *path, int max_side,
         int cw = 0, ch = 0, cc = 0;
         unsigned char *cr = stbi_load(cpath, &cw, &ch, &cc, 4);
         if (cr && cw > 0 && ch > 0) {
-            *orig_w = cw; *orig_h = ch;
+            /* Cached JPEG is downscaled to <=200px, so leave orig_w/h=0 for Properties to query real dimensions. */
+            *orig_w = 0; *orig_h = 0;
             bool ok = rgba_to_thumb_argb(cr, cw, ch, max_side, out_px, out_w, out_h, out_stride);
             stbi_image_free(cr);
             if (ok) return true;
@@ -461,7 +557,7 @@ static bool decode_thumb_buf(const char *path, int max_side,
         int cw = 0, ch = 0, cc = 0;
         unsigned char *cr = stbi_load(cpath, &cw, &ch, &cc, 4);
         if (!cr || cw <= 0 || ch <= 0) { if (cr) stbi_image_free(cr); return false; }
-        *orig_w = cw; *orig_h = ch;
+        *orig_w = 0; *orig_h = 0;
         bool ok = rgba_to_thumb_argb(cr, cw, ch, max_side, out_px, out_w, out_h, out_stride);
         stbi_image_free(cr);
         return ok;
@@ -469,7 +565,7 @@ static bool decode_thumb_buf(const char *path, int max_side,
 
     int iw = 0, ih = 0, comp = 0;
     unsigned char *raw = stbi_load(path, &iw, &ih, &comp, 4);
-    if (!raw || iw <= 0 || ih <= 0) {
+    if (!raw || iw <= 0 || ih <= 0 || iw > 32767 || ih > 32767) {
         if (raw) stbi_image_free(raw);
         return false;
     }
@@ -490,7 +586,8 @@ static bool decode_thumb_buf(const char *path, int max_side,
                 rgb[i * 3 + 2] = crs[i * 4 + 2];
             }
             char tmp[1088];
-            snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cpath, (long)getpid());
+            uint64_t seq = atomic_fetch_add(&g_tmp_seq, 1);
+            snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%llu", cpath, (long)getpid(), (unsigned long long)seq);
             if (img_write_jpeg(tmp, rgb, cw, ch, 82)) rename(tmp, cpath);
             else unlink(tmp);
         }
@@ -664,48 +761,84 @@ static void *worker_main(void *arg) {
 static void queue_visible_thumbs(void) {
     if (!g_cfg.show_thumbnails || g_st.in_apps || g_st.nentries <= 0) return;
     if (g_st.view_mode != VIEW_THUMB && g_st.view_mode != VIEW_ICON) return;
-    int inflight = 0;
-    for (int i = 0; i < g_st.nentries; i++) {
-        FmEntry *e = &g_st.entries[i];
-        if (e->thumb_queued && !e->thumb_px && !e->thumb_failed) inflight++;
-    }
-    /* Keep at most 2 thumbnail jobs in flight so navigation stays instant and CPU stays calm */
-    if (inflight >= 2) return;
 
     int cols = 1;
     double row_h = 120.0, top_pad = 16.0;
     fm_grid_metrics(&g_st, NULL, &cols, &row_h, &top_pad);
     double vh = g_st.view_h > 10.0 ? g_st.view_h : (double)g_st.win_h;
-    int r0 = (int)fmax(0.0, floor((g_st.scroll_y - top_pad) / fmax(1.0, row_h)) - 1);
-    int r1 = (int)ceil((g_st.scroll_y + vh - top_pad) / fmax(1.0, row_h)) + 1;
+    int r0 = (int)fmax(0.0, floor((g_st.scroll_y - top_pad) / fmax(1.0, row_h)) - 2);
+    int r1 = (int)ceil((g_st.scroll_y + vh - top_pad) / fmax(1.0, row_h)) + 2;
     int i_start = r0 * cols;
     int i_end = (r1 + 1) * cols;
     if (i_start < 0) i_start = 0;
     if (i_end > g_st.nentries) i_end = g_st.nentries;
 
-    int max_side = (g_st.view_mode == VIEW_THUMB) ? g_cfg.thumb_size : g_cfg.icon_size;
-    uint64_t gen = atomic_load(&g_nav_gen);
-    int budget = 2 - inflight;
-    /* Pass 1: currently visible rows; Pass 2: anything remaining */
-    for (int pass = 0; pass < 2 && budget > 0; pass++) {
-        int lo = (pass == 0) ? i_start : 0;
-        int hi = (pass == 0) ? i_end : g_st.nentries;
-        for (int i = lo; i < hi && budget > 0; i++) {
+    /* Evict off-screen RAM thumbnails when a large media directory has >128 cached bitmaps. */
+    int cached = 0, inflight = 0;
+    for (int i = 0; i < g_st.nentries; i++) {
+        FmEntry *e = &g_st.entries[i];
+        if (e->thumb_px) cached++;
+        if (e->thumb_queued && !e->thumb_px && !e->thumb_failed) inflight++;
+    }
+    if (cached > 128) {
+        int keep_lo = i_start - cols * 4;
+        int keep_hi = i_end + cols * 4;
+        for (int i = 0; i < g_st.nentries && cached > 96; i++) {
+            if (i >= keep_lo && i < keep_hi) continue;
             FmEntry *e = &g_st.entries[i];
-            if (e->is_dir || e->thumb_px || e->thumb_queued || e->thumb_failed) continue;
-            if (!fs_is_image(e->name) && !fs_is_video(e->name)) continue;
-            FmJob j = {0};
-            j.kind = JOB_THUMB;
-            j.gen = gen;
-            j.entry_idx = i;
-            j.thumb_max = max_side;
-            snprintf(j.out_path, sizeof(j.out_path), "%s", e->full);
-            if (enqueue_job(&j)) {
-                e->thumb_queued = true;
-                budget--;
+            if (e->thumb_px) {
+                free(e->thumb_px);
+                e->thumb_px = NULL;
+                e->thumb_queued = false;
+                cached--;
             }
         }
     }
+
+    /* Keep at most 2 thumbnail jobs in flight and only decode the visible viewport window. */
+    if (inflight >= 2) return;
+
+    int max_side = (g_st.view_mode == VIEW_THUMB) ? g_cfg.thumb_size : g_cfg.icon_size;
+    uint64_t gen = atomic_load(&g_nav_gen);
+    int budget = 2 - inflight;
+    for (int i = i_start; i < i_end && budget > 0; i++) {
+        FmEntry *e = &g_st.entries[i];
+        if (e->is_dir || e->thumb_px || e->thumb_queued || e->thumb_failed) continue;
+        if (!fs_is_stbi_image(e->name) && !fs_is_video(e->name)) continue;
+        FmJob j = {0};
+        j.kind = JOB_THUMB;
+        j.gen = gen;
+        j.entry_idx = i;
+        j.thumb_max = max_side;
+        snprintf(j.out_path, sizeof(j.out_path), "%s", e->full);
+        if (enqueue_job(&j)) {
+            e->thumb_queued = true;
+            budget--;
+        }
+    }
+}
+
+/* Re-sort current entries safely without corrupting in-flight thumbnail indices or selection focus. */
+static void resort_entries(void) {
+    char focus_name[256] = "", anchor_name[256] = "";
+    if (g_st.focus_idx >= 0 && g_st.focus_idx < g_st.nentries)
+        snprintf(focus_name, sizeof(focus_name), "%s", g_st.entries[g_st.focus_idx].name);
+    if (g_st.anchor_idx >= 0 && g_st.anchor_idx < g_st.nentries)
+        snprintf(anchor_name, sizeof(anchor_name), "%s", g_st.entries[g_st.anchor_idx].name);
+
+    atomic_fetch_add(&g_nav_gen, 1);
+    for (int i = 0; i < g_st.nentries; i++) {
+        if (!g_st.entries[i].thumb_px) g_st.entries[i].thumb_queued = false;
+    }
+    fs_sort_entries(g_st.entries, g_st.nentries, g_st.sort_col, g_st.sort_asc, g_st.folders_first);
+
+    g_st.focus_idx = -1;
+    g_st.anchor_idx = -1;
+    for (int i = 0; i < g_st.nentries; i++) {
+        if (focus_name[0] && !strcmp(g_st.entries[i].name, focus_name)) g_st.focus_idx = i;
+        if (anchor_name[0] && !strcmp(g_st.entries[i].name, anchor_name)) g_st.anchor_idx = i;
+    }
+    queue_visible_thumbs();
 }
 
 static void refresh_fs_stats(void) {
@@ -829,20 +962,22 @@ static void dir_watch_drain(void) {
     }
 }
 
-static void navigate_to(const char *path, bool push_hist, bool apps_mode) {
+static bool navigate_to(const char *path, bool push_hist, bool apps_mode) {
     g_st.ctx_open = false;
-    g_st.in_apps = apps_mode;
-    g_st.scroll_y = 0;
     if (apps_mode) {
+        g_st.in_apps = true;
         g_st.in_trash = false;
+        g_st.scroll_y = 0;
     } else {
         char clean[1024];
         fs_clean_path(path, clean, sizeof(clean));
         struct stat st;
         if (stat(clean, &st) != 0 || !S_ISDIR(st.st_mode)) {
             set_status("Directory not found", 3.0);
-            return;
+            return false;
         }
+        g_st.in_apps = false;
+        g_st.scroll_y = 0;
         snprintf(g_st.cwd, sizeof(g_st.cwd), "%s", clean);
         g_st.in_trash = !strcmp(clean, g_st.trash_files);
         snprintf(g_st.path_buf, sizeof(g_st.path_buf), "%s", clean);
@@ -864,6 +999,14 @@ static void navigate_to(const char *path, bool push_hist, bool apps_mode) {
     g_dir_reload_pending = false;
     g_dir_self_gone = false;
     dir_watch_sync();
+    return true;
+}
+
+static void navigate_hist(int delta) {
+    int nxt = g_st.hist_pos + delta;
+    if (nxt < 0 || nxt >= g_st.hist_len) return;
+    if (navigate_to(g_st.hist[nxt], false, false))
+        g_st.hist_pos = nxt;
 }
 
 static void drain_worker_results(void) {
@@ -874,13 +1017,15 @@ static void drain_worker_results(void) {
     for (;;) {
         pthread_mutex_lock(&g_jq_mtx);
         if (g_rq_cnt == 0) {
-            if (g_jq_cnt == 0) g_st.job_busy = false;
+            g_st.job_busy = (g_active_jobs > 0);
             pthread_mutex_unlock(&g_jq_mtx);
             break;
         }
         FmJobResult r = g_res[g_rq_head];
         g_rq_head = (g_rq_head + 1) % (FM_MAX_JOBS * 4);
         g_rq_cnt--;
+        if (r.kind != JOB_THUMB && g_active_jobs > 0) g_active_jobs--;
+        g_st.job_busy = (g_active_jobs > 0);
         pthread_mutex_unlock(&g_jq_mtx);
 
         if (r.kind == JOB_THUMB) {
@@ -892,8 +1037,10 @@ static void drain_worker_results(void) {
                     e->thumb_w = r.thumb_w;
                     e->thumb_h = r.thumb_h;
                     e->thumb_stride = r.thumb_stride;
-                    e->img_w = r.img_w;
-                    e->img_h = r.img_h;
+                    if (r.img_w > 0 && r.img_h > 0) {
+                        e->img_w = r.img_w;
+                        e->img_h = r.img_h;
+                    }
                     r.thumb_px = NULL;
                 } else {
                     e->thumb_failed = true;
@@ -1031,20 +1178,24 @@ static void set_clipboard_files(bool cut) {
 }
 
 static void copy_path_to_clipboard(const char *path) {
+    char *s = strdup(path);
+    char **arr = s ? calloc(1, sizeof(char *)) : NULL;
+    if (!arr) { free(s); return; }
+    arr[0] = s;
     free_str_list(g_clip_paths, g_clip_n);
-    g_clip_paths = calloc(1, sizeof(char *));
-    if (!g_clip_paths) return;
-    g_clip_paths[0] = strdup(path);
+    g_clip_paths = arr;
     g_clip_n = 1;
     g_clip_is_cut = false;
     g_st.clip_count = 0;
     if (g_ddm && g_dd) {
         if (g_clip_src) wl_data_source_destroy(g_clip_src);
         g_clip_src = wl_data_device_manager_create_data_source(g_ddm);
-        wl_data_source_add_listener(g_clip_src, &g_clip_src_listener, NULL);
-        wl_data_source_offer(g_clip_src, "text/plain;charset=utf-8");
-        wl_data_source_offer(g_clip_src, "text/plain");
-        wl_data_device_set_selection(g_dd, g_clip_src, g_last_serial);
+        if (g_clip_src) {
+            wl_data_source_add_listener(g_clip_src, &g_clip_src_listener, NULL);
+            wl_data_source_offer(g_clip_src, "text/plain;charset=utf-8");
+            wl_data_source_offer(g_clip_src, "text/plain");
+            wl_data_device_set_selection(g_dd, g_clip_src, g_last_serial);
+        }
     }
     set_status("Path copied", 2.0);
 }
@@ -1096,8 +1247,12 @@ static void paste_files(void) {
     if (g_clip_src && g_clip_paths && g_clip_n > 0) {
         char **dup = calloc((size_t)g_clip_n, sizeof(char *));
         if (!dup) return;
-        for (int i = 0; i < g_clip_n; i++) dup[i] = strdup(g_clip_paths[i]);
-        int n = g_clip_n;
+        int n = 0;
+        for (int i = 0; i < g_clip_n; i++) {
+            dup[n] = strdup(g_clip_paths[i]);
+            if (!dup[n]) { free_str_list(dup, n); return; }
+            n++;
+        }
         bool cut = g_clip_is_cut;
         if (cut) {
             free_str_list(g_clip_paths, g_clip_n);
@@ -1110,19 +1265,26 @@ static void paste_files(void) {
                         cut ? "Moving items..." : "Copying items...");
         return;
     }
-    if (g_sel_offer && (g_sel_has_gnome || g_sel_has_uri)) {
+    if (g_sel_offer && (g_sel_offer->has_gnome || g_sel_offer->has_uri)) {
         char (*tmp)[1024] = calloc(FM_MAX_SEL_PATHS, sizeof(*tmp));
         if (!tmp) return;
         bool cut = false;
-        int n = read_offer_to_paths(g_sel_offer,
-                                    g_sel_has_gnome ? "x-special/gnome-copied-files" : "text/uri-list",
+        int n = read_offer_to_paths(g_sel_offer->offer,
+                                    g_sel_offer->has_gnome ? "x-special/gnome-copied-files" : "text/uri-list",
                                     tmp, FM_MAX_SEL_PATHS, &cut);
         if (n > 0) {
             char **dup = calloc((size_t)n, sizeof(char *));
             if (dup) {
-                for (int i = 0; i < n; i++) dup[i] = strdup(tmp[i]);
-                submit_transfer(cut ? JOB_MOVE : JOB_COPY, dup, n, g_st.cwd,
-                                cut ? "Moving items..." : "Copying items...");
+                int k = 0;
+                for (int i = 0; i < n; i++) {
+                    dup[k] = strdup(tmp[i]);
+                    if (dup[k]) k++;
+                }
+                if (k > 0)
+                    submit_transfer(cut ? JOB_MOVE : JOB_COPY, dup, k, g_st.cwd,
+                                    cut ? "Moving items..." : "Copying items...");
+                else
+                    free(dup);
             }
         } else {
             set_status("Clipboard has no files", 2.0);
@@ -1133,16 +1295,33 @@ static void paste_files(void) {
     }
 }
 
+/* Per-offer Wayland tracking: MIME events arrive between data_offer and enter/selection. */
+static FmOffer *fm_offer_find(struct wl_data_offer *offer) {
+    for (FmOffer *fo = g_offers; fo; fo = fo->next)
+        if (fo->offer == offer) return fo;
+    return NULL;
+}
+
+static void fm_offer_destroy(FmOffer *fo) {
+    if (!fo) return;
+    if (g_sel_offer == fo) g_sel_offer = NULL;
+    if (g_dnd_offer == fo) g_dnd_offer = NULL;
+    FmOffer **pp = &g_offers;
+    while (*pp) {
+        if (*pp == fo) { *pp = fo->next; break; }
+        pp = &(*pp)->next;
+    }
+    if (fo->offer) wl_data_offer_destroy(fo->offer);
+    free(fo);
+}
+
 /* Data offer & device listeners */
 static void offer_offer(void *data, struct wl_data_offer *offer, const char *mime) {
-    (void)data;
-    if (offer == g_sel_offer) {
-        if (!strcmp(mime, "x-special/gnome-copied-files")) g_sel_has_gnome = true;
-        else if (!strcmp(mime, "text/uri-list")) g_sel_has_uri = true;
-    } else if (offer == g_dnd_offer) {
-        if (!strcmp(mime, "x-special/gnome-copied-files")) g_dnd_has_gnome = true;
-        else if (!strcmp(mime, "text/uri-list")) g_dnd_has_uri = true;
-    }
+    (void)offer;
+    FmOffer *fo = (FmOffer *)data;
+    if (!fo || !mime) return;
+    if (!strcmp(mime, "x-special/gnome-copied-files")) fo->has_gnome = true;
+    else if (!strcmp(mime, "text/uri-list")) fo->has_uri = true;
 }
 static void offer_source_actions(void *d, struct wl_data_offer *o, uint32_t a) { (void)d; (void)o; (void)a; }
 static void offer_action(void *d, struct wl_data_offer *o, uint32_t a) { (void)d; (void)o; (void)a; }
@@ -1212,24 +1391,35 @@ static void resolve_dnd_dest(char *dst, size_t cap, bool *to_trash) {
 
 static void dd_data_offer(void *d, struct wl_data_device *dd, struct wl_data_offer *offer) {
     (void)d; (void)dd;
-    wl_data_offer_add_listener(offer, &g_offer_listener, NULL);
+    FmOffer *fo = calloc(1, sizeof(*fo));
+    if (!fo) {
+        wl_data_offer_destroy(offer);
+        return;
+    }
+    fo->offer = offer;
+    fo->next = g_offers;
+    g_offers = fo;
+    wl_data_offer_add_listener(offer, &g_offer_listener, fo);
 }
 
 static void dd_enter(void *d, struct wl_data_device *dd, uint32_t serial,
                      struct wl_surface *surf, wl_fixed_t x, wl_fixed_t y,
                      struct wl_data_offer *offer) {
     (void)d; (void)dd; (void)surf;
-    if (g_dnd_offer && g_dnd_offer != offer) wl_data_offer_destroy(g_dnd_offer);
-    g_dnd_offer = offer;
-    g_dnd_has_gnome = g_dnd_has_uri = false;
+    FmOffer *fo = offer ? fm_offer_find(offer) : NULL;
+    if (g_dnd_offer && g_dnd_offer != fo) fm_offer_destroy(g_dnd_offer);
+    g_dnd_offer = fo;
+    g_dnd_enter_serial = serial;
     g_dnd_x = wl_fixed_to_double(x) / fm_ui_scale();
     g_dnd_y = wl_fixed_to_double(y) / fm_ui_scale();
     g_st.dnd_active = true;
     g_st.dnd_external = (g_drag_src == NULL);
     update_dnd_target(g_dnd_x, g_dnd_y);
-    if (offer) {
-        wl_data_offer_accept(offer, serial, "text/uri-list");
-        wl_data_offer_set_actions(offer,
+    if (fo) {
+        const char *mime = fo->has_uri ? "text/uri-list"
+                         : (fo->has_gnome ? "x-special/gnome-copied-files" : NULL);
+        wl_data_offer_accept(fo->offer, serial, mime);
+        wl_data_offer_set_actions(fo->offer,
             WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE,
             g_mod_ctrl ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
     }
@@ -1237,10 +1427,7 @@ static void dd_enter(void *d, struct wl_data_device *dd, uint32_t serial,
 
 static void dd_leave(void *d, struct wl_data_device *dd) {
     (void)d; (void)dd;
-    if (g_dnd_offer) {
-        wl_data_offer_destroy(g_dnd_offer);
-        g_dnd_offer = NULL;
-    }
+    if (g_dnd_offer) fm_offer_destroy(g_dnd_offer);
     g_st.dnd_active = false;
     g_st.dnd_hov_entry = -1;
     g_st.dnd_hov_place = -1;
@@ -1255,9 +1442,10 @@ static void dd_motion(void *d, struct wl_data_device *dd, uint32_t time, wl_fixe
     g_dnd_x = wl_fixed_to_double(x) / fm_ui_scale();
     g_dnd_y = wl_fixed_to_double(y) / fm_ui_scale();
     update_dnd_target(g_dnd_x, g_dnd_y);
-    if (g_dnd_offer && (g_dnd_has_uri || g_dnd_has_gnome)) {
-        wl_data_offer_accept(g_dnd_offer, g_enter_serial,
-                             g_dnd_has_uri ? "text/uri-list" : "x-special/gnome-copied-files");
+    if (g_dnd_offer) {
+        const char *mime = g_dnd_offer->has_uri ? "text/uri-list"
+                         : (g_dnd_offer->has_gnome ? "x-special/gnome-copied-files" : NULL);
+        wl_data_offer_accept(g_dnd_offer->offer, g_dnd_enter_serial, mime);
     }
 }
 
@@ -1270,39 +1458,44 @@ static void dd_drop(void *d, struct wl_data_device *dd) {
     if (g_drag_src && g_drag_paths && g_drag_n > 0) {
         /* Internal drag: handle directly without blocking on self pipe */
         char **dup = calloc((size_t)g_drag_n, sizeof(char *));
-        int n = g_drag_n;
+        int k = 0;
         if (dup) {
-            for (int i = 0; i < n; i++) dup[i] = strdup(g_drag_paths[i]);
-            if (to_trash) submit_transfer(JOB_TRASH, dup, n, g_st.cwd, "Moving to Trash...");
-            else if (dst[0]) submit_transfer(g_mod_ctrl ? JOB_COPY : JOB_MOVE, dup, n, dst,
-                                             g_mod_ctrl ? "Copying dropped items..." : "Moving dropped items...");
-            else free_str_list(dup, n);
+            for (int i = 0; i < g_drag_n; i++) {
+                dup[k] = strdup(g_drag_paths[i]);
+                if (dup[k]) k++;
+            }
+            if (k > 0 && to_trash) submit_transfer(JOB_TRASH, dup, k, g_st.cwd, "Moving to Trash...");
+            else if (k > 0 && dst[0]) submit_transfer(g_mod_ctrl ? JOB_COPY : JOB_MOVE, dup, k, dst,
+                                                      g_mod_ctrl ? "Copying dropped items..." : "Moving dropped items...");
+            else free_str_list(dup, k);
         }
-    } else if (g_dnd_offer && (g_dnd_has_uri || g_dnd_has_gnome) && (dst[0] || to_trash)) {
+    } else if (g_dnd_offer && (g_dnd_offer->has_uri || g_dnd_offer->has_gnome) && (dst[0] || to_trash)) {
         char (*tmp)[1024] = calloc(FM_MAX_SEL_PATHS, sizeof(*tmp));
         if (tmp) {
             bool cut = false;
-            int n = read_offer_to_paths(g_dnd_offer,
-                                        g_dnd_has_uri ? "text/uri-list" : "x-special/gnome-copied-files",
+            int n = read_offer_to_paths(g_dnd_offer->offer,
+                                        g_dnd_offer->has_uri ? "text/uri-list" : "x-special/gnome-copied-files",
                                         tmp, FM_MAX_SEL_PATHS, &cut);
             if (n > 0) {
                 char **dup = calloc((size_t)n, sizeof(char *));
                 if (dup) {
-                    for (int i = 0; i < n; i++) dup[i] = strdup(tmp[i]);
-                    if (to_trash) submit_transfer(JOB_TRASH, dup, n, g_st.cwd, "Moving to Trash...");
-                    else submit_transfer(cut ? JOB_MOVE : JOB_COPY, dup, n, dst,
-                                         cut ? "Moving dropped items..." : "Copying dropped items...");
+                    int k = 0;
+                    for (int i = 0; i < n; i++) {
+                        dup[k] = strdup(tmp[i]);
+                        if (dup[k]) k++;
+                    }
+                    if (k > 0 && to_trash) submit_transfer(JOB_TRASH, dup, k, g_st.cwd, "Moving to Trash...");
+                    else if (k > 0) submit_transfer(cut ? JOB_MOVE : JOB_COPY, dup, k, dst,
+                                                    cut ? "Moving dropped items..." : "Copying dropped items...");
+                    else free(dup);
                 }
             }
             free(tmp);
         }
-        wl_data_offer_finish(g_dnd_offer);
+        wl_data_offer_finish(g_dnd_offer->offer);
     }
 
-    if (g_dnd_offer) {
-        wl_data_offer_destroy(g_dnd_offer);
-        g_dnd_offer = NULL;
-    }
+    if (g_dnd_offer) fm_offer_destroy(g_dnd_offer);
     g_st.dnd_active = false;
     g_st.dnd_hov_entry = -1;
     g_st.dnd_hov_place = -1;
@@ -1314,9 +1507,9 @@ static void dd_drop(void *d, struct wl_data_device *dd) {
 
 static void dd_selection(void *d, struct wl_data_device *dd, struct wl_data_offer *offer) {
     (void)d; (void)dd;
-    if (g_sel_offer && g_sel_offer != offer) wl_data_offer_destroy(g_sel_offer);
-    g_sel_offer = offer;
-    g_sel_has_gnome = g_sel_has_uri = false;
+    FmOffer *fo = offer ? fm_offer_find(offer) : NULL;
+    if (g_sel_offer && g_sel_offer != fo) fm_offer_destroy(g_sel_offer);
+    g_sel_offer = fo;
 }
 
 static const struct wl_data_device_listener g_dd_listener = {
@@ -1326,6 +1519,15 @@ static const struct wl_data_device_listener g_dd_listener = {
     .motion = dd_motion,
     .drop = dd_drop,
     .selection = dd_selection,
+};
+
+static void shm_buf_release(void *data, struct wl_buffer *buf) {
+    (void)buf;
+    ShmBuf *b = (ShmBuf *)data;
+    if (b) b->busy = false;
+}
+static const struct wl_buffer_listener g_shm_buf_listener = {
+    .release = shm_buf_release,
 };
 
 /* SHM helpers */
@@ -1343,22 +1545,29 @@ static void shm_destroy(ShmBuf *b) {
 }
 
 static bool shm_ensure(ShmBuf *b, int w, int h) {
+    if (w <= 0 || h <= 0) return false;
     if (b->buf && b->w == w && b->h == h) return true;
+    uint64_t sz64 = (uint64_t)w * (uint64_t)h * 4u;
+    if (sz64 == 0 || sz64 > (uint64_t)INT32_MAX) return false;
     shm_destroy(b);
     int stride = w * 4;
-    size_t sz = (size_t)stride * (size_t)h;
+    size_t sz = (size_t)sz64;
     int fd = create_shm_fd(sz);
     if (fd < 0) return false;
     void *data = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (data == MAP_FAILED) { close(fd); return false; }
     struct wl_shm_pool *pool = wl_shm_create_pool(g_shm, fd, (int32_t)sz);
+    close(fd);
+    if (!pool) { munmap(data, sz); return false; }
     b->buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
-    close(fd);
+    if (!b->buf) { munmap(data, sz); return false; }
+    wl_buffer_add_listener(b->buf, &g_shm_buf_listener, b);
     b->data = data;
     b->size = sz;
     b->w = w;
     b->h = h;
+    b->busy = false;
     return true;
 }
 
@@ -1371,13 +1580,23 @@ static void render_frame(void) {
     if (!g_configured || !g_surf || !g_shm || g_surf_w <= 0 || g_surf_h <= 0) return;
     sync_ui_size();
     double sc = current_scale();
-    int bw = (int)lround(g_surf_w * sc);
-    int bh = (int)lround(g_surf_h * sc);
+    int bw, bh, int_sc = 1;
+    if (g_viewport) {
+        bw = (int)lround(g_surf_w * sc);
+        bh = (int)lround(g_surf_h * sc);
+    } else {
+        int_sc = (int)lround(sc);
+        if (int_sc < 1) int_sc = 1;
+        bw = g_surf_w * int_sc;
+        bh = g_surf_h * int_sc;
+    }
     if (bw < 1) bw = 1;
     if (bh < 1) bh = 1;
 
-    ShmBuf *b = &g_bufs[g_cur_buf];
-    g_cur_buf ^= 1;
+    int pick = !g_bufs[g_cur_buf].busy ? g_cur_buf : (!g_bufs[g_cur_buf ^ 1].busy ? (g_cur_buf ^ 1) : -1);
+    if (pick < 0) return; /* wait for compositor buffer release before overwriting */
+    ShmBuf *b = &g_bufs[pick];
+    g_cur_buf = pick ^ 1;
     if (!shm_ensure(b, bw, bh)) return;
 
     cairo_surface_t *cs = cairo_image_surface_create_for_data(
@@ -1392,8 +1611,9 @@ static void render_frame(void) {
         wl_surface_set_buffer_scale(g_surf, 1);
         wp_viewport_set_destination(g_viewport, g_surf_w, g_surf_h);
     } else {
-        wl_surface_set_buffer_scale(g_surf, (int32_t)lround(sc));
+        wl_surface_set_buffer_scale(g_surf, int_sc);
     }
+    b->busy = true;
     wl_surface_attach(g_surf, b->buf, 0, 0);
     wl_surface_damage_buffer(g_surf, 0, 0, bw, bh);
     wl_surface_commit(g_surf);
@@ -1467,10 +1687,13 @@ static void open_compress_img_modal(void) {
 
     int cap = g_st.nentries;
     char **imgs = calloc((size_t)(cap > 0 ? cap : 1), sizeof(char *));
+    if (!imgs) return;
     int k = 0;
     for (int i = 0; i < g_st.nentries; i++) {
-        if (g_st.entries[i].selected && !g_st.entries[i].is_dir && fs_is_image(g_st.entries[i].name))
-            imgs[k++] = strdup(g_st.entries[i].full);
+        if (g_st.entries[i].selected && !g_st.entries[i].is_dir && fs_is_stbi_image(g_st.entries[i].name)) {
+            char *s = strdup(g_st.entries[i].full);
+            if (s) imgs[k++] = s;
+        }
     }
     if (k == 0) { free(imgs); set_status("No image selected", 2.5); return; }
     g_pending_paths = imgs;
@@ -1520,7 +1743,7 @@ static void open_props_modal(int idx) {
     snprintf(g_st.modal_title, sizeof(g_st.modal_title), "Properties");
     if (idx >= 0 && idx < g_st.nentries) {
         FmEntry *e = &g_st.entries[idx];
-        if (!e->is_dir && fs_is_image(e->name)) {
+        if (!e->is_dir && fs_is_stbi_image(e->name)) {
             int w = e->img_w, h = e->img_h, c = 0;
             if (w <= 0) stbi_info(e->full, &w, &h, &c);
             if (w > 0 && h > 0) snprintf(g_st.modal_props_dims, sizeof(g_st.modal_props_dims), "%dx%d", w, h);
@@ -1529,34 +1752,56 @@ static void open_props_modal(int idx) {
     g_dirty = true;
 }
 
+static bool is_valid_entry_name(const char *s) {
+    if (!s || !s[0] || !strcmp(s, ".") || !strcmp(s, "..")) return false;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '/' || c < 0x20) return false;
+    }
+    return true;
+}
+
 static void confirm_modal(void) {
     FmModalKind m = g_st.modal;
     g_st.modal = MODAL_NONE;
     if (m == MODAL_PROMPT_MKDIR) {
-        if (g_st.modal_input[0]) {
+        if (!is_valid_entry_name(g_st.modal_input)) {
+            set_status("Invalid folder name", 3.0);
+        } else {
             char dst[1024];
             fs_join_path(g_st.cwd, g_st.modal_input, dst, sizeof(dst));
             if (mkdir(dst, 0755) == 0) { set_status("Folder created", 2.0); reload_dir(false); }
             else set_status(strerror(errno), 3.0);
         }
     } else if (m == MODAL_PROMPT_NEWFILE) {
-        if (g_st.modal_input[0]) {
+        if (!is_valid_entry_name(g_st.modal_input)) {
+            set_status("Invalid file name", 3.0);
+        } else {
             char dst[1024];
             fs_join_path(g_st.cwd, g_st.modal_input, dst, sizeof(dst));
-            int fd = open(dst, O_WRONLY | O_CREAT | O_EXCL, 0644);
+            int fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
             if (fd >= 0) { close(fd); set_status("File created", 2.0); reload_dir(false); }
             else set_status(strerror(errno), 3.0);
         }
     } else if (m == MODAL_PROMPT_RENAME) {
-        if (g_st.modal_input[0] && g_rename_target[0]) {
+        if (!is_valid_entry_name(g_st.modal_input) || !g_rename_target[0]) {
+            set_status("Invalid name", 3.0);
+        } else {
             char dir[1024], dst[1024];
             fs_parent_dir(g_rename_target, dir, sizeof(dir));
             fs_join_path(dir, g_st.modal_input, dst, sizeof(dst));
-            if (rename(g_rename_target, dst) == 0) { set_status("Renamed", 2.0); reload_dir(false); }
-            else set_status(strerror(errno), 3.0);
+            struct stat st;
+            if (strcmp(g_rename_target, dst) != 0 && lstat(dst, &st) == 0) {
+                set_status("Target name already exists", 3.0);
+            } else if (rename(g_rename_target, dst) == 0) {
+                set_status("Renamed", 2.0);
+                reload_dir(false);
+            } else {
+                set_status(strerror(errno), 3.0);
+            }
         }
     } else if (m == MODAL_PROMPT_ZIP || m == MODAL_PROMPT_TAR) {
-        if (g_st.modal_input[0] && g_pending_paths && g_pending_npaths > 0) {
+        if (is_valid_entry_name(g_st.modal_input) && g_pending_paths && g_pending_npaths > 0) {
             char name[576], outp[1024];
             snprintf(name, sizeof(name), "%s", g_st.modal_input);
             if (m == MODAL_PROMPT_ZIP && !fs_is_zip(name))
@@ -1564,18 +1809,30 @@ static void confirm_modal(void) {
             if (m == MODAL_PROMPT_TAR && !fs_is_tar_archive(name))
                 snprintf(name, sizeof(name), "%s.tar.gz", g_st.modal_input);
             fs_unique_path(g_st.cwd, name, outp, sizeof(outp));
-            FmJob j = {0};
-            j.kind = (m == MODAL_PROMPT_ZIP) ? JOB_ZIP : JOB_TAR;
-            j.paths = g_pending_paths;
-            j.npaths = g_pending_npaths;
-            g_pending_paths = NULL;
-            g_pending_npaths = 0;
-            snprintf(j.out_path, sizeof(j.out_path), "%s", outp);
-            snprintf(j.base_dir, sizeof(j.base_dir), "%s", g_st.cwd);
-            snprintf(g_st.job_label, sizeof(g_st.job_label),
-                     m == MODAL_PROMPT_ZIP ? "Creating ZIP..." : "Creating tar.gz...");
-            if (!enqueue_job(&j)) free_job(&j);
+            bool self_nested = false;
+            for (int i = 0; i < g_pending_npaths; i++) {
+                if (fs_is_same_or_subpath(g_pending_paths[i], outp)) { self_nested = true; break; }
+            }
+            if (self_nested) {
+                free_str_list(g_pending_paths, g_pending_npaths);
+                g_pending_paths = NULL;
+                g_pending_npaths = 0;
+                set_status("Cannot create archive inside selected folder", 3.0);
+            } else {
+                FmJob j = {0};
+                j.kind = (m == MODAL_PROMPT_ZIP) ? JOB_ZIP : JOB_TAR;
+                j.paths = g_pending_paths;
+                j.npaths = g_pending_npaths;
+                g_pending_paths = NULL;
+                g_pending_npaths = 0;
+                snprintf(j.out_path, sizeof(j.out_path), "%s", outp);
+                snprintf(j.base_dir, sizeof(j.base_dir), "%s", g_st.cwd);
+                snprintf(g_st.job_label, sizeof(g_st.job_label),
+                         m == MODAL_PROMPT_ZIP ? "Creating ZIP..." : "Creating tar.gz...");
+                if (!enqueue_job(&j)) free_job(&j);
+            }
         } else {
+            if (!is_valid_entry_name(g_st.modal_input)) set_status("Invalid archive name", 3.0);
             free_str_list(g_pending_paths, g_pending_npaths);
             g_pending_paths = NULL;
             g_pending_npaths = 0;
@@ -1633,7 +1890,7 @@ static void open_entry_ctx_menu(double x, double y, int entry_idx) {
         int n_img = 0, n_arc = 0;
         for (int i = 0; i < g_st.nentries; i++) {
             if (!g_st.entries[i].selected) continue;
-            if (!g_st.entries[i].is_dir && fs_is_image(g_st.entries[i].name)) n_img++;
+            if (!g_st.entries[i].is_dir && fs_is_stbi_image(g_st.entries[i].name)) n_img++;
             if (!g_st.entries[i].is_dir && (fs_is_zip(g_st.entries[i].name) || fs_is_tar_archive(g_st.entries[i].name))) n_arc++;
         }
         const FmEntry *e = &g_st.entries[entry_idx];
@@ -1778,7 +2035,7 @@ static void activate_entry(int idx) {
         return;
     }
     if (e->is_desktop) {
-        fs_spawn_shell_detached(e->exec_cmd, g_st.home);
+        fs_spawn_desktop_exec(e->exec_cmd, g_st.home);
         set_status("Launched app", 2.0);
     } else if (e->is_dir) {
         navigate_to(e->full, true, false);
@@ -1800,13 +2057,15 @@ static void exec_ctx_action(FmCtxAction act) {
             fs_open_terminal(g_st.cwd, g_cfg.terminal);
         break;
     case CTX_NEW_DIR:
-        open_prompt_modal(MODAL_PROMPT_MKDIR, "New Folder", "Folder name:", "New Folder");
+        if (!g_st.in_apps)
+            open_prompt_modal(MODAL_PROMPT_MKDIR, "New Folder", "Folder name:", "New Folder");
         break;
     case CTX_NEW_FILE:
-        open_prompt_modal(MODAL_PROMPT_NEWFILE, "New File", "File name:", "untitled.txt");
+        if (!g_st.in_apps)
+            open_prompt_modal(MODAL_PROMPT_NEWFILE, "New File", "File name:", "untitled.txt");
         break;
     case CTX_RENAME:
-        if (g_st.focus_idx >= 0 && g_st.focus_idx < g_st.nentries) {
+        if (!g_st.in_apps && g_st.focus_idx >= 0 && g_st.focus_idx < g_st.nentries) {
             snprintf(g_rename_target, sizeof(g_rename_target), "%s", g_st.entries[g_st.focus_idx].full);
             open_prompt_modal(MODAL_PROMPT_RENAME, "Rename", "New name:", g_st.entries[g_st.focus_idx].name);
         }
@@ -1841,9 +2100,12 @@ static void exec_ctx_action(FmCtxAction act) {
     case CTX_EXTRACT_DIR: {
         int n = 0;
         char **paths = calloc((size_t)(g_st.nentries > 0 ? g_st.nentries : 1), sizeof(char *));
+        if (!paths) break;
         for (int i = 0; i < g_st.nentries; i++) {
-            if (g_st.entries[i].selected && (fs_is_zip(g_st.entries[i].name) || fs_is_tar_archive(g_st.entries[i].name)))
-                paths[n++] = strdup(g_st.entries[i].full);
+            if (g_st.entries[i].selected && (fs_is_zip(g_st.entries[i].name) || fs_is_tar_archive(g_st.entries[i].name))) {
+                char *s = strdup(g_st.entries[i].full);
+                if (s) paths[n++] = s;
+            }
         }
         if (n > 0) {
             FmJob j = {0};
@@ -1894,12 +2156,12 @@ static void exec_ctx_action(FmCtxAction act) {
         g_st.blink_t0 = now_sec();
         g_st.blink_on = true;
         break;
-    case CTX_SORT_NAME: g_st.sort_col = SORT_NAME; fs_sort_entries(g_st.entries, g_st.nentries, g_st.sort_col, g_st.sort_asc, g_st.folders_first); break;
-    case CTX_SORT_SIZE: g_st.sort_col = SORT_SIZE; fs_sort_entries(g_st.entries, g_st.nentries, g_st.sort_col, g_st.sort_asc, g_st.folders_first); break;
-    case CTX_SORT_TYPE: g_st.sort_col = SORT_TYPE; fs_sort_entries(g_st.entries, g_st.nentries, g_st.sort_col, g_st.sort_asc, g_st.folders_first); break;
-    case CTX_SORT_MTIME: g_st.sort_col = SORT_MTIME; fs_sort_entries(g_st.entries, g_st.nentries, g_st.sort_col, g_st.sort_asc, g_st.folders_first); break;
-    case CTX_SORT_ASC: g_st.sort_asc = !g_st.sort_asc; fs_sort_entries(g_st.entries, g_st.nentries, g_st.sort_col, g_st.sort_asc, g_st.folders_first); break;
-    case CTX_FOLDERS_FIRST: g_st.folders_first = !g_st.folders_first; fs_sort_entries(g_st.entries, g_st.nentries, g_st.sort_col, g_st.sort_asc, g_st.folders_first); break;
+    case CTX_SORT_NAME: g_st.sort_col = SORT_NAME; resort_entries(); break;
+    case CTX_SORT_SIZE: g_st.sort_col = SORT_SIZE; resort_entries(); break;
+    case CTX_SORT_TYPE: g_st.sort_col = SORT_TYPE; resort_entries(); break;
+    case CTX_SORT_MTIME: g_st.sort_col = SORT_MTIME; resort_entries(); break;
+    case CTX_SORT_ASC: g_st.sort_asc = !g_st.sort_asc; resort_entries(); break;
+    case CTX_FOLDERS_FIRST: g_st.folders_first = !g_st.folders_first; resort_entries(); break;
     case CTX_PROPS: open_props_modal(g_st.focus_idx); break;
     case CTX_QUIT: g_running = 0; break;
     default: break;
@@ -1996,20 +2258,21 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial,
     }
 
     if (button == BTN_SIDE) {
-        if (g_st.hist_pos > 0) navigate_to(g_st.hist[--g_st.hist_pos], false, false);
+        navigate_hist(-1);
         return;
     }
     if (button == BTN_EXTRA) {
-        if (g_st.hist_pos + 1 < g_st.hist_len) navigate_to(g_st.hist[++g_st.hist_pos], false, false);
+        navigate_hist(+1);
         return;
     }
 
     const FmHitBox *hb = hit_test(g_px, g_py, false);
+    double footer_h = g_st.pick_mode ? 46.0 : 26.0;
 
     if (button == BTN_RIGHT) {
         if (g_st.modal != MODAL_NONE) return;
         int eidx = (hb && hb->kind == HIT_ENTRY) ? hb->arg : -1;
-        if (g_px >= fm_sidebar_w(g_st.win_w) && g_py >= g_st.view_top_y && g_py <= g_st.win_h - 26.0)
+        if (g_px >= fm_sidebar_w(g_st.win_w) && g_py >= g_st.view_top_y && g_py <= g_st.win_h - footer_h)
             open_entry_ctx_menu(g_px, g_py, eidx);
         return;
     }
@@ -2092,7 +2355,7 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial,
     if (g_st.path_editing) { g_st.path_editing = false; g_dirty = true; }
 
     if (!hb) {
-        if (g_px >= fm_sidebar_w(g_st.win_w) && g_py >= g_st.view_top_y && g_py <= g_st.win_h - 26.0) {
+        if (g_px >= fm_sidebar_w(g_st.win_w) && g_py >= g_st.view_top_y && g_py <= g_st.win_h - footer_h) {
             if (!g_mod_ctrl) clear_selection();
             g_btn_down = true;
             g_down_entry = -1;
@@ -2105,12 +2368,15 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial,
     }
 
     switch (hb->kind) {
-    case HIT_NEW_DIR: open_prompt_modal(MODAL_PROMPT_MKDIR, "New Folder", "Folder name:", "New Folder"); break;
+    case HIT_NEW_DIR:
+        if (!g_st.in_apps)
+            open_prompt_modal(MODAL_PROMPT_MKDIR, "New Folder", "Folder name:", "New Folder");
+        break;
     case HIT_BACK:
-        if (g_st.hist_pos > 0) navigate_to(g_st.hist[--g_st.hist_pos], false, false);
+        navigate_hist(-1);
         break;
     case HIT_FWD:
-        if (g_st.hist_pos + 1 < g_st.hist_len) navigate_to(g_st.hist[++g_st.hist_pos], false, false);
+        navigate_hist(+1);
         break;
     case HIT_UP: {
         char par[1024];
@@ -2156,7 +2422,7 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial,
     case HIT_SORT_COL:
         if (g_st.sort_col == (FmSortCol)hb->arg) g_st.sort_asc = !g_st.sort_asc;
         else { g_st.sort_col = (FmSortCol)hb->arg; g_st.sort_asc = true; }
-        fs_sort_entries(g_st.entries, g_st.nentries, g_st.sort_col, g_st.sort_asc, g_st.folders_first);
+        resort_entries();
         g_dirty = true;
         break;
     case HIT_SCROLL_THUMB:
@@ -2371,8 +2637,10 @@ static void handle_key_sym(xkb_keysym_t sym, const char *utf8) {
             g_st.filter_open = true; g_st.blink_t0 = now_sec(); g_st.blink_on = true; g_dirty = true; return;
         }
         if (sym == XKB_KEY_n || sym == XKB_KEY_N) {
-            if (g_mod_shift) open_prompt_modal(MODAL_PROMPT_NEWFILE, "New File", "File name:", "untitled.txt");
-            else open_prompt_modal(MODAL_PROMPT_MKDIR, "New Folder", "Folder name:", "New Folder");
+            if (!g_st.in_apps) {
+                if (g_mod_shift) open_prompt_modal(MODAL_PROMPT_NEWFILE, "New File", "File name:", "untitled.txt");
+                else open_prompt_modal(MODAL_PROMPT_MKDIR, "New Folder", "Folder name:", "New Folder");
+            }
             return;
         }
         if (sym == XKB_KEY_a || sym == XKB_KEY_A) {
@@ -2390,8 +2658,8 @@ static void handle_key_sym(xkb_keysym_t sym, const char *utf8) {
     }
 
     if (g_mod_alt) {
-        if (sym == XKB_KEY_Left && g_st.hist_pos > 0) { navigate_to(g_st.hist[--g_st.hist_pos], false, false); return; }
-        if (sym == XKB_KEY_Right && g_st.hist_pos + 1 < g_st.hist_len) { navigate_to(g_st.hist[++g_st.hist_pos], false, false); return; }
+        if (sym == XKB_KEY_Left) { navigate_hist(-1); return; }
+        if (sym == XKB_KEY_Right) { navigate_hist(+1); return; }
         if (sym == XKB_KEY_Up) {
             char par[1024]; fs_parent_dir(g_st.cwd, par, sizeof(par));
             if (strcmp(par, g_st.cwd) != 0) navigate_to(par, true, false);
@@ -2666,8 +2934,13 @@ int main(int argc, char **argv) {
     snprintf(g_st.trash_files, sizeof(g_st.trash_files), "%s", trash_base);
 
     g_xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!g_xkb_ctx) {
+        fprintf(stderr, "fioren-fm: failed to create xkb context\n");
+        return 1;
+    }
     if (pipe2(g_wake_fd, O_NONBLOCK | O_CLOEXEC) != 0) {
         perror("pipe2");
+        xkb_context_unref(g_xkb_ctx);
         return 1;
     }
 
@@ -2703,7 +2976,8 @@ int main(int argc, char **argv) {
     xdg_toplevel_set_min_size(g_toplevel, 640, 420);
     wl_surface_commit(g_surf);
 
-    pthread_create(&g_worker, NULL, worker_main, NULL);
+    if (pthread_create(&g_worker, NULL, worker_main, NULL) == 0)
+        g_worker_started = true;
 
     const char *start_dir = (arg_start_dir && arg_start_dir[0]) ? arg_start_dir : g_st.home;
     navigate_to(start_dir, true, false);
@@ -2757,9 +3031,10 @@ int main(int argc, char **argv) {
         }
         if (t - last_poll >= 0.5) {
             last_poll = t;
-            char user_cfg[512];
+            char user_cfg[512], theme_path[512];
             fm_expand_home("~/.config/fioren-fm/config.conf", user_cfg, sizeof(user_cfg));
-            FmStamp ps = fm_stat_stamp(g_cfg.theme_colors);
+            fm_resolve_theme_colors(g_cfg.theme_colors, theme_path, sizeof(theme_path));
+            FmStamp ps = fm_stat_stamp(theme_path);
             FmStamp cs = fm_stat_stamp(FM_SYS_CONF);
             FmStamp us = fm_stat_stamp(user_cfg);
             if (!fm_stamp_eq(ps, g_pal_stamp)) { fm_load_palette(); g_dirty = true; }
@@ -2772,11 +3047,15 @@ int main(int argc, char **argv) {
 
         if (g_dirty) render_frame();
 
-        while (wl_display_prepare_read(g_dpy) != 0)
-            wl_display_dispatch_pending(g_dpy);
-        if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) {
-            wl_display_cancel_read(g_dpy);
-            break;
+        bool dpy_err = false;
+        while (wl_display_prepare_read(g_dpy) != 0) {
+            if (wl_display_dispatch_pending(g_dpy) < 0) { dpy_err = true; break; }
+        }
+        if (dpy_err) break;
+        bool need_flush = false;
+        if (wl_display_flush(g_dpy) < 0) {
+            if (errno == EAGAIN) need_flush = true;
+            else { wl_display_cancel_read(g_dpy); break; }
         }
 
         int timeout = (editing || g_rep_key) ? 60 : (g_st.status_msg[0] ? 200 : 500);
@@ -2786,7 +3065,7 @@ int main(int argc, char **argv) {
             if (rem < timeout) timeout = rem;
         }
         struct pollfd pfds[3] = {
-            { .fd = wl_display_get_fd(g_dpy), .events = POLLIN },
+            { .fd = wl_display_get_fd(g_dpy), .events = (short)(POLLIN | (need_flush ? POLLOUT : 0)) },
             { .fd = g_wake_fd[0], .events = POLLIN },
             { .fd = g_inotify_fd, .events = POLLIN },
         };
@@ -2811,11 +3090,29 @@ int main(int argc, char **argv) {
         }
     }
 
-    pthread_mutex_lock(&g_jq_mtx);
-    g_worker_stop = true;
-    pthread_cond_signal(&g_jq_cond);
-    pthread_mutex_unlock(&g_jq_mtx);
-    pthread_join(g_worker, NULL);
+    if (g_worker_started) {
+        pthread_mutex_lock(&g_jq_mtx);
+        g_worker_stop = true;
+        pthread_cond_signal(&g_jq_cond);
+        pthread_mutex_unlock(&g_jq_mtx);
+        pthread_join(g_worker, NULL);
+    }
+
+    /* Drain any queued jobs/results left behind at shutdown so heap memory is released cleanly. */
+    while (g_jq_cnt > 0) {
+        free_job(&g_jobs[g_jq_head]);
+        g_jq_head = (g_jq_head + 1) % FM_MAX_JOBS;
+        g_jq_cnt--;
+    }
+    while (g_rq_cnt > 0) {
+        free(g_res[g_rq_head].thumb_px);
+        g_res[g_rq_head].thumb_px = NULL;
+        g_rq_head = (g_rq_head + 1) % (FM_MAX_JOBS * 4);
+        g_rq_cnt--;
+    }
+    while (g_offers) fm_offer_destroy(g_offers);
+    if (g_clip_src) wl_data_source_destroy(g_clip_src);
+    if (g_drag_src) wl_data_source_destroy(g_drag_src);
 
     fs_free_entries_thumbs(g_st.entries, g_st.nentries);
     free_str_list(g_clip_paths, g_clip_n);
@@ -2838,6 +3135,16 @@ int main(int argc, char **argv) {
     if (g_drag_surf) wl_surface_destroy(g_drag_surf);
     if (g_surf) wl_surface_destroy(g_surf);
     if (g_dd) wl_data_device_destroy(g_dd);
+    if (g_ptr) wl_pointer_destroy(g_ptr);
+    if (g_kbd) wl_keyboard_destroy(g_kbd);
+    if (g_seat) wl_seat_destroy(g_seat);
+    if (g_ddm) wl_data_device_manager_destroy(g_ddm);
+    if (g_frac_mgr) wp_fractional_scale_manager_v1_destroy(g_frac_mgr);
+    if (g_viewporter) wp_viewporter_destroy(g_viewporter);
+    if (g_wm) xdg_wm_base_destroy(g_wm);
+    if (g_shm) wl_shm_destroy(g_shm);
+    if (g_comp) wl_compositor_destroy(g_comp);
+    if (g_reg) wl_registry_destroy(g_reg);
     if (g_dpy) wl_display_disconnect(g_dpy);
     return g_exit_code;
 }

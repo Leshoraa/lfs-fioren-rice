@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <limits.h>
 #include <pwd.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -26,6 +27,7 @@
 #define FM_MAX_ENTRIES 4096
 #define FM_MAX_DEVS 24
 #define FM_MAX_SEL_PATHS 512
+#define FS_MAX_DEPTH 128
 
 typedef struct {
     char name[256];
@@ -94,13 +96,21 @@ static inline bool fs_is_tar_archive(const char *n) {
     return false;
 }
 
-static inline bool fs_is_image(const char *n) {
+/* Formats decoded in-process by stb_image (excludes WebP, which fioren-view decodes via libwebp). */
+static inline bool fs_is_stbi_image(const char *n) {
     if (!n) return false;
     const char *d = strrchr(n, '.');
     if (!d) return false;
     return !strcasecmp(d, ".jpg") || !strcasecmp(d, ".jpeg") ||
            !strcasecmp(d, ".png") || !strcasecmp(d, ".bmp") ||
-           !strcasecmp(d, ".gif") || !strcasecmp(d, ".webp");
+           !strcasecmp(d, ".gif");
+}
+
+static inline bool fs_is_image(const char *n) {
+    if (!n) return false;
+    if (fs_is_stbi_image(n)) return true;
+    const char *d = strrchr(n, '.');
+    return d && !strcasecmp(d, ".webp");
 }
 
 static inline bool fs_is_video(const char *n) {
@@ -172,13 +182,13 @@ static void fs_clean_path(const char *in, char *out, size_t cap) {
         snprintf(out, cap, "/");
         return;
     }
-    char tmp[1024];
+    char tmp[PATH_MAX];
     fm_expand_home(in, tmp, sizeof(tmp));
     /* Strip file:// prefix if passed via URI */
     if (!strncmp(tmp, "file://", 7)) {
         memmove(tmp, tmp + 7, strlen(tmp + 7) + 1);
     }
-    char res[1024];
+    char res[PATH_MAX];
     if (realpath(tmp, res) != NULL) {
         snprintf(out, cap, "%s", res);
         return;
@@ -237,10 +247,10 @@ static void fs_strip_archive_ext(const char *name, char *out, size_t cap) {
     }
 }
 
-static void fs_unique_path(const char *dir, const char *name, char *out, size_t cap) {
+static bool fs_unique_path(const char *dir, const char *name, char *out, size_t cap) {
     fs_join_path(dir, name, out, cap);
     struct stat st;
-    if (lstat(out, &st) != 0) return;
+    if (lstat(out, &st) != 0) return true;
 
     char stem[512], ext[128];
     const char *dot = strrchr(name, '.');
@@ -254,12 +264,19 @@ static void fs_unique_path(const char *dir, const char *name, char *out, size_t 
         snprintf(stem, sizeof(stem), "%s", name);
         ext[0] = 0;
     }
-    for (int i = 1; i < 1000; i++) {
+    for (int i = 1; i < 10000; i++) {
         char cand[768];
         snprintf(cand, sizeof(cand), "%s_%d%s", stem, i, ext);
         fs_join_path(dir, cand, out, cap);
-        if (lstat(out, &st) != 0) return;
+        if (lstat(out, &st) != 0) return true;
     }
+    /* High-entropy fallback so caller never silently overwrites an existing file. */
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    char cand[768];
+    snprintf(cand, sizeof(cand), "%s_%ld_%ld%s", stem, (long)getpid(), (long)ts.tv_nsec, ext);
+    fs_join_path(dir, cand, out, cap);
+    return lstat(out, &st) != 0;
 }
 
 /* Global sort context for qsort */
@@ -384,20 +401,7 @@ static bool fs_parse_desktop_file(const char *path, char *name, size_t ncap,
     }
     fclose(f);
     if (*nodisp || !name[0] || !exec_cmd[0]) return false;
-    /* Strip field codes (%u %U %f %F etc.) */
-    char clean[512];
-    size_t j = 0;
-    for (size_t i = 0; exec_cmd[i] && j + 1 < sizeof(clean); i++) {
-        if (exec_cmd[i] == '%' && exec_cmd[i + 1]) {
-            i++;
-            continue;
-        }
-        clean[j++] = exec_cmd[i];
-    }
-    while (j > 0 && clean[j - 1] == ' ') j--;
-    clean[j] = 0;
-    snprintf(exec_cmd, ecap, "%s", clean);
-    return exec_cmd[0] != 0;
+    return true;
 }
 
 static int fs_scan_applications(FmEntry *out, int cap, const char *filter) {
@@ -444,12 +448,12 @@ static void fs_lookup_dev_label(const char *dev, char *label, size_t cap) {
     label[0] = 0;
     DIR *d = opendir("/dev/disk/by-label");
     if (!d) return;
-    char dev_real[512];
+    char dev_real[PATH_MAX];
     if (realpath(dev, dev_real) == NULL) snprintf(dev_real, sizeof(dev_real), "%s", dev);
     struct dirent *de;
     while ((de = readdir(d))) {
         if (de->d_name[0] == '.') continue;
-        char lp[512], tr[512];
+        char lp[PATH_MAX], tr[PATH_MAX];
         snprintf(lp, sizeof(lp), "/dev/disk/by-label/%s", de->d_name);
         if (realpath(lp, tr) != NULL && !strcmp(tr, dev_real)) {
             /* Decode \x20 escapes */
@@ -527,12 +531,12 @@ static int fs_scan_devices(FmDevice *devs, int cap) {
 }
 
 static bool fs_copy_file_raw(const char *src, const char *dst, mode_t mode, char *err, size_t errlen) {
-    int in = open(src, O_RDONLY);
+    int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) {
         if (err) snprintf(err, errlen, "read error: %s", strerror(errno));
         return false;
     }
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode & 07777);
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode & 07777);
     if (out < 0) {
         close(in);
         if (err) snprintf(err, errlen, "write error: %s", strerror(errno));
@@ -541,16 +545,27 @@ static bool fs_copy_file_raw(const char *src, const char *dst, mode_t mode, char
     unsigned char buf[65536];
     ssize_t r;
     bool ok = true;
-    while ((r = read(in, buf, sizeof(buf))) > 0) {
+    for (;;) {
+        r = read(in, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (r == 0) break;
         ssize_t off = 0;
         while (off < r) {
             ssize_t w = write(out, buf + off, (size_t)(r - off));
-            if (w <= 0) { ok = false; break; }
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            if (w == 0) { ok = false; break; }
             off += w;
         }
         if (!ok) break;
     }
-    if (r < 0) ok = false;
     close(in);
     if (close(out) != 0) ok = false;
     if (!ok) {
@@ -560,14 +575,38 @@ static bool fs_copy_file_raw(const char *src, const char *dst, mode_t mode, char
     return ok;
 }
 
-static bool fs_copy_recursive(const char *src, const char *dst, char *err, size_t errlen) {
+/* Check whether dst is the same path as src or lies inside src (resolving symlinks and "/"). */
+static bool fs_is_same_or_subpath(const char *src, const char *dst) {
+    char sr[PATH_MAX], dr[PATH_MAX];
+    if (!realpath(src, sr)) snprintf(sr, sizeof(sr), "%s", src);
+    if (!realpath(dst, dr)) {
+        char dpar[PATH_MAX], p_real[PATH_MAX];
+        fs_parent_dir(dst, dpar, sizeof(dpar));
+        if (realpath(dpar, p_real)) {
+            const char *base = fs_basename_ptr(dst);
+            fs_join_path(p_real, base, dr, sizeof(dr));
+        } else {
+            snprintf(dr, sizeof(dr), "%s", dst);
+        }
+    }
+    if (strcmp(sr, "/") == 0) return dr[0] == '/';
+    size_t sl = strlen(sr);
+    if (strncmp(dr, sr, sl) != 0) return false;
+    return dr[sl] == '/' || dr[sl] == '\0';
+}
+
+static bool fs_copy_recursive_depth(const char *src, const char *dst, int depth, char *err, size_t errlen) {
+    if (depth > FS_MAX_DEPTH) {
+        if (err) snprintf(err, errlen, "directory nesting too deep");
+        return false;
+    }
     struct stat st;
     if (lstat(src, &st) != 0) {
         if (err) snprintf(err, errlen, "stat failed: %s", strerror(errno));
         return false;
     }
     if (S_ISLNK(st.st_mode)) {
-        char link[1024];
+        char link[PATH_MAX];
         ssize_t rl = readlink(src, link, sizeof(link) - 1);
         if (rl < 0) return false;
         link[rl] = 0;
@@ -578,13 +617,13 @@ static bool fs_copy_recursive(const char *src, const char *dst, char *err, size_
         return fs_copy_file_raw(src, dst, st.st_mode, err, errlen);
     }
     if (S_ISDIR(st.st_mode)) {
-        /* Reject copying directory into itself */
-        size_t sl = strlen(src);
-        if (strncmp(dst, src, sl) == 0 && (dst[sl] == '/' || dst[sl] == '\0')) {
+        if (fs_is_same_or_subpath(src, dst)) {
             if (err) snprintf(err, errlen, "cannot copy folder into itself");
             return false;
         }
-        if (mkdir(dst, st.st_mode & 07777) != 0 && errno != EEXIST) {
+        /* Create with owner RWX so read-only (0555) source directories can be populated, then restore mode. */
+        bool created = (mkdir(dst, (st.st_mode & 07777) | 0700) == 0);
+        if (!created && errno != EEXIST) {
             if (err) snprintf(err, errlen, "mkdir failed: %s", strerror(errno));
             return false;
         }
@@ -594,18 +633,33 @@ static bool fs_copy_recursive(const char *src, const char *dst, char *err, size_
         bool ok = true;
         while ((de = readdir(d))) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-            char sub_s[1024], sub_d[1024];
-            fs_join_path(src, de->d_name, sub_s, sizeof(sub_s));
-            fs_join_path(dst, de->d_name, sub_d, sizeof(sub_d));
-            if (!fs_copy_recursive(sub_s, sub_d, err, errlen)) ok = false;
+            char sub_s[PATH_MAX], sub_d[PATH_MAX];
+            int ns = !strcmp(src, "/") ? snprintf(sub_s, sizeof(sub_s), "/%s", de->d_name)
+                                       : snprintf(sub_s, sizeof(sub_s), "%s/%s", src, de->d_name);
+            int nd = !strcmp(dst, "/") ? snprintf(sub_d, sizeof(sub_d), "/%s", de->d_name)
+                                       : snprintf(sub_d, sizeof(sub_d), "%s/%s", dst, de->d_name);
+            if (ns < 0 || (size_t)ns >= sizeof(sub_s) || nd < 0 || (size_t)nd >= sizeof(sub_d)) {
+                ok = false;
+                continue;
+            }
+            if (!fs_copy_recursive_depth(sub_s, sub_d, depth + 1, err, errlen)) ok = false;
         }
         closedir(d);
+        if (created) chmod(dst, st.st_mode & 07777);
         return ok;
     }
     return true;
 }
 
-static bool fs_delete_recursive(const char *path, char *err, size_t errlen) {
+static bool fs_copy_recursive(const char *src, const char *dst, char *err, size_t errlen) {
+    return fs_copy_recursive_depth(src, dst, 0, err, errlen);
+}
+
+static bool fs_delete_recursive_depth(const char *path, int depth, char *err, size_t errlen) {
+    if (depth > FS_MAX_DEPTH) {
+        if (err) snprintf(err, errlen, "directory nesting too deep");
+        return false;
+    }
     struct stat st;
     if (lstat(path, &st) != 0) {
         if (err) snprintf(err, errlen, "stat failed: %s", strerror(errno));
@@ -621,9 +675,11 @@ static bool fs_delete_recursive(const char *path, char *err, size_t errlen) {
         bool ok = true;
         while ((de = readdir(d))) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-            char sub[1024];
-            fs_join_path(path, de->d_name, sub, sizeof(sub));
-            if (!fs_delete_recursive(sub, err, errlen)) ok = false;
+            char sub[PATH_MAX];
+            int ns = !strcmp(path, "/") ? snprintf(sub, sizeof(sub), "/%s", de->d_name)
+                                        : snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name);
+            if (ns < 0 || (size_t)ns >= sizeof(sub)) { ok = false; continue; }
+            if (!fs_delete_recursive_depth(sub, depth + 1, err, errlen)) ok = false;
         }
         closedir(d);
         if (rmdir(path) != 0) {
@@ -639,15 +695,21 @@ static bool fs_delete_recursive(const char *path, char *err, size_t errlen) {
     return true;
 }
 
+static bool fs_delete_recursive(const char *path, char *err, size_t errlen) {
+    return fs_delete_recursive_depth(path, 0, err, errlen);
+}
+
 static bool fs_move_to_dir(const char *src, const char *dst_dir, char *err, size_t errlen) {
-    char parent[1024];
+    char parent[PATH_MAX];
     fs_parent_dir(src, parent, sizeof(parent));
     if (!strcmp(parent, dst_dir)) return true; /* no-op move to same dir */
     const char *base = fs_basename_ptr(src);
-    char dst[1024];
-    fs_unique_path(dst_dir, base, dst, sizeof(dst));
-    size_t sl = strlen(src);
-    if (strncmp(dst, src, sl) == 0 && (dst[sl] == '/' || dst[sl] == '\0')) {
+    char dst[PATH_MAX];
+    if (!fs_unique_path(dst_dir, base, dst, sizeof(dst))) {
+        if (err) snprintf(err, errlen, "cannot allocate destination name");
+        return false;
+    }
+    if (fs_is_same_or_subpath(src, dst)) {
         if (err) snprintf(err, errlen, "cannot move folder into itself");
         return false;
     }
@@ -656,14 +718,20 @@ static bool fs_move_to_dir(const char *src, const char *dst_dir, char *err, size
         if (err) snprintf(err, errlen, "move failed: %s", strerror(errno));
         return false;
     }
-    if (!fs_copy_recursive(src, dst, err, errlen)) return false;
+    if (!fs_copy_recursive(src, dst, err, errlen)) {
+        fs_delete_recursive(dst, NULL, 0);
+        return false;
+    }
     return fs_delete_recursive(src, err, errlen);
 }
 
 static bool fs_copy_to_dir(const char *src, const char *dst_dir, char *err, size_t errlen) {
     const char *base = fs_basename_ptr(src);
-    char dst[1024];
-    fs_unique_path(dst_dir, base, dst, sizeof(dst));
+    char dst[PATH_MAX];
+    if (!fs_unique_path(dst_dir, base, dst, sizeof(dst))) {
+        if (err) snprintf(err, errlen, "cannot allocate destination name");
+        return false;
+    }
     return fs_copy_recursive(src, dst, err, errlen);
 }
 
@@ -733,7 +801,7 @@ static int fs_parse_uri_list(const char *buf, size_t len, char out_paths[][1024]
             line += 7;
             l -= 7;
             /* Skip optional localhost hostname */
-            if (l >= 9 && !strncmp(line, "localhost", 9) && line[9] == '/') {
+            if (l > 9 && !strncmp(line, "localhost", 9) && line[9] == '/') {
                 line += 9;
                 l -= 9;
             }
@@ -771,28 +839,39 @@ static bool fs_trash_path(const char *src, char *err, size_t errlen) {
     char files_dir[640], info_dir[640];
     fs_trash_dirs(files_dir, sizeof(files_dir), info_dir, sizeof(info_dir));
     const char *base = fs_basename_ptr(src);
-    char dst[1024];
-    fs_unique_path(files_dir, base, dst, sizeof(dst));
+    char dst[PATH_MAX];
+    if (!fs_unique_path(files_dir, base, dst, sizeof(dst))) {
+        if (err) snprintf(err, errlen, "cannot allocate trash name");
+        return false;
+    }
+    if (fs_is_same_or_subpath(src, dst)) {
+        if (err) snprintf(err, errlen, "cannot trash parent of Trash");
+        return false;
+    }
     const char *tname = fs_basename_ptr(dst);
 
     if (rename(src, dst) != 0) {
         if (errno == EXDEV) {
-            if (!fs_copy_recursive(src, dst, err, errlen) ||
-                !fs_delete_recursive(src, err, errlen))
+            if (!fs_copy_recursive(src, dst, err, errlen)) {
+                fs_delete_recursive(dst, NULL, 0);
+                return false;
+            }
+            if (!fs_delete_recursive(src, err, errlen))
                 return false;
         } else {
             if (err) snprintf(err, errlen, "trash failed: %s", strerror(errno));
             return false;
         }
     }
-    char info_path[1200], enc[1152], ts[32];
+    char info_path[PATH_MAX], enc[1152], ts[32] = "1970-01-01T00:00:00";
     snprintf(info_path, sizeof(info_path), "%s/%s.trashinfo", info_dir, tname);
     fs_uri_encode_path(src, enc, sizeof(enc));
     const char *p = (!strncmp(enc, "file://", 7)) ? enc + 7 : enc;
     time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
-    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", tm);
-    FILE *f = fopen(info_path, "w");
+    struct tm tm_buf;
+    struct tm *tm = localtime_r(&now, &tm_buf);
+    if (tm) strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", tm);
+    FILE *f = fopen(info_path, "we");
     if (f) {
         fprintf(f, "[Trash Info]\nPath=%s\nDeletionDate=%s\n", p, ts);
         fclose(f);
@@ -864,8 +943,78 @@ static void fs_spawn_detached(char *const argv[], const char *cwd) {
     while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
 }
 
-static void fs_spawn_shell_detached(const char *cmd, const char *cwd) {
-    char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
+/* Parse a Freedesktop Desktop Entry Exec= string into argv without invoking /bin/sh. */
+static void fs_spawn_desktop_exec(const char *cmd, const char *cwd) {
+    if (!cmd || !cmd[0]) return;
+    char storage[1024];
+    char *argv[64];
+    int argc = 0;
+    size_t si = 0;
+    const char *p = cmd;
+
+    while (*p && argc < 63) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+
+        size_t tok_start = si;
+        bool in_dq = false, in_sq = false;
+        bool is_field_only = (*p == '%' && p[1] && p[1] != '%' &&
+                              (p[2] == '\0' || isspace((unsigned char)p[2])));
+        if (is_field_only) {
+            p += 2;
+            continue;
+        }
+
+        while (*p && (in_dq || in_sq || !isspace((unsigned char)*p))) {
+            if (in_dq) {
+                if (*p == '\\' && p[1]) {
+                    p++;
+                    if (si + 1 < sizeof(storage)) storage[si++] = *p;
+                    p++;
+                } else if (*p == '"') {
+                    in_dq = false;
+                    p++;
+                } else if (*p == '%' && p[1]) {
+                    if (p[1] == '%') {
+                        if (si + 1 < sizeof(storage)) storage[si++] = '%';
+                    }
+                    p += 2;
+                } else {
+                    if (si + 1 < sizeof(storage)) storage[si++] = *p;
+                    p++;
+                }
+            } else if (in_sq) {
+                if (*p == '\'') { in_sq = false; p++; }
+                else {
+                    if (si + 1 < sizeof(storage)) storage[si++] = *p;
+                    p++;
+                }
+            } else {
+                if (*p == '"') { in_dq = true; p++; }
+                else if (*p == '\'') { in_sq = true; p++; }
+                else if (*p == '\\' && p[1]) {
+                    p++;
+                    if (si + 1 < sizeof(storage)) storage[si++] = *p;
+                    p++;
+                } else if (*p == '%' && p[1]) {
+                    if (p[1] == '%') {
+                        if (si + 1 < sizeof(storage)) storage[si++] = '%';
+                    }
+                    p += 2;
+                } else {
+                    if (si + 1 < sizeof(storage)) storage[si++] = *p;
+                    p++;
+                }
+            }
+        }
+        if (si > tok_start) {
+            if (si < sizeof(storage)) storage[si++] = '\0';
+            else break;
+            argv[argc++] = &storage[tok_start];
+        }
+    }
+    if (argc == 0) return;
+    argv[argc] = NULL;
     fs_spawn_detached(argv, cwd);
 }
 
@@ -887,15 +1036,17 @@ static void fs_open_terminal(const char *dir, const char *term) {
 static bool fs_create_tar(const char *out_path, const char *base_dir,
                           const char *const *rel_names, int count, bool use_xz,
                           char *err, size_t errlen) {
-    int cap = count + 8;
+    int cap = count + 10;
     char **argv = calloc((size_t)cap, sizeof(char *));
     if (!argv) return false;
     int k = 0;
     argv[k++] = "tar";
+    argv[k++] = "--force-local";
     argv[k++] = use_xz ? "-cJf" : "-czf";
     argv[k++] = (char *)out_path;
     argv[k++] = "-C";
     argv[k++] = (char *)base_dir;
+    argv[k++] = "--";
     for (int i = 0; i < count; i++) argv[k++] = (char *)rel_names[i];
     argv[k] = NULL;
     int rc = fs_run_cmd_wait(argv, NULL);

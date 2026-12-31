@@ -15,7 +15,8 @@
 #include "config.h"
 #include "fs_ops.h"
 
-#define FM_MAX_HITS 512
+#define FM_MAX_HITS 2048
+#define FM_RESERVED_OVERLAY_HITS 64
 #define FM_MAX_CTX 16
 #define FM_MAX_HIST 64
 
@@ -328,7 +329,9 @@ static void fm_txt_wrap_c(cairo_t *cr, const char *s, const char *fam, double px
 
 static inline void fm_push_hit(FmState *st, double x, double y, double w, double h,
                                FmHitKind kind, int arg) {
-    if (st->nhits >= FM_MAX_HITS) return;
+    /* Reserve tail slots so dense entry grids can never crowd out context menus or modals. */
+    int limit = (kind == HIT_ENTRY) ? (FM_MAX_HITS - FM_RESERVED_OVERLAY_HITS) : FM_MAX_HITS;
+    if (st->nhits >= limit) return;
     st->hits[st->nhits++] = (FmHitBox){ x, y, w, h, kind, arg };
 }
 
@@ -459,6 +462,10 @@ static void fm_draw_thumb(cairo_t *cr, const FmEntry *e, double bx, double by,
                           double bw, double bh, bool selected, const FmPal *pal) {
     cairo_surface_t *sf = cairo_image_surface_create_for_data(
         e->thumb_px, CAIRO_FORMAT_ARGB32, e->thumb_w, e->thumb_h, e->thumb_stride);
+    if (!sf || cairo_surface_status(sf) != CAIRO_STATUS_SUCCESS) {
+        if (sf) cairo_surface_destroy(sf);
+        return;
+    }
     double tw = e->thumb_w, th = e->thumb_h;
     double sc = fmin(bw / tw, bh / th);
     if (sc > 1.0) sc = 1.0;
@@ -925,8 +932,9 @@ static void fm_draw_modal(cairo_t *cr, FmState *st, const FmPal *pal) {
             else fs_fmt_size(e->size, szb, sizeof(szb));
             fs_fmt_mode(e->mode, mdb, sizeof(mdb));
             fs_owner_str(e->uid, e->gid, own, sizeof(own));
-            struct tm *tm = localtime(&e->mtime);
-            strftime(mtb, sizeof(mtb), "%Y-%m-%d %H:%M:%S", tm);
+            struct tm tm_buf;
+            struct tm *tm = localtime_r(&e->mtime, &tm_buf);
+            if (tm) strftime(mtb, sizeof(mtb), "%Y-%m-%d %H:%M:%S", tm);
         }
         const char *keys[6] = { "Name", "Type", "Size", "Access", "Owner", "Modified" };
         char vals[6][128];
@@ -1231,9 +1239,10 @@ static void fm_render(cairo_t *cr, FmState *st, double now_sec) {
                 fm_txt_r(cr, "\u2014", sans, PANGO_WEIGHT_NORMAL, 10.8, vx + vw - 224.0, ry + rh * 0.5, fm_with_a(pal->muted, 0.7));
             }
             fm_txt_l(cr, fs_file_type(e), sans, PANGO_WEIGHT_NORMAL, 10.8, vx + vw - 204.0, ry + rh * 0.5, fm_with_a(pal->fg, 0.68));
-            char mb[32];
-            struct tm *tm = localtime(&e->mtime);
-            strftime(mb, sizeof(mb), "%Y-%m-%d %H:%M", tm);
+            char mb[32] = "-";
+            struct tm tm_buf;
+            struct tm *tm = localtime_r(&e->mtime, &tm_buf);
+            if (tm) strftime(mb, sizeof(mb), "%Y-%m-%d %H:%M", tm);
             fm_txt_r(cr, mb, sans, PANGO_WEIGHT_NORMAL, 10.6, vx + vw - 18.0, ry + rh * 0.5, fm_with_a(pal->fg, 0.64));
             fm_push_hit(st, vx + 6.0, ry + 1.0, vw - 18.0, rh - 2.0, HIT_ENTRY, i);
         }
@@ -1267,7 +1276,8 @@ static void fm_render(cairo_t *cr, FmState *st, double now_sec) {
         double max_sc = fmax(0.0, st->content_h - vh);
         if (st->scroll_y > max_sc) st->scroll_y = max_sc;
         if (st->scroll_y < 0.0) st->scroll_y = 0.0;
-        for (int i = 0; i < st->nentries; i++) {
+        int r0 = (int)fmax(0.0, floor((st->scroll_y - 10.0) / rh) - 1);
+        for (int i = r0 * cols; i < st->nentries; i++) {
             int col = i % cols, row = i / cols;
             double ix = vx + 12.0 + col * (col_w + 8.0);
             double iy = vy + 10.0 + row * rh - st->scroll_y;

@@ -62,7 +62,9 @@ static void spawn_unmute_pw(void) {
 static bool open_alsa(snd_mixer_t **omx, snd_mixer_elem_t **om, snd_mixer_elem_t **op, snd_mixer_elem_t **oc) {
     static const char *names[] = { "Master", "Speaker", "PCM", NULL };
     static const char *cap_names[] = { "Capture", "Mic", "Internal Mic", NULL };
-    for (int card = 0; card < 6; card++) {
+    snd_mixer_selem_id_t *sid = NULL;
+    snd_mixer_selem_id_alloca(&sid);
+    for (int card = 0; card < 32; card++) {
         char idp[64], cid[64] = "";
         snprintf(idp, sizeof(idp), "/proc/asound/card%d/id", card);
         if (!read_line_small(idp, cid, sizeof(cid))) continue;
@@ -77,8 +79,6 @@ static bool open_alsa(snd_mixer_t **omx, snd_mixer_elem_t **om, snd_mixer_elem_t
             snd_mixer_close(mx);
             continue;
         }
-        snd_mixer_selem_id_t *sid = NULL;
-        snd_mixer_selem_id_alloca(&sid);
         snd_mixer_elem_t *elem = NULL;
         for (int i = 0; names[i]; i++) {
             snd_mixer_selem_id_set_index(sid, 0);

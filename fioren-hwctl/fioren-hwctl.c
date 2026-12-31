@@ -35,9 +35,6 @@
 #define KBD_LEDS_DIR        "/sys/class/leds"
 #define KBD_STATE_FILE      "/etc/fioren-kbd-backlight"
 
-#define I2C_DEV_DIR         "/sys/bus/i2c/devices"
-#define I2C_HID_DRV_DIR     "/sys/bus/i2c/drivers/i2c_hid_acpi"
-#define TOUCH_STATE_FILE    "/etc/fioren-touchscreen"
 #define TOUCH_COOLDOWN_MS   350
 
 #define NUMPAD_SOCK_PATH    "/run/fioren-numpad.sock"
@@ -91,7 +88,10 @@ static bool write_str_file(const char *path, const char *s) {
 }
 
 static void save_state_file(const char *path, const char *val) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0664);
+    /* State file in /etc is pre-created (0664 root:video); never follow symlinks. */
+    int fd = open(path, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT)
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0664);
     if (fd < 0)
         return;
     char buf[64];
@@ -104,21 +104,43 @@ static void save_state_file(const char *path, const char *val) {
 }
 
 static bool debounce_ok(const char *tag, long long cooldown_ms) {
-    char path[128];
-    snprintf(path, sizeof(path), "/tmp/.fioren-hwctl-%s.%lu", tag, (unsigned long)getuid());
+    char path[PATH_MAX];
+    const char *rdir = getenv("XDG_RUNTIME_DIR");
+    if (rdir && rdir[0] == '/')
+        snprintf(path, sizeof(path), "%s/.fioren-hwctl-%s", rdir, tag);
+    else
+        snprintf(path, sizeof(path), "/tmp/.fioren-hwctl-%s.%lu", tag, (unsigned long)getuid());
+
     long long now = mono_ms();
-    char buf[64];
-    if (read_line(path, buf, sizeof(buf))) {
-        char *end = NULL;
-        long long prev = strtoll(buf, &end, 10);
-        if (end != buf && now >= prev && (now - prev) < cooldown_ms)
-            return false;
+    int rfd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (rfd >= 0) {
+        struct stat st;
+        if (fstat(rfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid()) {
+            char buf[64];
+            ssize_t n = read(rfd, buf, sizeof(buf) - 1);
+            if (n > 0) {
+                buf[n] = '\0';
+                char *end = NULL;
+                long long prev = strtoll(buf, &end, 10);
+                if (end != buf && now >= prev && (now - prev) < cooldown_ms) {
+                    close(rfd);
+                    return false;
+                }
+            }
+        }
+        close(rfd);
     }
-    snprintf(buf, sizeof(buf), "%lld\n", now);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%lld\n", now);
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0) {
-        ssize_t w = write(fd, buf, strlen(buf));
-        (void)w;
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
+            ftruncate(fd, 0) == 0 && n > 0 && n < (int)sizeof(buf)) {
+            ssize_t w = write(fd, buf, (size_t)n);
+            (void)w;
+        }
         close(fd);
     }
     return true;
@@ -130,9 +152,14 @@ static void notify_osd(const char *sync_id, const char *icon, const char *title,
     if (!getenv("WAYLAND_DISPLAY") && !getenv("DBUS_SESSION_BUS_ADDRESS"))
         return;
     pid_t pid = fork();
-    if (pid != 0)
+    if (pid < 0)
         return;
-    /* Detach child so parent exits immediately and init reaps it. */
+    if (pid > 0) {
+        /* Reap the intermediate double-fork child immediately so no zombie lingers. */
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+            ;
+        return;
+    }
     if (setsid() >= 0) {
         int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (devnull >= 0) {
@@ -277,14 +304,22 @@ static bool progressive_touch_ipc(const char *op, char *out, size_t out_cap) {
     }
     if (pid == 0) {
         close(pfd[0]);
-        dup2(pfd[1], STDOUT_FILENO);
+        if (pfd[1] == STDOUT_FILENO) {
+            fcntl(STDOUT_FILENO, F_SETFD, 0);
+        } else {
+            dup2(pfd[1], STDOUT_FILENO);
+            close(pfd[1]);
+        }
         int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > 2)
-                close(devnull);
+            if (devnull == STDERR_FILENO)
+                fcntl(STDERR_FILENO, F_SETFD, 0);
+            else {
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > 2)
+                    close(devnull);
+            }
         }
-        close(pfd[1]);
         char cmd[32];
         snprintf(cmd, sizeof(cmd), "touch %s", op);
         char *const argv[] = { "progressivectl", "raw", cmd, NULL };
@@ -368,7 +403,7 @@ static bool numpad_sock_cmd(const char *cmd, char *resp, size_t rcap) {
     }
     char line[64];
     int n = snprintf(line, sizeof(line), "%s\n", cmd);
-    if (write(fd, line, (size_t)n) != n) {
+    if (n <= 0 || n >= (int)sizeof(line) || write(fd, line, (size_t)n) != n) {
         close(fd);
         return false;
     }
@@ -385,6 +420,11 @@ static bool numpad_sock_cmd(const char *cmd, char *resp, size_t rcap) {
 static bool numpad_signal_fallback(const char *op) {
     int pid = 0;
     if (!read_int_file(NUMPAD_PID_FILE, &pid) || pid <= 1)
+        return false;
+    /* Verify the PID still belongs to fioren-numpad before sending SIGUSR1/SIGUSR2. */
+    char comm_path[64], comm[64];
+    snprintf(comm_path, sizeof(comm_path), "/proc/%d/comm", pid);
+    if (!read_line(comm_path, comm, sizeof(comm)) || strcmp(comm, "fioren-numpad") != 0)
         return false;
     int sig = 0;
     if (strcmp(op, "off") == 0)
@@ -447,6 +487,7 @@ static void usage(void) {
 }
 
 int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
     int i = 1;
     while (i < argc && argv[i][0] == '-') {
         if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {

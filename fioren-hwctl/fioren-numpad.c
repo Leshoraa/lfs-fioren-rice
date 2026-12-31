@@ -66,6 +66,7 @@ static const int UX3402ZA_KEYS[ROWS][COLS] = {
 
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_sig_action = 0; /* 1=off, 2=on, 3=resync */
+static int g_sig_pipe[2] = { -1, -1 };
 
 static bool g_start_on = false;
 static bool g_raw_percent = false;
@@ -88,7 +89,8 @@ typedef struct {
     bool ignore_until_lift;
     int  active_key;          /* 0 = none, else linux keycode or KEY_FIOREN_PERCENT */
     long long last_toggle_ms;
-    /* Multitouch Type-B state */
+    /* Multitouch Type-B state (or single-touch fallback when !is_mt) */
+    bool is_mt;
     int  cur_slot;
     int  slot_id[MAX_SLOTS];
     int  slot_x[MAX_SLOTS];
@@ -96,10 +98,12 @@ typedef struct {
     bool slot_new[MAX_SLOTS];
     bool had_multi;
     int  last_st_x, last_st_y;
+    bool st_touch_down;
     bool st_touch_new;
 } State;
 
 static void on_signal(int sig) {
+    int saved = errno;
     if (sig == SIGINT || sig == SIGTERM)
         g_stop = 1;
     else if (sig == SIGUSR1)
@@ -108,6 +112,12 @@ static void on_signal(int sig) {
         g_sig_action = 2;
     else if (sig == SIGHUP)
         g_sig_action = 3;
+    if (g_sig_pipe[1] >= 0) {
+        char b = 1;
+        ssize_t w = write(g_sig_pipe[1], &b, 1);
+        (void)w;
+    }
+    errno = saved;
 }
 
 static long long mono_ms(void) {
@@ -439,9 +449,26 @@ static void set_numpad_active(State *st, bool active, bool from_corner_tap) {
 
 /* ==================== Touchpad Open / Sync ==================== */
 
+static void sync_mt_slot(State *st) {
+    if (!st->is_mt || st->tp_fd < 0) {
+        st->cur_slot = 0;
+        return;
+    }
+    struct input_absinfo sinfo;
+    if (ioctl(st->tp_fd, EVIOCGABS(ABS_MT_SLOT), &sinfo) == 0) {
+        if (sinfo.value >= 0 && sinfo.value < MAX_SLOTS)
+            st->cur_slot = sinfo.value;
+        else
+            st->cur_slot = -1;
+    } else {
+        st->cur_slot = 0;
+    }
+}
+
 static void reset_slots(State *st) {
     st->cur_slot = 0;
     st->had_multi = false;
+    st->st_touch_down = false;
     st->st_touch_new = false;
     for (int i = 0; i < MAX_SLOTS; i++) {
         st->slot_id[i] = -1;
@@ -459,9 +486,11 @@ static bool open_touchpad(State *st) {
         return false;
 
     struct input_absinfo ax, ay;
+    bool is_mt = true;
     if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) < 0 ||
         ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) < 0 ||
         ax.maximum <= ax.minimum || ay.maximum <= ay.minimum) {
+        is_mt = false;
         if (ioctl(fd, EVIOCGABS(ABS_X), &ax) < 0 ||
             ioctl(fd, EVIOCGABS(ABS_Y), &ay) < 0 ||
             ax.maximum <= ax.minimum || ay.maximum <= ay.minimum) {
@@ -470,17 +499,19 @@ static bool open_touchpad(State *st) {
         }
     }
     st->tp_fd = fd;
+    st->is_mt = is_mt;
     st->minx = ax.minimum;
     st->maxx = ax.maximum;
     st->miny = ay.minimum;
     st->maxy = ay.maximum;
     st->grabbed = false;
     reset_slots(st);
+    sync_mt_slot(st);
     if (g_verbose)
-        log_msg("fioren-numpad: opened %s (i2c-%d, hidraw=%s, max=%dx%d)",
+        log_msg("fioren-numpad: opened %s (i2c-%d, hidraw=%s, max=%dx%d, mt=%d)",
                 st->event_path, st->i2c_bus,
                 st->hidraw_path[0] ? st->hidraw_path : "none",
-                st->maxx, st->maxy);
+                st->maxx, st->maxy, (int)st->is_mt);
     return true;
 }
 
@@ -575,8 +606,12 @@ static bool read_touchpad_events(State *st) {
                 case ABS_MT_SLOT:
                     if (e->value >= 0 && e->value < MAX_SLOTS)
                         st->cur_slot = e->value;
+                    else
+                        st->cur_slot = -1; /* Out-of-range slot: ignore subsequent MT events */
                     break;
                 case ABS_MT_TRACKING_ID:
+                    if (st->cur_slot < 0 || st->cur_slot >= MAX_SLOTS)
+                        break;
                     if (e->value >= 0) {
                         bool was_down = (st->slot_id[st->cur_slot] >= 0);
                         st->slot_id[st->cur_slot] = e->value;
@@ -588,18 +623,45 @@ static bool read_touchpad_events(State *st) {
                     }
                     break;
                 case ABS_MT_POSITION_X:
-                    st->slot_x[st->cur_slot] = e->value;
+                    if (st->cur_slot >= 0 && st->cur_slot < MAX_SLOTS)
+                        st->slot_x[st->cur_slot] = e->value;
                     break;
                 case ABS_MT_POSITION_Y:
-                    st->slot_y[st->cur_slot] = e->value;
+                    if (st->cur_slot >= 0 && st->cur_slot < MAX_SLOTS)
+                        st->slot_y[st->cur_slot] = e->value;
+                    break;
+                case ABS_X:
+                    if (!st->is_mt) {
+                        st->last_st_x = e->value;
+                        st->slot_x[0] = e->value;
+                    }
+                    break;
+                case ABS_Y:
+                    if (!st->is_mt) {
+                        st->last_st_y = e->value;
+                        st->slot_y[0] = e->value;
+                    }
                     break;
                 default:
                     break;
+                }
+            } else if (e->type == EV_KEY && !st->is_mt && e->code == BTN_TOUCH) {
+                if (e->value > 0) {
+                    if (!st->st_touch_down) {
+                        st->st_touch_down = true;
+                        st->slot_id[0] = 1;
+                        st->slot_new[0] = true;
+                    }
+                } else {
+                    st->st_touch_down = false;
+                    st->slot_id[0] = -1;
+                    st->slot_new[0] = false;
                 }
             } else if (e->type == EV_SYN) {
                 if (e->code == SYN_DROPPED) {
                     release_active_key(st);
                     reset_slots(st);
+                    sync_mt_slot(st);
                     st->ignore_until_lift = false;
                 } else if (e->code == SYN_REPORT) {
                     process_syn(st);
@@ -637,17 +699,41 @@ static int open_control_socket(void) {
 }
 
 static void handle_client(State *st) {
-    for (;;) {
-        int cfd = accept4(st->sock_fd, NULL, NULL, SOCK_CLOEXEC);
+    /* Bounded non-blocking accept + short poll timeout so a stalled video-group
+     * client can never freeze this single-threaded root touchpad daemon. */
+    for (int served = 0; served < 16; served++) {
+        int cfd = accept4(st->sock_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (cfd < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                return;
+            if (errno == EINTR)
+                continue;
             return;
         }
         char buf[64];
-        ssize_t n = read(cfd, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            buf[n] = '\0';
+        size_t got = 0;
+        long long deadline = mono_ms() + 150;
+        while (got + 1 < sizeof(buf)) {
+            long long rem = deadline - mono_ms();
+            if (rem <= 0)
+                break;
+            struct pollfd cpfd = { .fd = cfd, .events = POLLIN };
+            int pr = poll(&cpfd, 1, (int)rem);
+            if (pr <= 0) {
+                if (pr < 0 && errno == EINTR)
+                    continue;
+                break;
+            }
+            if (!(cpfd.revents & POLLIN))
+                break;
+            ssize_t r = read(cfd, buf + got, sizeof(buf) - 1 - got);
+            if (r <= 0)
+                break;
+            got += (size_t)r;
+            if (memchr(buf, '\n', got) != NULL)
+                break;
+        }
+        if (got > 0) {
+            buf[got] = '\0';
+            size_t n = got;
             while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' '))
                 buf[--n] = '\0';
 
@@ -679,7 +765,8 @@ static void handle_client(State *st) {
             } else {
                 snprintf(resp, sizeof(resp), "err\n");
             }
-            ssize_t w = write(cfd, resp, strlen(resp));
+            size_t rlen = strlen(resp);
+            ssize_t w = send(cfd, resp, rlen, MSG_NOSIGNAL | MSG_DONTWAIT);
             (void)w;
         }
         close(cfd);
@@ -709,6 +796,11 @@ static void parse_args(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     parse_args(argc, argv);
+
+    if (pipe2(g_sig_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        g_sig_pipe[0] = -1;
+        g_sig_pipe[1] = -1;
+    }
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -766,25 +858,52 @@ int main(int argc, char **argv) {
         }
 
         if (st.tp_fd < 0) {
-            /* Keep serving control socket while waiting for touchpad to reappear */
-            struct pollfd pfd = { .fd = st.sock_fd, .events = POLLIN };
-            poll(&pfd, st.sock_fd >= 0 ? 1 : 0, 500);
-            if (st.sock_fd >= 0 && (pfd.revents & POLLIN))
+            /* Keep serving control socket and signal wakeups while waiting for touchpad to reappear */
+            struct pollfd pfds[2];
+            int npfds = 0;
+            int sock_idx = -1, sig_idx = -1;
+            if (st.sock_fd >= 0) {
+                sock_idx = npfds;
+                pfds[npfds].fd = st.sock_fd;
+                pfds[npfds].events = POLLIN;
+                npfds++;
+            }
+            if (g_sig_pipe[0] >= 0) {
+                sig_idx = npfds;
+                pfds[npfds].fd = g_sig_pipe[0];
+                pfds[npfds].events = POLLIN;
+                npfds++;
+            }
+            poll(pfds, (nfds_t)npfds, 500);
+            if (sig_idx >= 0 && (pfds[sig_idx].revents & POLLIN)) {
+                char drain[32];
+                while (read(g_sig_pipe[0], drain, sizeof(drain)) > 0) {}
+            }
+            if (sock_idx >= 0 && (pfds[sock_idx].revents & POLLIN))
                 handle_client(&st);
-            if (!g_stop && open_touchpad(&st))
+            if (!g_stop && open_touchpad(&st)) {
+                if (st.numlock)
+                    set_grab(&st, true);
                 set_numpad_led(&st, st.numlock);
+            }
             continue;
         }
 
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         int npfds = 0;
         pfds[npfds].fd = st.tp_fd;
         pfds[npfds].events = POLLIN;
         npfds++;
-        int sock_idx = -1;
+        int sock_idx = -1, sig_idx = -1;
         if (st.sock_fd >= 0) {
             sock_idx = npfds;
             pfds[npfds].fd = st.sock_fd;
+            pfds[npfds].events = POLLIN;
+            npfds++;
+        }
+        if (g_sig_pipe[0] >= 0) {
+            sig_idx = npfds;
+            pfds[npfds].fd = g_sig_pipe[0];
             pfds[npfds].events = POLLIN;
             npfds++;
         }
@@ -794,6 +913,10 @@ int main(int argc, char **argv) {
             if (errno == EINTR)
                 continue;
             break;
+        }
+        if (sig_idx >= 0 && (pfds[sig_idx].revents & POLLIN)) {
+            char drain[32];
+            while (read(g_sig_pipe[0], drain, sizeof(drain)) > 0) {}
         }
         if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
             if (!read_touchpad_events(&st)) {
@@ -819,5 +942,7 @@ int main(int argc, char **argv) {
         close(st.sock_fd);
         unlink(SOCK_PATH);
     }
+    if (g_sig_pipe[0] >= 0) close(g_sig_pipe[0]);
+    if (g_sig_pipe[1] >= 0) close(g_sig_pipe[1]);
     return 0;
 }

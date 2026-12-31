@@ -4,10 +4,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
+#include <limits.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -45,9 +47,16 @@
 #include "view_render.h"
 
 #define VIEW_MAX_FILES 2048
+#define VIEW_MAX_IMG_DIM 32767
+#define VIEW_MAX_IMG_BYTES (512ull * 1024ull * 1024ull)
 #define AUDIO_RING_FRAMES (48000 * 2) /* 2 seconds stereo */
 #define VID_RING_SLOTS 3
 #define HUD_HIDE_SEC 2.4
+
+static inline bool valid_img_dims(uint64_t w, uint64_t h) {
+    return w > 0 && h > 0 && w <= VIEW_MAX_IMG_DIM && h <= VIEW_MAX_IMG_DIM &&
+           w * h * 4ull <= VIEW_MAX_IMG_BYTES;
+}
 
 static double now_sec(void) {
     struct timespec ts;
@@ -181,12 +190,16 @@ static inline uint32_t premul_argb(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
 }
 
 static cairo_surface_t *load_png_full(const char *path, char *color_out, size_t ccap) {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = fopen(path, "rbe");
     if (!fp) return NULL;
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
     if (!png) { fclose(fp); return NULL; }
     png_infop info = png_create_info_struct(png);
+    uint8_t *volatile rgba = NULL;
+    png_bytep *volatile rows = NULL;
     if (!info || setjmp(png_jmpbuf(png))) {
+        free(rows);
+        free(rgba);
         png_destroy_read_struct(&png, info ? &info : NULL, NULL);
         fclose(fp);
         return NULL;
@@ -195,6 +208,11 @@ static cairo_surface_t *load_png_full(const char *path, char *color_out, size_t 
     png_read_info(png, info);
     png_uint_32 w = png_get_image_width(png, info);
     png_uint_32 h = png_get_image_height(png, info);
+    if (!valid_img_dims(w, h)) {
+        png_destroy_read_struct(&png, &info, NULL);
+        fclose(fp);
+        return NULL;
+    }
     int raw_bd = png_get_bit_depth(png, info);
     int raw_ct = png_get_color_type(png, info);
     if (color_out) {
@@ -212,8 +230,8 @@ static cairo_surface_t *load_png_full(const char *path, char *color_out, size_t 
         png_set_gray_to_rgb(png);
     png_read_update_info(png, info);
 
-    uint8_t *rgba = malloc((size_t)w * (size_t)h * 4);
-    png_bytep *rows = malloc((size_t)h * sizeof(png_bytep));
+    rgba = malloc((size_t)w * (size_t)h * 4);
+    rows = malloc((size_t)h * sizeof(png_bytep));
     if (!rgba || !rows) {
         free(rgba); free(rows);
         png_destroy_read_struct(&png, &info, NULL);
@@ -223,11 +241,18 @@ static cairo_surface_t *load_png_full(const char *path, char *color_out, size_t 
     for (png_uint_32 y = 0; y < h; y++) rows[y] = rgba + (size_t)y * (size_t)w * 4;
     png_read_image(png, rows);
     free(rows);
+    rows = NULL;
     png_destroy_read_struct(&png, &info, NULL);
     fclose(fp);
 
     cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)w, (int)h);
-    uint8_t *dst = cairo_image_surface_get_data(sf);
+    uint8_t *dst = (sf && cairo_surface_status(sf) == CAIRO_STATUS_SUCCESS)
+                   ? cairo_image_surface_get_data(sf) : NULL;
+    if (!dst) {
+        if (sf) cairo_surface_destroy(sf);
+        free(rgba);
+        return NULL;
+    }
     int stride = cairo_image_surface_get_stride(sf);
     for (png_uint_32 y = 0; y < h; y++) {
         const uint8_t *sr = rgba + (size_t)y * (size_t)w * 4;
@@ -247,13 +272,18 @@ static void jpg_err_exit(j_common_ptr cinfo) {
 }
 
 static cairo_surface_t *load_jpeg_full(const char *path, char *color_out, size_t ccap) {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = fopen(path, "rbe");
     if (!fp) return NULL;
     struct jpeg_decompress_struct cinfo;
+    memset(&cinfo, 0, sizeof(cinfo));
     struct JpgErr jerr;
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = jpg_err_exit;
+    cairo_surface_t *volatile sf = NULL;
+    uint8_t *volatile row = NULL;
     if (setjmp(jerr.jb)) {
+        free(row);
+        if (sf) cairo_surface_destroy(sf);
         jpeg_destroy_decompress(&cinfo);
         fclose(fp);
         return NULL;
@@ -268,11 +298,23 @@ static cairo_surface_t *load_jpeg_full(const char *path, char *color_out, size_t
     }
     cinfo.out_color_space = JCS_RGB;
     jpeg_start_decompress(&cinfo);
+    if (!valid_img_dims(cinfo.output_width, cinfo.output_height)) {
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return NULL;
+    }
     int w = (int)cinfo.output_width, h = (int)cinfo.output_height;
-    cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
-    uint8_t *dst = cairo_image_surface_get_data(sf);
+    sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    uint8_t *dst = (sf && cairo_surface_status(sf) == CAIRO_STATUS_SUCCESS)
+                   ? cairo_image_surface_get_data(sf) : NULL;
+    if (!dst) {
+        if (sf) cairo_surface_destroy(sf);
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return NULL;
+    }
     int stride = cairo_image_surface_get_stride(sf);
-    uint8_t *row = malloc((size_t)w * 3);
+    row = malloc((size_t)w * 3);
     if (!row) {
         cairo_surface_destroy(sf);
         jpeg_destroy_decompress(&cinfo);
@@ -288,6 +330,7 @@ static cairo_surface_t *load_jpeg_full(const char *path, char *color_out, size_t
             dr[x] = (0xFFu << 24) | ((uint32_t)row[x * 3] << 16) | ((uint32_t)row[x * 3 + 1] << 8) | row[x * 3 + 2];
     }
     free(row);
+    row = NULL;
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
     fclose(fp);
@@ -296,22 +339,31 @@ static cairo_surface_t *load_jpeg_full(const char *path, char *color_out, size_t
 }
 
 static cairo_surface_t *load_webp_full(const char *path, char *color_out, size_t ccap) {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = fopen(path, "rbe");
     if (!fp) return NULL;
-    fseek(fp, 0, SEEK_END);
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
     long sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (sz <= 0 || sz > 128L * 1024 * 1024) { fclose(fp); return NULL; }
+    if (fseek(fp, 0, SEEK_SET) != 0 || sz <= 0 || sz > 128L * 1024 * 1024) { fclose(fp); return NULL; }
     uint8_t *buf = malloc((size_t)sz);
     if (!buf || fread(buf, 1, (size_t)sz, fp) != (size_t)sz) { free(buf); fclose(fp); return NULL; }
     fclose(fp);
     int w = 0, h = 0;
+    if (!WebPGetInfo(buf, (size_t)sz, &w, &h) || !valid_img_dims((uint64_t)w, (uint64_t)h)) {
+        free(buf);
+        return NULL;
+    }
     uint8_t *rgba = WebPDecodeRGBA(buf, (size_t)sz, &w, &h);
     free(buf);
-    if (!rgba || w <= 0 || h <= 0) { WebPFree(rgba); return NULL; }
+    if (!rgba || !valid_img_dims((uint64_t)w, (uint64_t)h)) { WebPFree(rgba); return NULL; }
     if (color_out) snprintf(color_out, ccap, "WebP RGBA · 8-bit");
     cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
-    uint8_t *dst = cairo_image_surface_get_data(sf);
+    uint8_t *dst = (sf && cairo_surface_status(sf) == CAIRO_STATUS_SUCCESS)
+                   ? cairo_image_surface_get_data(sf) : NULL;
+    if (!dst) {
+        if (sf) cairo_surface_destroy(sf);
+        WebPFree(rgba);
+        return NULL;
+    }
     int stride = cairo_image_surface_get_stride(sf);
     for (int y = 0; y < h; y++) {
         const uint8_t *sr = rgba + (size_t)y * (size_t)w * 4;
@@ -339,11 +391,17 @@ static cairo_surface_t *load_image_any(const char *path, char *fmt_out, size_t f
     }
     int w = 0, h = 0, ch = 0;
     stbi_uc *px = stbi_load(path, &w, &h, &ch, 4);
-    if (!px || w <= 0 || h <= 0) { if (px) stbi_image_free(px); return NULL; }
+    if (!px || !valid_img_dims((uint64_t)w, (uint64_t)h)) { if (px) stbi_image_free(px); return NULL; }
     snprintf(fmt_out, fcap, str_ends_ci(path, ".gif") ? "GIF" : (str_ends_ci(path, ".bmp") ? "BMP" : "Image"));
     snprintf(color_out, ccap, ch == 4 ? "RGBA · 8-bit" : "RGB · 8-bit");
     cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
-    uint8_t *dst = cairo_image_surface_get_data(sf);
+    uint8_t *dst = (sf && cairo_surface_status(sf) == CAIRO_STATUS_SUCCESS)
+                   ? cairo_image_surface_get_data(sf) : NULL;
+    if (!dst) {
+        if (sf) cairo_surface_destroy(sf);
+        stbi_image_free(px);
+        return NULL;
+    }
     int stride = cairo_image_surface_get_stride(sf);
     for (int y = 0; y < h; y++) {
         const uint8_t *sr = px + (size_t)y * (size_t)w * 4;
@@ -362,6 +420,7 @@ typedef struct {
     void *data;
     size_t size;
     int w, h;
+    bool busy;
 } ShmBuf;
 
 static struct wl_display *g_dpy = NULL;
@@ -387,7 +446,7 @@ static struct xkb_state *g_xkb_state = NULL;
 static ShmBuf g_bufs[2];
 static int g_cur_buf = 0;
 static bool g_configured = false;
-static bool g_running = true;
+static volatile sig_atomic_t g_running = 1;
 static bool g_dirty = true;
 static double g_frac_scale = 0.0;
 static int g_surf_w = 1280, g_surf_h = 800;
@@ -436,7 +495,8 @@ static void touch_hud(void) {
 
 /* Video playback engine (dual ffmpeg pipe + BT.709/601 converter + PipeWire) */
 static pthread_mutex_t g_v_mtx = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_v_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_v_cond;
+static pthread_mutex_t g_pid_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_v_thread;
 static pthread_t g_a_thread;
 static bool g_v_started = false;
@@ -452,8 +512,6 @@ static bool g_v_bt709 = true;
 static bool g_v_limited = true;
 static double g_play_base_pos = 0.0;
 static double g_play_base_wall = 0.0;
-static bool g_seek_pending = false;
-static double g_seek_target = 0.0;
 static bool g_step_one = false;
 
 typedef struct {
@@ -466,28 +524,31 @@ typedef struct {
 static VidFrame g_vring[VID_RING_SLOTS];
 static int g_vr_head = 0, g_vr_tail = 0, g_vr_count = 0;
 
-/* PipeWire audio ring buffer */
+/* Lock-free SPSC PipeWire audio ring: consumer owns g_ar_r, producer owns g_ar_w and g_ar_drop_until. */
 static float g_aring[AUDIO_RING_FRAMES * 2];
 static atomic_size_t g_ar_r = 0;
 static atomic_size_t g_ar_w = 0;
+static atomic_size_t g_ar_drop_until = 0;
 static _Atomic float g_vol_gain = 0.85f;
+static bool g_pw_inited = false;
 static struct pw_thread_loop *g_pw_loop = NULL;
 static struct pw_stream *g_pw_stream = NULL;
 
-static void kill_child(pid_t *ppid) {
+static void kill_child_locked_slot(pid_t *ppid) {
+    pthread_mutex_lock(&g_pid_mtx);
     pid_t pid = *ppid;
-    if (pid > 0) {
-        kill(pid, SIGTERM);
-        int st = 0;
-        for (int i = 0; i < 20; i++) {
-            pid_t r = waitpid(pid, &st, WNOHANG);
-            if (r == pid || r < 0) break;
-            usleep(5000);
-        }
-        kill(pid, SIGKILL);
-        waitpid(pid, &st, 0);
-        *ppid = -1;
+    *ppid = -1;
+    pthread_mutex_unlock(&g_pid_mtx);
+    if (pid <= 0) return;
+    kill(pid, SIGTERM);
+    int st = 0;
+    for (int i = 0; i < 20; i++) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || (r < 0 && errno != EINTR)) return;
+        usleep(5000);
     }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 }
 
 static bool read_full(int fd, uint8_t *buf, size_t n, atomic_bool *stop, int gen) {
@@ -495,6 +556,13 @@ static bool read_full(int fd, uint8_t *buf, size_t n, atomic_bool *stop, int gen
     while (got < n) {
         if (stop && atomic_load(stop)) return false;
         if (gen >= 0 && atomic_load(&g_v_gen) != gen) return false;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) continue;
         ssize_t r = read(fd, buf + got, n - got);
         if (r > 0) got += (size_t)r;
         else if (r == 0) return false;
@@ -504,21 +572,52 @@ static bool read_full(int fd, uint8_t *buf, size_t n, atomic_bool *stop, int gen
     return true;
 }
 
-static int spawn_pipe_cmd(char *const argv[], pid_t *out_pid) {
+static int spawn_pipe_cmd(char *const argv[], pid_t *out_pid, bool track_locked, const atomic_bool *stop_flag) {
     int pfd[2];
     if (pipe2(pfd, O_CLOEXEC) != 0) return -1;
     pid_t pid = fork();
     if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
     if (pid == 0) {
-        dup2(pfd[1], STDOUT_FILENO);
+        int wfd = pfd[1];
+        if (wfd <= STDERR_FILENO) {
+            wfd = fcntl(wfd, F_DUPFD_CLOEXEC, 3);
+            if (wfd < 0) _exit(127);
+        }
+        dup2(wfd, STDOUT_FILENO);
+        if (wfd > STDERR_FILENO) close(wfd);
+        if (pfd[0] > STDERR_FILENO) close(pfd[0]);
+        if (pfd[1] > STDERR_FILENO && pfd[1] != wfd) close(pfd[1]);
         int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
-        close(pfd[0]); close(pfd[1]);
+        if (devnull >= 0) {
+            if (devnull != STDERR_FILENO) dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
         execv(argv[0], argv);
         _exit(127);
     }
     close(pfd[1]);
-    *out_pid = pid;
+    if (track_locked) {
+        pthread_mutex_lock(&g_pid_mtx);
+        if (stop_flag && atomic_load(stop_flag)) {
+            pthread_mutex_unlock(&g_pid_mtx);
+            close(pfd[0]);
+            kill(pid, SIGTERM);
+            int st = 0;
+            for (int i = 0; i < 40; i++) {
+                pid_t wr = waitpid(pid, &st, WNOHANG);
+                if (wr == pid || (wr < 0 && errno == ECHILD)) return -1;
+                struct timespec ts = { 0, 5000000 };
+                nanosleep(&ts, NULL);
+            }
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            return -1;
+        }
+        *out_pid = pid;
+        pthread_mutex_unlock(&g_pid_mtx);
+    } else {
+        *out_pid = pid;
+    }
     return pfd[0];
 }
 
@@ -528,15 +627,21 @@ static void on_pw_process(void *userdata) {
     struct pw_buffer *b = pw_stream_dequeue_buffer(g_pw_stream);
     if (!b) return;
     struct spa_buffer *buf = b->buffer;
+    if (!buf || buf->n_datas < 1 || !buf->datas[0].data || !buf->datas[0].chunk) {
+        pw_stream_queue_buffer(g_pw_stream, b);
+        return;
+    }
     float *dst = buf->datas[0].data;
-    if (!dst) { pw_stream_queue_buffer(g_pw_stream, b); return; }
     uint32_t stride = sizeof(float) * 2;
     uint32_t nframes = buf->datas[0].maxsize / stride;
     if (b->requested > 0 && b->requested < nframes) nframes = (uint32_t)b->requested;
 
+    /* Consumer exclusively advances g_ar_r; g_ar_drop_until flushes stale pre-seek frames lock-free. */
     size_t r = atomic_load_explicit(&g_ar_r, memory_order_relaxed);
+    size_t drop = atomic_load_explicit(&g_ar_drop_until, memory_order_acquire);
+    if ((ssize_t)(drop - r) > 0) r = drop;
     size_t w = atomic_load_explicit(&g_ar_w, memory_order_acquire);
-    size_t avail = w - r;
+    size_t avail = ((ssize_t)(w - r) > 0) ? (w - r) : 0;
     float g = atomic_load_explicit(&g_vol_gain, memory_order_relaxed);
     for (uint32_t i = 0; i < nframes; i++) {
         if (i < avail) {
@@ -563,7 +668,10 @@ static const struct pw_stream_events g_pw_events = {
 
 static void pw_audio_init(void) {
     if (g_pw_loop) return;
-    pw_init(NULL, NULL);
+    if (!g_pw_inited) {
+        pw_init(NULL, NULL);
+        g_pw_inited = true;
+    }
     g_pw_loop = pw_thread_loop_new("fioren-view-audio", NULL);
     if (!g_pw_loop) return;
     struct pw_properties *props = pw_properties_new(
@@ -608,55 +716,120 @@ static void *audio_thread_main(void *arg) {
     (void)arg;
     int last_gen = -1;
     int fd = -1;
-    float tmp[1024 * 2];
+    /* Keep carry buffer inside exact 1024-frame bound so total/8 <= 1024 always fits free space. */
+    uint8_t raw[1024 * 8];
+    size_t carry_len = 0;
+
     while (!atomic_load(&g_a_stop)) {
+        pthread_mutex_lock(&g_v_mtx);
         int gen = atomic_load(&g_v_gen);
         bool want = g_st.is_video && g_st.has_audio && g_st.playing && g_ffmpeg_bin[0];
-        if (!want || gen != last_gen) {
+        double base_pos = g_play_base_pos;
+        double speed = g_st.speed;
+        char path_copy[1024];
+        snprintf(path_copy, sizeof(path_copy), "%s", g_cur_path);
+
+        if (!want) {
+            pthread_mutex_unlock(&g_v_mtx);
             if (fd >= 0) { close(fd); fd = -1; }
-            kill_child(&g_a_pid);
-            atomic_store(&g_ar_r, 0);
-            atomic_store(&g_ar_w, 0);
-            if (!want) { usleep(15000); continue; }
+            kill_child_locked_slot(&g_a_pid);
+            carry_len = 0;
+            size_t cur_w = atomic_load_explicit(&g_ar_w, memory_order_relaxed);
+            atomic_store_explicit(&g_ar_drop_until, cur_w, memory_order_release);
+
+            pthread_mutex_lock(&g_v_mtx);
+            while (!atomic_load(&g_a_stop) && !(g_st.is_video && g_st.has_audio && g_st.playing))
+                pthread_cond_wait(&g_v_cond, &g_v_mtx);
+            pthread_mutex_unlock(&g_v_mtx);
+            continue;
+        }
+        pthread_mutex_unlock(&g_v_mtx);
+
+        if (fd < 0 || gen != last_gen) {
+            if (fd >= 0) { close(fd); fd = -1; }
+            kill_child_locked_slot(&g_a_pid);
+            carry_len = 0;
+            size_t cur_w = atomic_load_explicit(&g_ar_w, memory_order_relaxed);
+            atomic_store_explicit(&g_ar_drop_until, cur_w, memory_order_release);
+
             last_gen = gen;
             char ss[32], af[32];
-            snprintf(ss, sizeof(ss), "%.3f", fmax(0.0, g_play_base_pos));
-            snprintf(af, sizeof(af), "atempo=%.2f", g_st.speed);
-            if (fabs(g_st.speed - 1.0) < 0.01) {
-                char *av[] = { g_ffmpeg_bin, "-v", "error", "-ss", ss, "-i", g_cur_path,
+            snprintf(ss, sizeof(ss), "%.3f", fmax(0.0, base_pos));
+            snprintf(af, sizeof(af), "atempo=%.2f", speed);
+            if (fabs(speed - 1.0) < 0.01) {
+                char *av[] = { g_ffmpeg_bin, "-v", "error", "-ss", ss, "-i", path_copy,
                                "-vn", "-sn", "-dn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1", NULL };
-                fd = spawn_pipe_cmd(av, &g_a_pid);
+                fd = spawn_pipe_cmd(av, &g_a_pid, true, &g_a_stop);
             } else {
-                char *av[] = { g_ffmpeg_bin, "-v", "error", "-ss", ss, "-i", g_cur_path,
+                char *av[] = { g_ffmpeg_bin, "-v", "error", "-ss", ss, "-i", path_copy,
                                "-vn", "-sn", "-dn", "-ac", "2", "-ar", "48000", "-af", af, "-f", "f32le", "pipe:1", NULL };
-                fd = spawn_pipe_cmd(av, &g_a_pid);
+                fd = spawn_pipe_cmd(av, &g_a_pid, true, &g_a_stop);
             }
-            if (fd < 0) { usleep(40000); continue; }
+            if (fd < 0) {
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                ts.tv_nsec += 40000000;
+                if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+                pthread_mutex_lock(&g_v_mtx);
+                if (!atomic_load(&g_a_stop)) pthread_cond_timedwait(&g_v_cond, &g_v_mtx, &ts);
+                pthread_mutex_unlock(&g_v_mtx);
+                continue;
+            }
         }
-        size_t r = atomic_load_explicit(&g_ar_r, memory_order_relaxed);
+
+        size_t r = atomic_load_explicit(&g_ar_r, memory_order_acquire);
         size_t w = atomic_load_explicit(&g_ar_w, memory_order_relaxed);
         if (w - r > AUDIO_RING_FRAMES - 1024) {
-            usleep(8000);
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_nsec += 8000000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_mutex_lock(&g_v_mtx);
+            if (!atomic_load(&g_a_stop) && atomic_load(&g_v_gen) == last_gen && g_st.playing)
+                pthread_cond_timedwait(&g_v_cond, &g_v_mtx, &ts);
+            pthread_mutex_unlock(&g_v_mtx);
             continue;
         }
-        ssize_t n = read(fd, tmp, sizeof(tmp));
+
+        struct pollfd apfd = { .fd = fd, .events = POLLIN };
+        int apr = poll(&apfd, 1, 100);
+        if (apr < 0) {
+            if (errno == EINTR) continue;
+            close(fd); fd = -1;
+            kill_child_locked_slot(&g_a_pid);
+            carry_len = 0;
+            continue;
+        }
+        if (apr == 0) continue;
+
+        ssize_t n = read(fd, raw + carry_len, sizeof(raw) - carry_len);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             close(fd); fd = -1;
-            kill_child(&g_a_pid);
+            kill_child_locked_slot(&g_a_pid);
+            carry_len = 0;
+            pthread_mutex_lock(&g_v_mtx);
             while (!atomic_load(&g_a_stop) && atomic_load(&g_v_gen) == last_gen && g_st.playing)
-                usleep(20000);
+                pthread_cond_wait(&g_v_cond, &g_v_mtx);
+            pthread_mutex_unlock(&g_v_mtx);
             continue;
         }
-        size_t frames = (size_t)n / (sizeof(float) * 2);
+        size_t total = carry_len + (size_t)n;
+        size_t frames = total / 8u;
+        size_t rem = total % 8u;
         for (size_t i = 0; i < frames; i++) {
+            float lr[2];
+            memcpy(lr, raw + i * 8u, 8u);
             size_t idx = ((w + i) % AUDIO_RING_FRAMES) * 2;
-            g_aring[idx + 0] = tmp[i * 2 + 0];
-            g_aring[idx + 1] = tmp[i * 2 + 1];
+            g_aring[idx + 0] = lr[0];
+            g_aring[idx + 1] = lr[1];
         }
+        if (rem > 0) memmove(raw, raw + frames * 8u, rem);
+        carry_len = rem;
         atomic_store_explicit(&g_ar_w, w + frames, memory_order_release);
     }
     if (fd >= 0) close(fd);
-    kill_child(&g_a_pid);
+    kill_child_locked_slot(&g_a_pid);
     return NULL;
 }
 
@@ -667,49 +840,74 @@ static void *video_thread_main(void *arg) {
     int w = 0, h = 0;
     size_t y_sz = 0, uv_sz = 0, frame_sz = 0;
     uint8_t *yuv = NULL;
+    uint8_t *work_bgra = NULL;
     double cur_pts = 0.0;
     double frame_dt = 1.0 / 30.0;
 
     while (!atomic_load(&g_v_stop)) {
         pthread_mutex_lock(&g_v_mtx);
         int gen = atomic_load(&g_v_gen);
-        bool restart = (gen != last_gen || g_seek_pending);
-        double start_pos = g_seek_pending ? g_seek_target : g_play_base_pos;
-        if (g_seek_pending) {
-            g_seek_pending = false;
-            g_play_base_pos = start_pos;
-            g_play_base_wall = now_sec();
-            gen = atomic_fetch_add(&g_v_gen, 1) + 1;
-            clear_vring();
-            restart = true;
-        }
+        bool restart = (gen != last_gen);
+        double start_pos = g_play_base_pos;
         int fw = g_st.src_w & ~1;
         int fh = g_st.src_h & ~1;
         bool playing = g_st.playing;
         bool step = g_step_one;
         if (step) g_step_one = false;
         double fps = g_st.fps > 1.0 ? g_st.fps : 30.0;
+        bool bt709 = g_v_bt709;
+        bool limited = g_v_limited;
+        char path_copy[1024];
+        snprintf(path_copy, sizeof(path_copy), "%s", g_cur_path);
         pthread_mutex_unlock(&g_v_mtx);
 
         if (restart) {
             if (fd >= 0) { close(fd); fd = -1; }
-            kill_child(&g_v_pid);
+            kill_child_locked_slot(&g_v_pid);
             atomic_store(&g_v_eof, false);
             last_gen = gen;
-            if (fw <= 0 || fh <= 0 || !g_ffmpeg_bin[0]) { usleep(20000); continue; }
+            if (!valid_img_dims((uint64_t)fw, (uint64_t)fh) || !g_ffmpeg_bin[0]) {
+                pthread_mutex_lock(&g_v_mtx);
+                while (!atomic_load(&g_v_stop) && atomic_load(&g_v_gen) == last_gen)
+                    pthread_cond_wait(&g_v_cond, &g_v_mtx);
+                pthread_mutex_unlock(&g_v_mtx);
+                continue;
+            }
             if (fw != w || fh != h) {
-                w = fw; h = fh;
-                y_sz = (size_t)w * (size_t)h;
-                uv_sz = y_sz / 4;
-                frame_sz = y_sz + uv_sz * 2;
+                size_t ny = (size_t)fw * (size_t)fh;
+                size_t nuv = ny / 4;
+                size_t nfsz = ny + nuv * 2;
+                size_t bgra_sz = ny * 4;
+                uint8_t *nyuv = malloc(nfsz);
+                uint8_t *nwork = malloc(bgra_sz);
+                uint8_t *nslots[VID_RING_SLOTS] = {0};
+                bool alloc_ok = (nyuv != NULL && nwork != NULL);
+                for (int i = 0; i < VID_RING_SLOTS && alloc_ok; i++) {
+                    nslots[i] = malloc(bgra_sz);
+                    if (!nslots[i]) alloc_ok = false;
+                }
+                if (!alloc_ok) {
+                    free(nyuv);
+                    free(nwork);
+                    for (int i = 0; i < VID_RING_SLOTS; i++) free(nslots[i]);
+                    pthread_mutex_lock(&g_v_mtx);
+                    while (!atomic_load(&g_v_stop) && atomic_load(&g_v_gen) == last_gen)
+                        pthread_cond_wait(&g_v_cond, &g_v_mtx);
+                    pthread_mutex_unlock(&g_v_mtx);
+                    continue;
+                }
                 free(yuv);
-                yuv = malloc(frame_sz);
+                free(work_bgra);
+                yuv = nyuv;
+                work_bgra = nwork;
+                w = fw; h = fh;
+                y_sz = ny; uv_sz = nuv; frame_sz = nfsz;
                 pthread_mutex_lock(&g_v_mtx);
                 for (int i = 0; i < VID_RING_SLOTS; i++) {
                     free(g_vring[i].bgra);
                     g_vring[i].stride = w * 4;
                     g_vring[i].w = w; g_vring[i].h = h;
-                    g_vring[i].bgra = malloc((size_t)w * (size_t)h * 4);
+                    g_vring[i].bgra = nslots[i];
                     g_vring[i].valid = false;
                 }
                 g_vr_head = g_vr_tail = g_vr_count = 0;
@@ -718,45 +916,57 @@ static void *video_thread_main(void *arg) {
             char ss[32], sc_arg[32];
             snprintf(ss, sizeof(ss), "%.3f", fmax(0.0, start_pos));
             snprintf(sc_arg, sizeof(sc_arg), "scale=%d:%d", w, h);
-            char *av[] = { g_ffmpeg_bin, "-v", "error", "-ss", ss, "-i", g_cur_path,
+            char *av[] = { g_ffmpeg_bin, "-v", "error", "-ss", ss, "-i", path_copy,
                            "-an", "-sn", "-dn", "-vf", sc_arg, "-pix_fmt", "yuv420p",
                            "-f", "rawvideo", "pipe:1", NULL };
-            fd = spawn_pipe_cmd(av, &g_v_pid);
+            fd = spawn_pipe_cmd(av, &g_v_pid, true, &g_v_stop);
             cur_pts = start_pos;
             frame_dt = 1.0 / fps;
-            if (fd < 0) { usleep(30000); continue; }
+            if (fd < 0) {
+                atomic_store(&g_v_eof, true);
+                wake_main();
+                continue;
+            }
             /* Always decode first frame immediately for crisp preview */
             step = true;
         }
 
-        if (fd < 0 || !yuv) { usleep(15000); continue; }
+        if (fd < 0 || !yuv || !work_bgra) {
+            /* Wait idle on condition variable until a seek/reload/stop arrives (0% CPU at EOF). */
+            pthread_mutex_lock(&g_v_mtx);
+            while (!atomic_load(&g_v_stop) && atomic_load(&g_v_gen) == last_gen)
+                pthread_cond_wait(&g_v_cond, &g_v_mtx);
+            pthread_mutex_unlock(&g_v_mtx);
+            continue;
+        }
         if (!playing && !step) {
             pthread_mutex_lock(&g_v_mtx);
-            if (!g_st.playing && !g_step_one && !g_seek_pending && atomic_load(&g_v_gen) == last_gen && !atomic_load(&g_v_stop)) {
-                struct timespec ts;
-                clock_gettime(CLOCK_REALTIME, &ts);
-                ts.tv_nsec += 30000000;
-                if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-                pthread_cond_timedwait(&g_v_cond, &g_v_mtx, &ts);
-            }
+            while (!g_st.playing && !g_step_one && atomic_load(&g_v_gen) == last_gen && !atomic_load(&g_v_stop))
+                pthread_cond_wait(&g_v_cond, &g_v_mtx);
             pthread_mutex_unlock(&g_v_mtx);
             continue;
         }
 
         pthread_mutex_lock(&g_v_mtx);
-        bool full = (g_vr_count >= VID_RING_SLOTS);
+        while (g_vr_count >= VID_RING_SLOTS && !step && atomic_load(&g_v_gen) == last_gen && !atomic_load(&g_v_stop))
+            pthread_cond_wait(&g_v_cond, &g_v_mtx);
+        bool abort_wait = (atomic_load(&g_v_stop) || atomic_load(&g_v_gen) != last_gen);
         pthread_mutex_unlock(&g_v_mtx);
-        if (full && !step) { usleep(4000); continue; }
+        if (abort_wait) continue;
 
         if (!read_full(fd, yuv, frame_sz, &g_v_stop, last_gen)) {
             if (atomic_load(&g_v_gen) == last_gen && !atomic_load(&g_v_stop)) {
                 close(fd); fd = -1;
-                kill_child(&g_v_pid);
+                kill_child_locked_slot(&g_v_pid);
                 atomic_store(&g_v_eof, true);
                 wake_main();
             }
             continue;
         }
+
+        /* Convert YUV420P->ARGB32 outside g_v_mtx so main UI thread never blocks on software decode. */
+        yuv420p_to_argb32(yuv, yuv + y_sz, yuv + y_sz + uv_sz,
+                          w, h, work_bgra, w * 4, bt709, limited);
 
         pthread_mutex_lock(&g_v_mtx);
         if (atomic_load(&g_v_gen) == last_gen) {
@@ -765,40 +975,57 @@ static void *video_thread_main(void *arg) {
                 g_vr_head = (g_vr_head + 1) % VID_RING_SLOTS;
                 g_vr_count--;
             }
-            yuv420p_to_argb32(yuv, yuv + y_sz, yuv + y_sz + uv_sz,
-                              w, h, g_vring[slot].bgra, g_vring[slot].stride,
-                              g_v_bt709, g_v_limited);
-            g_vring[slot].pts = cur_pts;
-            g_vring[slot].valid = true;
-            g_vr_tail = (g_vr_tail + 1) % VID_RING_SLOTS;
-            g_vr_count++;
-            cur_pts += frame_dt;
-            wake_main();
+            if (g_vring[slot].bgra && g_vring[slot].w == w && g_vring[slot].h == h) {
+                uint8_t *old = g_vring[slot].bgra;
+                g_vring[slot].bgra = work_bgra;
+                work_bgra = old;
+                g_vring[slot].pts = cur_pts;
+                g_vring[slot].valid = true;
+                g_vr_tail = (g_vr_tail + 1) % VID_RING_SLOTS;
+                g_vr_count++;
+                cur_pts += frame_dt;
+                wake_main();
+            }
         }
         pthread_mutex_unlock(&g_v_mtx);
     }
     if (fd >= 0) close(fd);
-    kill_child(&g_v_pid);
+    kill_child_locked_slot(&g_v_pid);
     free(yuv);
+    free(work_bgra);
     return NULL;
 }
 
 static void stop_video_threads(void) {
+    atomic_store(&g_v_stop, true);
+    atomic_store(&g_a_stop, true);
+    atomic_fetch_add(&g_v_gen, 1);
+
+    /* Signal active ffmpeg helpers first so blocking pipe reads return immediately before pthread_join. */
+    pthread_mutex_lock(&g_pid_mtx);
+    if (g_v_pid > 0) kill(g_v_pid, SIGTERM);
+    if (g_a_pid > 0) kill(g_a_pid, SIGTERM);
+    pthread_mutex_unlock(&g_pid_mtx);
+
+    pthread_mutex_lock(&g_v_mtx);
+    pthread_cond_broadcast(&g_v_cond);
+    pthread_mutex_unlock(&g_v_mtx);
+
     if (g_v_started) {
-        atomic_store(&g_v_stop, true);
-        pthread_mutex_lock(&g_v_mtx);
-        pthread_cond_broadcast(&g_v_cond);
-        pthread_mutex_unlock(&g_v_mtx);
         pthread_join(g_v_thread, NULL);
         g_v_started = false;
     }
     if (g_a_started) {
-        atomic_store(&g_a_stop, true);
         pthread_join(g_a_thread, NULL);
         g_a_started = false;
     }
     pw_audio_destroy();
-    for (int i = 0; i < VID_RING_SLOTS; i++) { free(g_vring[i].bgra); g_vring[i].bgra = NULL; g_vring[i].valid = false; }
+    for (int i = 0; i < VID_RING_SLOTS; i++) {
+        free(g_vring[i].bgra);
+        g_vring[i].bgra = NULL;
+        g_vring[i].valid = false;
+    }
+    g_vr_head = g_vr_tail = g_vr_count = 0;
 }
 
 static void vid_seek(double target) {
@@ -806,11 +1033,10 @@ static void vid_seek(double target) {
     if (target < 0.0) target = 0.0;
     if (g_st.dur_sec > 0.0 && target > g_st.dur_sec) target = g_st.dur_sec;
     pthread_mutex_lock(&g_v_mtx);
-    g_seek_target = target;
-    g_seek_pending = true;
     g_st.pos_sec = target;
     g_play_base_pos = target;
     g_play_base_wall = now_sec();
+    clear_vring();
     atomic_fetch_add(&g_v_gen, 1);
     pthread_cond_broadcast(&g_v_cond);
     pthread_mutex_unlock(&g_v_mtx);
@@ -821,15 +1047,16 @@ static void vid_seek(double target) {
 static void vid_toggle_play(void) {
     if (!g_st.is_video) return;
     pthread_mutex_lock(&g_v_mtx);
-    if (!g_st.playing && g_st.dur_sec > 0.0 && g_st.pos_sec >= g_st.dur_sec - 0.15) {
-        g_seek_target = 0.0;
-        g_seek_pending = true;
+    bool restart_start = (!g_st.playing && g_st.dur_sec > 0.0 && g_st.pos_sec >= g_st.dur_sec - 0.15);
+    if (restart_start) {
         g_st.pos_sec = 0.0;
+        clear_vring();
+        atomic_store(&g_v_eof, false);
     }
     g_st.playing = !g_st.playing;
     g_play_base_pos = g_st.pos_sec;
     g_play_base_wall = now_sec();
-    if (!g_st.playing) atomic_fetch_add(&g_v_gen, 1);
+    if (restart_start) atomic_fetch_add(&g_v_gen, 1);
     pthread_cond_broadcast(&g_v_cond);
     pthread_mutex_unlock(&g_v_mtx);
     touch_hud();
@@ -843,11 +1070,14 @@ static void vid_step_frame(int dir) {
     g_st.playing = false;
     if (dir > 0) {
         g_step_one = true;
-        g_st.pos_sec = fmin(g_st.dur_sec, g_st.pos_sec + dt);
+        double nxt = g_st.pos_sec + dt;
+        g_st.pos_sec = (g_st.dur_sec > 0.0) ? fmin(g_st.dur_sec, nxt) : nxt;
     } else {
-        g_seek_target = fmax(0.0, g_st.pos_sec - dt);
-        g_seek_pending = true;
-        g_st.pos_sec = g_seek_target;
+        double target = fmax(0.0, g_st.pos_sec - dt);
+        g_st.pos_sec = target;
+        clear_vring();
+        atomic_store(&g_v_eof, false);
+        atomic_fetch_add(&g_v_gen, 1);
     }
     g_play_base_pos = g_st.pos_sec;
     g_play_base_wall = now_sec();
@@ -863,6 +1093,7 @@ static void vid_set_speed(double spd) {
     g_st.speed = spd;
     g_play_base_pos = g_st.pos_sec;
     g_play_base_wall = now_sec();
+    clear_vring();
     atomic_fetch_add(&g_v_gen, 1);
     pthread_cond_broadcast(&g_v_cond);
     pthread_mutex_unlock(&g_v_mtx);
@@ -879,11 +1110,18 @@ static bool probe_video_meta(const char *path) {
         (char *)path, NULL
     };
     pid_t pid = -1;
-    int fd = spawn_pipe_cmd(av, &pid);
+    int fd = spawn_pipe_cmd(av, &pid, false, NULL);
     if (fd < 0) return false;
     FILE *fp = fdopen(fd, "r");
-    if (!fp) { close(fd); kill_child(&pid); return false; }
+    if (!fp) {
+        close(fd);
+        kill(pid, SIGTERM);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return false;
+    }
 
+    g_st.src_w = g_st.src_h = 0;
     g_st.has_audio = false;
     g_st.fps = 30.0;
     g_st.dur_sec = 0.0;
@@ -895,6 +1133,10 @@ static bool probe_video_meta(const char *path) {
     snprintf(g_st.v_pix_fmt, sizeof(g_st.v_pix_fmt), "-");
     snprintf(g_st.v_color, sizeof(g_st.v_color), "BT.709 · TV");
     snprintf(g_st.v_bitrate, sizeof(g_st.v_bitrate), "-");
+    snprintf(g_st.a_codec, sizeof(g_st.a_codec), "-");
+    snprintf(g_st.a_rate, sizeof(g_st.a_rate), "-");
+    snprintf(g_st.a_chan, sizeof(g_st.a_chan), "-");
+    snprintf(g_st.a_bitrate, sizeof(g_st.a_bitrate), "-");
 
     char line[512], v_name[32] = "", v_prof[32] = "", a_name[32] = "", a_prof[32] = "";
     char cspace[32] = "bt709", crange[32] = "tv";
@@ -968,7 +1210,8 @@ static bool probe_video_meta(const char *path) {
         }
     }
     fclose(fp);
-    int st = 0; waitpid(pid, &st, 0);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 
     for (char *p = v_name; *p; p++) *p = (char)toupper((unsigned char)*p);
     for (char *p = a_name; *p; p++) *p = (char)toupper((unsigned char)*p);
@@ -1013,6 +1256,14 @@ static void scan_siblings(const char *path, bool want_video) {
         g_nfiles++;
     }
     closedir(d);
+    bool found = false;
+    for (int i = 0; i < g_nfiles; i++) {
+        if (!strcmp(g_files[i], path)) { found = true; break; }
+    }
+    if (!found && path[0]) {
+        int slot = g_nfiles < VIEW_MAX_FILES ? g_nfiles++ : (VIEW_MAX_FILES - 1);
+        snprintf(g_files[slot], sizeof(g_files[0]), "%s", path);
+    }
     if (g_nfiles > 1) qsort(g_files, (size_t)g_nfiles, sizeof(g_files[0]), cmp_str_ci);
     for (int i = 0; i < g_nfiles; i++) {
         if (!strcmp(g_files[i], path)) { g_st.file_idx = i; break; }
@@ -1039,34 +1290,40 @@ static void open_media(const char *path) {
     stop_video_threads();
     if (g_st.media_surf) { cairo_surface_destroy(g_st.media_surf); g_st.media_surf = NULL; }
 
-    char real[1024];
+    char real[PATH_MAX];
     if (realpath(path, real)) snprintf(g_cur_path, sizeof(g_cur_path), "%s", real);
     else snprintf(g_cur_path, sizeof(g_cur_path), "%s", path);
 
     const char *sl = strrchr(g_cur_path, '/');
     snprintf(g_st.filename, sizeof(g_st.filename), "%s", sl ? sl + 1 : g_cur_path);
+    g_st.img_folder[0] = 0;
     if (sl) {
         size_t dl = (size_t)(sl - g_cur_path);
-        if (dl > 22) snprintf(g_st.img_folder, sizeof(g_st.img_folder), "...%s", g_cur_path + dl - 20);
-        else { snprintf(g_st.img_folder, sizeof(g_st.img_folder), "%.*s", (int)(dl ? dl : 1), g_cur_path); }
-        g_st.img_folder[dl > 22 ? 23 : (dl ? dl : 1)] = 0;
+        if (dl > 22) snprintf(g_st.img_folder, sizeof(g_st.img_folder), "...%.*s", 20, g_cur_path + dl - 20);
+        else snprintf(g_st.img_folder, sizeof(g_st.img_folder), "%.*s", (int)(dl ? dl : 1), g_cur_path);
+    } else {
+        snprintf(g_st.img_folder, sizeof(g_st.img_folder), ".");
     }
 
     struct stat sb;
     if (stat(g_cur_path, &sb) == 0) {
         fmt_bytes(sb.st_size, g_st.img_size, sizeof(g_st.img_size));
-        struct tm *tm = localtime(&sb.st_mtime);
-        strftime(g_st.img_mtime, sizeof(g_st.img_mtime), "%Y-%m-%d %H:%M", tm);
+        struct tm tm_buf;
+        struct tm *tm = localtime_r(&sb.st_mtime, &tm_buf);
+        if (tm) strftime(g_st.img_mtime, sizeof(g_st.img_mtime), "%Y-%m-%d %H:%M", tm);
+        else snprintf(g_st.img_mtime, sizeof(g_st.img_mtime), "-");
     } else {
         snprintf(g_st.img_size, sizeof(g_st.img_size), "-");
         snprintf(g_st.img_mtime, sizeof(g_st.img_mtime), "-");
     }
 
+    g_st.src_w = g_st.src_h = 0;
     g_st.is_video = is_video_ext(g_cur_path);
     g_st.pan_x = g_st.pan_y = 0.0;
     g_st.rotate_deg = 0;
     g_st.flip_h = false;
     g_st.fit_mode = true;
+    g_st.zoom_pct = 100.0;
     g_st.pos_sec = 0.0;
     g_st.buf_sec = 0.0;
     scan_siblings(g_cur_path, g_st.is_video);
@@ -1118,30 +1375,66 @@ static void nav_sibling(int dir) {
 
 static void spawn_detached(char *const argv[]) {
     pid_t pid = fork();
+    if (pid < 0) return;
     if (pid == 0) {
         setsid();
-        int dn = open("/dev/null", O_RDWR);
-        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
-        execvp(argv[0], argv);
-        _exit(127);
+        pid_t p2 = fork();
+        if (p2 == 0) {
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, 0);
+                dup2(dn, 1);
+                dup2(dn, 2);
+                if (dn > 2) close(dn);
+            }
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        _exit(0);
     }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 }
 
 static void copy_path_clip(void) {
     int pfd[2];
     if (pipe2(pfd, O_CLOEXEC) != 0) return;
     pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return;
+    }
     if (pid == 0) {
-        dup2(pfd[0], STDIN_FILENO);
-        close(pfd[0]); close(pfd[1]);
-        char *av[] = { "wl-copy", NULL };
-        execvp(av[0], av);
-        _exit(127);
+        setsid();
+        pid_t p2 = fork();
+        if (p2 == 0) {
+            if (pfd[0] != STDIN_FILENO) dup2(pfd[0], STDIN_FILENO);
+            if (pfd[0] != STDIN_FILENO) close(pfd[0]);
+            close(pfd[1]);
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) {
+                dup2(dn, STDOUT_FILENO);
+                dup2(dn, STDERR_FILENO);
+                if (dn > 2) close(dn);
+            }
+            char *av[] = { "wl-copy", NULL };
+            execvp(av[0], av);
+            _exit(127);
+        }
+        _exit(0);
     }
     close(pfd[0]);
-    ssize_t n = write(pfd[1], g_cur_path, strlen(g_cur_path));
-    (void)n;
+    size_t len = strlen(g_cur_path), off = 0;
+    while (off < len) {
+        ssize_t n = write(pfd[1], g_cur_path + off, len - off);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
     close(pfd[1]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     show_toast("Path copied", 1.8);
 }
 
@@ -1209,6 +1502,15 @@ static void do_vol_at_x(double x, const VHitBox *hb) {
     set_volume(frac);
 }
 
+static void shm_buf_release(void *data, struct wl_buffer *buf) {
+    (void)buf;
+    ShmBuf *b = (ShmBuf *)data;
+    if (b) b->busy = false;
+}
+static const struct wl_buffer_listener g_shm_buf_listener = {
+    .release = shm_buf_release,
+};
+
 /* Wayland SHM */
 static void shm_destroy(ShmBuf *b) {
     if (b->buf) wl_buffer_destroy(b->buf);
@@ -1217,37 +1519,67 @@ static void shm_destroy(ShmBuf *b) {
 }
 
 static bool shm_ensure(ShmBuf *b, int w, int h) {
+    if (w <= 0 || h <= 0) return false;
     if (b->buf && b->w == w && b->h == h) return true;
+    uint64_t sz64 = (uint64_t)w * (uint64_t)h * 4u;
+    if (sz64 == 0 || sz64 > (uint64_t)INT32_MAX) return false;
     shm_destroy(b);
     int stride = w * 4;
-    size_t sz = (size_t)stride * (size_t)h;
+    size_t sz = (size_t)sz64;
     int fd = memfd_create("fioren-view-shm", MFD_CLOEXEC);
     if (fd < 0) return false;
     if (ftruncate(fd, (off_t)sz) != 0) { close(fd); return false; }
     void *data = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (data == MAP_FAILED) { close(fd); return false; }
     struct wl_shm_pool *pool = wl_shm_create_pool(g_shm, fd, (int32_t)sz);
+    close(fd);
+    if (!pool) { munmap(data, sz); return false; }
     b->buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
-    close(fd);
-    b->data = data; b->size = sz; b->w = w; b->h = h;
+    if (!b->buf) { munmap(data, sz); return false; }
+    wl_buffer_add_listener(b->buf, &g_shm_buf_listener, b);
+    b->data = data; b->size = sz; b->w = w; b->h = h; b->busy = false;
     return true;
 }
 
 static void render_frame(void) {
     if (!g_configured || !g_surf || !g_shm || g_surf_w <= 0 || g_surf_h <= 0) return;
     double sc = g_frac_scale > 0.0 ? g_frac_scale : 1.0;
-    int bw = (int)lround(g_surf_w * sc);
-    int bh = (int)lround(g_surf_h * sc);
+    int bw, bh, int_sc = 1;
+    if (g_viewport) {
+        bw = (int)lround(g_surf_w * sc);
+        bh = (int)lround(g_surf_h * sc);
+    } else {
+        int_sc = (int)lround(sc);
+        if (int_sc < 1) int_sc = 1;
+        bw = g_surf_w * int_sc;
+        bh = g_surf_h * int_sc;
+    }
     if (bw < 1) bw = 1;
     if (bh < 1) bh = 1;
 
-    ShmBuf *b = &g_bufs[g_cur_buf];
-    g_cur_buf ^= 1;
+    int pick = !g_bufs[g_cur_buf].busy ? g_cur_buf : (!g_bufs[g_cur_buf ^ 1].busy ? (g_cur_buf ^ 1) : -1);
+    if (pick < 0) return;
+    ShmBuf *b = &g_bufs[pick];
+    g_cur_buf = pick ^ 1;
     if (!shm_ensure(b, bw, bh)) return;
 
     g_st.win_w = (double)g_surf_w;
     g_st.win_h = (double)g_surf_h;
+    /* Pre-compute fit zoom percentage before formatting top_meta so the HUD shows accurate zoom on frame 1. */
+    if (!g_st.is_video && g_st.fit_mode && g_st.media_surf &&
+        cairo_surface_status(g_st.media_surf) == CAIRO_STATUS_SUCCESS) {
+        int iw = cairo_image_surface_get_width(g_st.media_surf);
+        int ih = cairo_image_surface_get_height(g_st.media_surf);
+        if (iw > 0 && ih > 0) {
+            double dw = (g_st.info_open && g_st.win_w >= 720.0) ? 344.0 : 0.0;
+            double aw = fmax(1.0, g_st.win_w - dw);
+            bool swapped = (g_st.rotate_deg == 90 || g_st.rotate_deg == 270);
+            double eff_w = swapped ? (double)ih : (double)iw;
+            double eff_h = swapped ? (double)iw : (double)ih;
+            g_st.zoom_pct = fmin(aw / eff_w, g_st.win_h / eff_h) * 100.0;
+        }
+    }
     if (!g_st.is_video) update_top_meta();
 
     cairo_surface_t *cs = cairo_image_surface_create_for_data(b->data, CAIRO_FORMAT_ARGB32, bw, bh, bw * 4);
@@ -1261,8 +1593,9 @@ static void render_frame(void) {
         wl_surface_set_buffer_scale(g_surf, 1);
         wp_viewport_set_destination(g_viewport, g_surf_w, g_surf_h);
     } else {
-        wl_surface_set_buffer_scale(g_surf, (int32_t)lround(sc));
+        wl_surface_set_buffer_scale(g_surf, int_sc);
     }
+    b->busy = true;
     wl_surface_attach(g_surf, b->buf, 0, 0);
     wl_surface_damage_buffer(g_surf, 0, 0, bw, bh);
     wl_surface_commit(g_surf);
@@ -1277,7 +1610,10 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surfa
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf) {
     (void)d; (void)p; (void)s; (void)sf;
-    g_st.show_hover_ts = false;
+    if (g_st.show_hover_ts) {
+        g_st.show_hover_ts = false;
+        g_dirty = true;
+    }
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)d; (void)p; (void)t;
@@ -1331,7 +1667,7 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
     const VHitBox *hb = NULL;
     VHitKind hk = hit_at(g_px, g_py, &hb);
     switch (hk) {
-    case VHIT_CLOSE: g_running = false; break;
+    case VHIT_CLOSE: g_running = 0; break;
     case VHIT_INFO: g_st.info_open = !g_st.info_open; g_dirty = true; break;
     case VHIT_PREV: nav_sibling(-1); break;
     case VHIT_NEXT: nav_sibling(+1); break;
@@ -1439,7 +1775,7 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint
     case XKB_KEY_Escape:
     case XKB_KEY_q:
     case XKB_KEY_Q:
-        g_running = false;
+        g_running = 0;
         break;
     case XKB_KEY_f:
     case XKB_KEY_F:
@@ -1570,7 +1906,7 @@ static void tl_cfg(void *d, struct xdg_toplevel *tl, int32_t w, int32_t h, struc
         g_surf_w = w; g_surf_h = h; g_dirty = true;
     }
 }
-static void tl_close(void *d, struct xdg_toplevel *tl) { (void)d; (void)tl; g_running = false; }
+static void tl_close(void *d, struct xdg_toplevel *tl) { (void)d; (void)tl; g_running = 0; }
 static void tl_bounds(void *d, struct xdg_toplevel *tl, int32_t w, int32_t h) { (void)d;(void)tl;(void)w;(void)h; }
 static void tl_caps(void *d, struct xdg_toplevel *tl, struct wl_array *c) { (void)d;(void)tl;(void)c; }
 static const struct xdg_toplevel_listener g_tl_listener = {
@@ -1602,12 +1938,18 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
 static void reg_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d;(void)r;(void)n; }
 static const struct wl_registry_listener g_reg_listener = { .global = reg_global, .global_remove = reg_remove };
 
-static void on_sig(int s) { (void)s; g_running = false; }
+static void on_sig(int s) { (void)s; g_running = 0; }
 
 static void pump_video_frame(void) {
     if (!g_st.is_video) return;
     double now = now_sec();
-    if (g_st.playing) {
+    bool swapped = false;
+    bool empty_eof = false;
+    bool playing_now = false;
+
+    pthread_mutex_lock(&g_v_mtx);
+    playing_now = g_st.playing;
+    if (playing_now) {
         double target_pos = g_play_base_pos + (now - g_play_base_wall) * g_st.speed;
         if (g_st.dur_sec > 0.0 && target_pos > g_st.dur_sec) target_pos = g_st.dur_sec;
         if (fabs(target_pos - g_st.pos_sec) >= 0.015) {
@@ -1616,40 +1958,51 @@ static void pump_video_frame(void) {
         }
     }
 
-    bool swapped = false;
-    pthread_mutex_lock(&g_v_mtx);
     while (g_vr_count > 0) {
         VidFrame *f = &g_vring[g_vr_head];
-        if (!f->valid) { g_vr_head = (g_vr_head + 1) % VID_RING_SLOTS; g_vr_count--; continue; }
+        if (!f->valid || !f->bgra || f->w <= 0 || f->h <= 0) {
+            g_vr_head = (g_vr_head + 1) % VID_RING_SLOTS;
+            g_vr_count--;
+            continue;
+        }
         if (g_st.playing && f->pts > g_st.pos_sec + 0.008 && g_st.media_surf != NULL) break;
 
-        if (!g_st.media_surf || cairo_image_surface_get_width(g_st.media_surf) != f->w ||
+        if (!g_st.media_surf || cairo_surface_status(g_st.media_surf) != CAIRO_STATUS_SUCCESS ||
+            cairo_image_surface_get_width(g_st.media_surf) != f->w ||
             cairo_image_surface_get_height(g_st.media_surf) != f->h) {
             if (g_st.media_surf) cairo_surface_destroy(g_st.media_surf);
             g_st.media_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, f->w, f->h);
         }
-        uint8_t *dst = cairo_image_surface_get_data(g_st.media_surf);
-        int ds = cairo_image_surface_get_stride(g_st.media_surf);
-        size_t row_b = (size_t)f->w * 4;
-        for (int y = 0; y < f->h; y++)
-            memcpy(dst + (size_t)y * (size_t)ds, f->bgra + (size_t)y * (size_t)f->stride, row_b);
-        cairo_surface_mark_dirty(g_st.media_surf);
+        uint8_t *dst = (g_st.media_surf && cairo_surface_status(g_st.media_surf) == CAIRO_STATUS_SUCCESS)
+                       ? cairo_image_surface_get_data(g_st.media_surf) : NULL;
+        if (dst) {
+            int ds = cairo_image_surface_get_stride(g_st.media_surf);
+            size_t row_b = (size_t)f->w * 4;
+            for (int y = 0; y < f->h; y++)
+                memcpy(dst + (size_t)y * (size_t)ds, f->bgra + (size_t)y * (size_t)f->stride, row_b);
+            cairo_surface_mark_dirty(g_st.media_surf);
+            swapped = true;
+        }
         f->valid = false;
         g_vr_head = (g_vr_head + 1) % VID_RING_SLOTS;
         g_vr_count--;
-        swapped = true;
         if (!g_st.playing) break;
     }
-    bool empty_eof = (g_vr_count == 0 && atomic_load(&g_v_eof));
+    if (swapped) pthread_cond_signal(&g_v_cond);
+    empty_eof = (g_vr_count == 0 && atomic_load(&g_v_eof));
+    playing_now = g_st.playing;
+    if (empty_eof && playing_now && !g_st.loop) {
+        g_st.playing = false;
+        g_st.pos_sec = g_st.dur_sec;
+        pthread_cond_broadcast(&g_v_cond);
+    }
     pthread_mutex_unlock(&g_v_mtx);
 
     if (swapped) g_dirty = true;
-    if (empty_eof && g_st.playing) {
+    if (empty_eof && playing_now) {
         if (g_st.loop) {
             vid_seek(0.0);
         } else {
-            g_st.playing = false;
-            g_st.pos_sec = g_st.dur_sec;
             touch_hud();
             g_dirty = true;
         }
@@ -1687,6 +2040,12 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_v_cond, &cattr);
+    pthread_condattr_destroy(&cattr);
+
     memset(&g_st, 0, sizeof(g_st));
     g_st.volume = 0.85;
     g_st.speed = 1.0;
@@ -1697,8 +2056,9 @@ int main(int argc, char **argv) {
 
     if (pipe2(g_wake_fd, O_NONBLOCK | O_CLOEXEC) != 0) { perror("pipe2"); return 1; }
     g_xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!g_xkb_ctx) { fprintf(stderr, "fioren-view: xkb context failed\n"); return 1; }
     g_dpy = wl_display_connect(NULL);
-    if (!g_dpy) { fprintf(stderr, "fioren-view: cannot connect to Wayland\n"); return 1; }
+    if (!g_dpy) { fprintf(stderr, "fioren-view: cannot connect to Wayland\n"); xkb_context_unref(g_xkb_ctx); return 1; }
     g_reg = wl_display_get_registry(g_dpy);
     wl_registry_add_listener(g_reg, &g_reg_listener, NULL);
     wl_display_roundtrip(g_dpy);
@@ -1747,18 +2107,28 @@ int main(int argc, char **argv) {
         if (g_st.toast_on && t >= g_toast_until) { g_st.toast_on = false; g_dirty = true; }
         if (t - last_pal >= 0.5) {
             last_pal = t;
-            VStamp st = v_stat_stamp(VIEW_THEME_COLORS);
+            char tpath[512];
+            v_resolve_theme_colors(tpath, sizeof(tpath));
+            VStamp st = v_stat_stamp(tpath);
             if (!v_stamp_eq(st, g_pal_stamp)) { g_pal = v_load_pal(&g_pal_stamp); g_dirty = true; }
         }
 
         if (g_dirty) render_frame();
 
-        while (wl_display_prepare_read(g_dpy) != 0) wl_display_dispatch_pending(g_dpy);
-        if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) { wl_display_cancel_read(g_dpy); break; }
+        bool dpy_err = false;
+        while (wl_display_prepare_read(g_dpy) != 0) {
+            if (wl_display_dispatch_pending(g_dpy) < 0) { dpy_err = true; break; }
+        }
+        if (dpy_err) break;
+        bool need_flush = false;
+        if (wl_display_flush(g_dpy) < 0) {
+            if (errno == EAGAIN) need_flush = true;
+            else { wl_display_cancel_read(g_dpy); break; }
+        }
 
         int timeout = (g_st.is_video && g_st.playing) ? 8 : (fabs(g_st.hud_alpha - target_a) > 0.01 ? 16 : 250);
         struct pollfd pfds[2] = {
-            { .fd = wl_display_get_fd(g_dpy), .events = POLLIN },
+            { .fd = wl_display_get_fd(g_dpy), .events = (short)(POLLIN | (need_flush ? POLLOUT : 0)) },
             { .fd = g_wake_fd[0], .events = POLLIN },
         };
         int pr = poll(pfds, 2, timeout);
@@ -1777,6 +2147,7 @@ int main(int argc, char **argv) {
     }
 
     stop_video_threads();
+    if (g_pw_inited) { pw_deinit(); g_pw_inited = false; }
     if (g_st.media_surf) cairo_surface_destroy(g_st.media_surf);
     shm_destroy(&g_bufs[0]);
     shm_destroy(&g_bufs[1]);
@@ -1790,6 +2161,16 @@ int main(int argc, char **argv) {
     if (g_frac_obj) wp_fractional_scale_v1_destroy(g_frac_obj);
     if (g_viewport) wp_viewport_destroy(g_viewport);
     if (g_surf) wl_surface_destroy(g_surf);
+    if (g_ptr) wl_pointer_destroy(g_ptr);
+    if (g_kbd) wl_keyboard_destroy(g_kbd);
+    if (g_seat) wl_seat_destroy(g_seat);
+    if (g_frac_mgr) wp_fractional_scale_manager_v1_destroy(g_frac_mgr);
+    if (g_viewporter) wp_viewporter_destroy(g_viewporter);
+    if (g_wm) xdg_wm_base_destroy(g_wm);
+    if (g_shm) wl_shm_destroy(g_shm);
+    if (g_comp) wl_compositor_destroy(g_comp);
+    if (g_reg) wl_registry_destroy(g_reg);
     if (g_dpy) wl_display_disconnect(g_dpy);
+    pthread_cond_destroy(&g_v_cond);
     return 0;
 }

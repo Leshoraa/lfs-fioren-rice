@@ -24,6 +24,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <jpeglib.h>
@@ -33,6 +34,7 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "ext-session-lock-v1-client-protocol.h"
+#include "wlr-output-power-management-unstable-v1-client-protocol.h"
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -84,6 +86,7 @@ typedef struct OutputLock {
     struct wl_list link;
     uint32_t name;
     struct wl_output *output;
+    struct zwlr_output_power_v1 *power;
     struct wl_surface *surface;
     struct ext_session_lock_surface_v1 *lock_surface;
     struct wl_callback *frame_cb;
@@ -104,12 +107,14 @@ typedef struct OutputLock {
 static struct wl_display *g_dpy = NULL;
 static struct wl_registry *g_reg = NULL;
 static struct wl_compositor *g_comp = NULL;
+static uint32_t g_comp_ver = 1;
 static struct wl_shm *g_shm = NULL;
 static struct wl_seat *g_seat = NULL;
 static struct wl_keyboard *g_kb = NULL;
 static struct wl_pointer *g_ptr = NULL;
 static struct ext_session_lock_manager_v1 *g_lock_mgr = NULL;
 static struct ext_session_lock_v1 *g_lock = NULL;
+static struct zwlr_output_power_manager_v1 *g_power_mgr = NULL;
 static struct wl_list g_outputs;
 
 static struct xkb_context *g_xkb_ctx = NULL;
@@ -131,7 +136,8 @@ static char g_media_art_failed_url[512] = "";
 static time_t g_media_art_mtime = 0;
 static cairo_surface_t *g_media_art_surf = NULL;
 static pid_t g_media_art_pid = -1;
-#define LOCK_ART_TMP "/tmp/fioren-lock-art.img"
+static double g_media_art_start_ts = 0.0;
+static char g_media_art_tmp[256] = "";
 static bool g_media_active = false;
 static bool g_media_playing = false;
 
@@ -158,9 +164,10 @@ static double g_media_recheck_ts = -100.0;
 static int g_media_btn_hover = -1;
 static double g_ptr_x = -1.0, g_ptr_y = -1.0;
 static bool g_ptr_inside = false;
+static OutputLock *g_ptr_ol = NULL;
 static int g_last_w = 1920, g_last_h = 1200;
 
-/* Password & lock state */
+/* Password & lock state (fail-closed: only explicit authentication unlocks) */
 static char g_pw[256];
 static size_t g_pw_len = 0;
 static int g_wrong_dots = 0;
@@ -171,8 +178,14 @@ static bool g_alt = false;
 static bool g_wrong = false;
 static bool g_running = true;
 static bool g_locked = false;
+static bool g_authenticated = false;
 static bool g_unlocking = false;
-static int g_exit_code = 0;
+static int g_exit_code = 1;
+static double g_last_key_ts = -100.0;
+static double g_last_input_ts = 0.0;
+static bool g_dpms_off = false;
+static volatile sig_atomic_t g_dpms_req_off = 0;
+#define DPMS_IDLE_SEC 20.0
 
 /* Animation state */
 static double g_start_ts = 0.0;
@@ -296,6 +309,19 @@ static int count_utf8_cp(const char *s, size_t len) {
     return n;
 }
 
+static FILE *open_owned_readonly(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        close(fd);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) close(fd);
+    return f;
+}
+
 static void load_theme(void) {
     g_theme.bg         = hex_col("#0b0b0c", 1.0);
     g_theme.fg         = hex_col("#dbdcde", 1.0);
@@ -303,10 +329,25 @@ static void load_theme(void) {
     g_theme.secondary  = hex_col("#8c8d8f", 1.0);
     g_theme.err        = hex_col("#9c8686", 1.0);
     g_theme.dim        = hex_col("#4e4f52", 1.0);
+    /* Always initialize border before file lookup so missing theme files keep visible borders. */
+    g_theme.border     = (Color){ g_theme.err.r * 0.32, g_theme.err.g * 0.32, g_theme.err.b * 0.32, 1.0 };
     g_theme.font_main  = "JetBrainsMono Nerd Font";
     g_theme.font_serif = "Georgia, Noto Serif, serif";
 
-    FILE *f = fopen("/tmp/fioren-theme/colors", "r");
+    FILE *f = NULL;
+    const char *env_c = getenv("UNDERTERM_COLORS");
+    if (env_c && env_c[0])
+        f = open_owned_readonly(env_c);
+    if (!f) {
+        const char *rt = getenv("XDG_RUNTIME_DIR");
+        if (rt && rt[0]) {
+            char rp[256];
+            snprintf(rp, sizeof(rp), "%s/fioren-theme/colors", rt);
+            f = open_owned_readonly(rp);
+        }
+    }
+    if (!f)
+        f = open_owned_readonly("/tmp/fioren-theme/colors");
     if (!f) return;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
@@ -356,6 +397,95 @@ static void lock_url_decode(const char *in, char *out, size_t cap) {
     out[o] = 0;
 }
 
+static const char *lock_art_tmp_path(void) {
+    if (!g_media_art_tmp[0]) {
+        const char *rt = getenv("XDG_RUNTIME_DIR");
+        if (rt && rt[0] == '/')
+            snprintf(g_media_art_tmp, sizeof(g_media_art_tmp), "%s/fioren-lock-art-%ld.img", rt, (long)getpid());
+        else
+            snprintf(g_media_art_tmp, sizeof(g_media_art_tmp), "/tmp/fioren-lock-art-%u-%ld.img",
+                     (unsigned)getuid(), (long)getpid());
+    }
+    return g_media_art_tmp;
+}
+
+/* Bounded non-shell command capture so hung players/iw never freeze password entry. */
+static bool run_cmd_capture_timeout(char *const argv[], char *out, size_t cap, int timeout_ms) {
+    if (out && cap > 0) out[0] = 0;
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC | O_NONBLOCK) != 0) return false;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]); close(pfd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        /* Redirect pipe to stdout first (moving above stdio if needed) before opening /dev/null. */
+        int wfd = pfd[1];
+        if (wfd <= STDERR_FILENO) {
+            wfd = fcntl(wfd, F_DUPFD_CLOEXEC, 3);
+            if (wfd < 0) _exit(127);
+        }
+        dup2(wfd, STDOUT_FILENO);
+        if (wfd > STDERR_FILENO) close(wfd);
+        if (pfd[0] > STDERR_FILENO) close(pfd[0]);
+        if (pfd[1] > STDERR_FILENO && pfd[1] != wfd) close(pfd[1]);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            if (dn != STDIN_FILENO) dup2(dn, STDIN_FILENO);
+            if (dn != STDERR_FILENO) dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        int fl = fcntl(STDOUT_FILENO, F_GETFL, 0);
+        if (fl >= 0) fcntl(STDOUT_FILENO, F_SETFL, fl & ~O_NONBLOCK);
+        signal(SIGPIPE, SIG_DFL);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+
+    size_t used = 0;
+    double deadline = now_sec() + (double)timeout_ms / 1000.0;
+    bool timed_out = false;
+    for (;;) {
+        int rem = (int)((deadline - now_sec()) * 1000.0);
+        if (rem <= 0) {
+            timed_out = true;
+            break;
+        }
+        struct pollfd p = { .fd = pfd[0], .events = POLLIN };
+        int pr = poll(&p, 1, rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            timed_out = true;
+            break;
+        }
+        char buf[512];
+        ssize_t r = read(pfd[0], buf, sizeof(buf));
+        if (r > 0) {
+            if (out && cap > 1 && used + 1 < cap) {
+                size_t cp = (size_t)r;
+                if (used + cp >= cap) cp = cap - 1 - used;
+                memcpy(out + used, buf, cp);
+                used += cp;
+                out[used] = 0;
+            }
+        } else if (r == 0) {
+            break;
+        } else if (errno != EAGAIN && errno != EINTR) {
+            break;
+        }
+    }
+    close(pfd[0]);
+    if (timed_out) kill(pid, SIGKILL);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) ;
+    return !timed_out && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
 static void lock_art_free(void) {
     if (g_media_art_surf) {
         cairo_surface_destroy(g_media_art_surf);
@@ -367,24 +497,45 @@ static void lock_art_free(void) {
         int st = 0;
         if (waitpid(g_media_art_pid, &st, WNOHANG) == 0) {
             kill(g_media_art_pid, SIGTERM);
-            waitpid(g_media_art_pid, &st, WNOHANG);
+            for (int i = 0; i < 10; i++) {
+                if (waitpid(g_media_art_pid, &st, WNOHANG) != 0) break;
+                usleep(5000);
+            }
+            if (waitpid(g_media_art_pid, &st, WNOHANG) == 0) {
+                kill(g_media_art_pid, SIGKILL);
+                while (waitpid(g_media_art_pid, &st, 0) < 0 && errno == EINTR) ;
+            }
         }
         g_media_art_pid = -1;
     }
+    if (g_media_art_tmp[0]) unlink(g_media_art_tmp);
     g_media_art_fetch_url[0] = 0;
 }
 
 static cairo_surface_t *lock_decode_square_art(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024)
+        return NULL;
     int iw = 0, ih = 0, comp = 0;
     unsigned char *src = stbi_load(path, &iw, &ih, &comp, 4);
-    if (!src || iw <= 0 || ih <= 0) {
+    if (!src || iw <= 0 || ih <= 0 || iw > 8192 || ih > 8192) {
         if (src) stbi_image_free(src);
         return NULL;
     }
     const int dst_sz = 128;
     cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dst_sz, dst_sz);
+    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surf);
+        stbi_image_free(src);
+        return NULL;
+    }
     unsigned char *dst = cairo_image_surface_get_data(surf);
     int stride = cairo_image_surface_get_stride(surf);
+    if (!dst) {
+        cairo_surface_destroy(surf);
+        stbi_image_free(src);
+        return NULL;
+    }
 
     /* Center-crop cover scale so 16:9 thumbnails fill the square frame cleanly. */
     int side = iw < ih ? iw : ih;
@@ -392,10 +543,10 @@ static cairo_surface_t *lock_decode_square_art(const char *path) {
     int sy0 = (ih - side) / 2;
     for (int y = 0; y < dst_sz; y++) {
         int sy = sy0 + (y * side) / dst_sz;
-        uint32_t *row = (uint32_t *)(dst + y * stride);
+        uint32_t *row = (uint32_t *)(dst + (size_t)y * (size_t)stride);
         for (int x = 0; x < dst_sz; x++) {
             int sx = sx0 + (x * side) / dst_sz;
-            unsigned char *p = src + (sy * iw + sx) * 4;
+            unsigned char *p = src + ((size_t)sy * (size_t)iw + (size_t)sx) * 4;
             uint32_t a = p[3];
             uint32_t r = (p[0] * a + 127) / 255;
             uint32_t g = (p[1] * a + 127) / 255;
@@ -409,13 +560,21 @@ static cairo_surface_t *lock_decode_square_art(const char *path) {
 }
 
 static void lock_art_ensure(void) {
+    const char *art_tmp = lock_art_tmp_path();
     if (g_media_art_pid > 0) {
         int st = 0;
-        if (waitpid(g_media_art_pid, &st, WNOHANG) == g_media_art_pid) {
+        pid_t wr = waitpid(g_media_art_pid, &st, WNOHANG);
+        if (wr == 0 && g_media_art_start_ts > 0.0 && now_sec() - g_media_art_start_ts > 15.0) {
+            /* Hard wall-clock watchdog so a hung DNS/TLS fetch cannot block future covers forever. */
+            kill(g_media_art_pid, SIGKILL);
+            wr = waitpid(g_media_art_pid, &st, 0);
+        }
+        if (wr == g_media_art_pid || wr < 0) {
             g_media_art_pid = -1;
-            if (WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+            g_media_art_start_ts = 0.0;
+            if (wr > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
                 !strcmp(g_media_art_fetch_url, g_media_art_url)) {
-                cairo_surface_t *ns = lock_decode_square_art(LOCK_ART_TMP);
+                cairo_surface_t *ns = lock_decode_square_art(art_tmp);
                 if (ns) {
                     if (g_media_art_surf) cairo_surface_destroy(g_media_art_surf);
                     g_media_art_surf = ns;
@@ -471,17 +630,41 @@ static void lock_art_ensure(void) {
         pid_t pid = fork();
         if (pid == 0) {
             int dn = open("/dev/null", O_WRONLY);
-            if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); close(dn); }
+            if (dn >= 0) {
+                dup2(dn, 1);
+                dup2(dn, 2);
+                if (dn > 2) close(dn);
+            }
+            signal(SIGPIPE, SIG_DFL);
+            /* Strict 5s timeout, 4 MiB cap, PID-unique O_NOFOLLOW temp file, and full buffered write. */
             char *const argv[] = {
                 "python3", "-c",
-                "import sys,urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])",
-                g_media_art_fetch_url, LOCK_ART_TMP, NULL
+                "import os,sys,urllib.request\n"
+                "req=urllib.request.Request(sys.argv[1],headers={'User-Agent':'fioren-lock'})\n"
+                "r=urllib.request.urlopen(req,timeout=5)\n"
+                "data=r.read(4*1024*1024+1)\n"
+                "if not data or len(data)>4*1024*1024: sys.exit(1)\n"
+                "tmp=f'{sys.argv[2]}.tmp.{os.getpid()}'\n"
+                "fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
+                "try:\n"
+                "    with os.fdopen(fd,'wb') as f:\n"
+                "        f.write(data)\n"
+                "    os.replace(tmp,sys.argv[2])\n"
+                "except Exception:\n"
+                "    try: os.unlink(tmp)\n"
+                "    except OSError: pass\n"
+                "    raise\n",
+                g_media_art_fetch_url, (char *)art_tmp, NULL
             };
             execvp("python3", argv);
             _exit(1);
         }
-        if (pid > 0) g_media_art_pid = pid;
-        else g_media_art_fetch_url[0] = 0;
+        if (pid > 0) {
+            g_media_art_pid = pid;
+            g_media_art_start_ts = now_sec();
+        } else {
+            g_media_art_fetch_url[0] = 0;
+        }
         return;
     }
 
@@ -505,40 +688,42 @@ static void refresh_media(void) {
     g_media_art_url[0] = 0;
     g_media_active = false;
     g_media_playing = false;
-    FILE *mp = popen("playerctl metadata --format '{{status}}\t{{artist}}\t{{title}}\t{{mpris:artUrl}}' 2>/dev/null", "r");
-    if (mp) {
-        char line[1024];
-        if (fgets(line, sizeof(line), mp)) {
-            size_t n = strlen(line);
-            while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-            char *t1 = strchr(line, '\t');
-            if (t1) {
-                *t1++ = 0;
-                char *t2 = strchr(t1, '\t');
-                char *t3 = NULL;
-                if (t2) {
-                    *t2++ = 0;
-                    t3 = strchr(t2, '\t');
-                    if (t3) *t3++ = 0;
-                }
-                if (!strcmp(line, "Playing") || !strcmp(line, "Paused")) {
-                    g_media_active = true;
-                    g_media_playing = !strcmp(line, "Playing");
-                    if (t1[0]) snprintf(g_media_artist, sizeof(g_media_artist), "%.95s", t1);
-                    if (t2 && t2[0]) snprintf(g_media_title, sizeof(g_media_title), "%.127s", t2);
-                    if (t3 && t3[0]) snprintf(g_media_art_url, sizeof(g_media_art_url), "%.511s", t3);
-                    if (strcmp(prev_art, g_media_art_url) != 0)
-                        g_media_art_failed_url[0] = 0;
-                    if (g_media_artist[0] && g_media_title[0])
-                        snprintf(g_media, sizeof(g_media), "%s \u2014 %s", g_media_artist, g_media_title);
-                    else if (g_media_title[0])
-                        snprintf(g_media, sizeof(g_media), "%s", g_media_title);
-                    else if (g_media_artist[0])
-                        snprintf(g_media, sizeof(g_media), "%s", g_media_artist);
-                }
+    char *const pctl_argv[] = {
+        "playerctl", "metadata", "--format",
+        "{{status}}\t{{artist}}\t{{title}}\t{{mpris:artUrl}}", NULL
+    };
+    char line[1024];
+    if (run_cmd_capture_timeout(pctl_argv, line, sizeof(line), 250)) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        char *t1 = strchr(line, '\t');
+        if (t1) {
+            *t1++ = 0;
+            char *t2 = strchr(t1, '\t');
+            char *t3 = NULL;
+            if (t2) {
+                *t2++ = 0;
+                t3 = strchr(t2, '\t');
+                if (t3) *t3++ = 0;
+            }
+            if (!strcmp(line, "Playing") || !strcmp(line, "Paused")) {
+                g_media_active = true;
+                g_media_playing = !strcmp(line, "Playing");
+                if (t1[0]) snprintf(g_media_artist, sizeof(g_media_artist), "%.95s", t1);
+                if (t2 && t2[0]) snprintf(g_media_title, sizeof(g_media_title), "%.127s", t2);
+                if (t3 && t3[0]) snprintf(g_media_art_url, sizeof(g_media_art_url), "%.511s", t3);
+                if (strcmp(prev_art, g_media_art_url) != 0)
+                    g_media_art_failed_url[0] = 0;
+                if (g_media_artist[0] && g_media_title[0])
+                    snprintf(g_media, sizeof(g_media), "%s \u2014 %s", g_media_artist, g_media_title);
+                else if (g_media_title[0])
+                    snprintf(g_media, sizeof(g_media), "%s", g_media_title);
+                else if (g_media_artist[0])
+                    snprintf(g_media, sizeof(g_media), "%s", g_media_artist);
             }
         }
-        pclose(mp);
     }
     lock_art_ensure();
     if (strcmp(prev_line, g_media) != 0 || strcmp(prev_art, g_media_art_url) != 0 ||
@@ -644,22 +829,17 @@ static void refresh_sys_info(bool force) {
     }
     if (g_wifi_on && g_wifi_iface[0]) {
         const char *iw_bin = (access("/usr/sbin/iw", X_OK) == 0) ? "/usr/sbin/iw" : "iw";
-        char cmd[128];
-        snprintf(cmd, sizeof(cmd), "%s dev %.31s link 2>/dev/null", iw_bin, g_wifi_iface);
-        FILE *pf = popen(cmd, "r");
-        if (pf) {
-            char line[256];
-            while (fgets(line, sizeof(line), pf)) {
-                char *p = strstr(line, "SSID: ");
-                if (p) {
-                    p += 6;
-                    size_t len = strlen(p);
-                    while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r')) p[--len] = 0;
-                    snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "%.63s", p);
-                    break;
-                }
+        char *const iw_argv[] = { (char *)iw_bin, "dev", g_wifi_iface, "link", NULL };
+        char iw_out[1024];
+        if (run_cmd_capture_timeout(iw_argv, iw_out, sizeof(iw_out), 250)) {
+            char *p = strstr(iw_out, "SSID: ");
+            if (p) {
+                p += 6;
+                char *e = p;
+                while (*e && *e != '\n' && *e != '\r') e++;
+                *e = 0;
+                snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "%.63s", p);
             }
-            pclose(pf);
         }
         if (!g_wifi_ssid[0])
             snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "Connected");
@@ -781,7 +961,8 @@ static bool fast_anim_active(double now) {
     if (now - g_start_ts < 0.36) return true;
     if (g_shake_ts > 0.0 && now - g_shake_ts < 0.48) return true;
     if (g_media_anim_ts >= 0.0 || g_err_ts >= 0.0 || g_focus_ts >= 0.0) return true;
-    if (g_pw_len > 0) return true;
+    /* Only run high-rate caret/bullet animation briefly while typing; idle caret ticks at ~4 Hz. */
+    if (g_pw_len > 0 && now - g_last_key_ts < 1.2) return true;
     for (int i = 0; i < MAX_SHOW_DOTS; i++)
         if (g_bullet_ts[i] > 0.0 && now - g_bullet_ts[i] < 0.24) return true;
     return false;
@@ -906,9 +1087,14 @@ static unsigned char *load_jpeg_fast_rgba(const char *path, int target_w, int ta
     if (!fp) return NULL;
     struct jpeg_decompress_struct cinfo;
     struct LockJpgErr jerr;
+    unsigned char *volatile rgba = NULL;
+    unsigned char *volatile row = NULL;
+    memset(&cinfo, 0, sizeof(cinfo));
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = lock_jpg_err;
     if (setjmp(jerr.jb)) {
+        free(rgba);
+        free(row);
         jpeg_destroy_decompress(&cinfo);
         fclose(fp);
         return NULL;
@@ -934,8 +1120,13 @@ static unsigned char *load_jpeg_fast_rgba(const char *path, int target_w, int ta
     jpeg_start_decompress(&cinfo);
 
     int w = (int)cinfo.output_width, h = (int)cinfo.output_height;
-    unsigned char *rgba = malloc((size_t)w * (size_t)h * 4);
-    unsigned char *row = malloc((size_t)w * 3);
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return NULL;
+    }
+    rgba = malloc((size_t)w * (size_t)h * 4);
+    row = malloc((size_t)w * 3);
     if (!rgba || !row) {
         free(rgba); free(row);
         jpeg_destroy_decompress(&cinfo);
@@ -955,6 +1146,7 @@ static unsigned char *load_jpeg_fast_rgba(const char *path, int target_w, int ta
         }
     }
     free(row);
+    row = NULL;
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
     fclose(fp);
@@ -973,7 +1165,11 @@ typedef struct {
 #define BG_CACHE_MAGIC 0x464C4332u
 
 static void bg_cache_file(char *out, size_t cap) {
-    snprintf(out, cap, "/tmp/fioren-lock-bg-v2-%u.raw", (unsigned)getuid());
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0] == '/')
+        snprintf(out, cap, "%s/fioren-lock-bg-v2.raw", rt);
+    else
+        snprintf(out, cap, "/tmp/fioren-lock-bg-v2-%u.raw", (unsigned)getuid());
 }
 
 static uint32_t theme_bg_u32(void) {
@@ -994,21 +1190,23 @@ static cairo_surface_t *build_bg_surface(const char *wp_path, int W, int H) {
     struct stat wst;
     bool have_wp = (wp_path && wp_path[0] && stat(wp_path, &wst) == 0);
     uint32_t bg_u32 = theme_bg_u32();
-    char cpath[128];
+    char cpath[256];
     bg_cache_file(cpath, sizeof(cpath));
 
     if (have_wp) {
-        int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+        int fd = open(cpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fd >= 0) {
+            struct stat cst;
             BgCacheHdr hdr;
-            if (read(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr) &&
+            if (fstat(fd, &cst) == 0 && S_ISREG(cst.st_mode) && cst.st_uid == getuid() &&
+                read(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr) &&
                 hdr.magic == BG_CACHE_MAGIC && hdr.bw == W && hdr.bh == H &&
                 hdr.mtime_sec == (int64_t)wst.st_mtim.tv_sec &&
                 hdr.fsize == (int64_t)wst.st_size &&
                 hdr.bg_rgb == bg_u32 && strncmp(hdr.path, wp_path, sizeof(hdr.path)) == 0) {
                 uint8_t *dst = cairo_image_surface_get_data(bg);
                 size_t got = 0;
-                while (got < pix_bytes) {
+                while (dst && got < pix_bytes) {
                     ssize_t r = read(fd, dst + got, pix_bytes - got);
                     if (r <= 0) break;
                     got += (size_t)r;
@@ -1072,9 +1270,10 @@ static cairo_surface_t *build_bg_surface(const char *wp_path, int W, int H) {
             cairo_destroy(cr);
             cairo_surface_flush(bg);
 
-            char tmp_p[160];
+            char tmp_p[288];
             snprintf(tmp_p, sizeof(tmp_p), "%s.tmp.%d", cpath, (int)getpid());
-            int out = open(tmp_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            unlink(tmp_p);
+            int out = open(tmp_p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (out >= 0) {
                 BgCacheHdr hdr;
                 memset(&hdr, 0, sizeof(hdr));
@@ -1352,6 +1551,11 @@ static ShmBuf *acquire_buf(OutputLock *ol) {
     void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (data == MAP_FAILED) { close(fd); return NULL; }
     struct wl_shm_pool *pool = wl_shm_create_pool(g_shm, fd, (int32_t)size);
+    if (!pool) {
+        close(fd);
+        munmap(data, size);
+        return NULL;
+    }
     b->buf = wl_shm_pool_create_buffer(pool, 0, ol->w, ol->h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
     close(fd);
@@ -1679,7 +1883,10 @@ static void render_output(OutputLock *ol, bool need_cb) {
 
     b->busy = true;
     wl_surface_attach(ol->surface, b->buf, 0, 0);
-    wl_surface_damage_buffer(ol->surface, 0, 0, ol->w, ol->h);
+    if (g_comp_ver >= 4)
+        wl_surface_damage_buffer(ol->surface, 0, 0, ol->w, ol->h);
+    else
+        wl_surface_damage(ol->surface, 0, 0, ol->w, ol->h);
     if (ol->full_damage > 0) ol->full_damage--;
 
     if (need_cb && !ol->frame_cb) {
@@ -1712,8 +1919,12 @@ static bool verify_password(void) {
     }
     if (pid == 0) {
         close(pfd[1]);
-        dup2(pfd[0], STDIN_FILENO);
-        close(pfd[0]);
+        if (pfd[0] == STDIN_FILENO) {
+            fcntl(STDIN_FILENO, F_SETFD, 0);
+        } else {
+            dup2(pfd[0], STDIN_FILENO);
+            close(pfd[0]);
+        }
         char *const args[] = { (char *)AUTH_HELPER_PATH, NULL };
         execv(AUTH_HELPER_PATH, args);
         _exit(127);
@@ -1782,14 +1993,86 @@ static void kb_repeat_info(void *data, struct wl_keyboard *kb, int32_t rate, int
     (void)data; (void)kb; (void)rate; (void)delay;
 }
 
+static void on_sigusr1(int sig) {
+    (void)sig;
+    g_dpms_req_off = 1;
+}
+
+static void power_mode_cb(void *data, struct zwlr_output_power_v1 *p, uint32_t mode) {
+    (void)data; (void)p; (void)mode;
+}
+
+static void power_failed_cb(void *data, struct zwlr_output_power_v1 *p) {
+    OutputLock *ol = data;
+    if (ol && ol->power == p) {
+        zwlr_output_power_v1_destroy(p);
+        ol->power = NULL;
+    }
+}
+
+static const struct zwlr_output_power_v1_listener g_power_l = {
+    .mode = power_mode_cb,
+    .failed = power_failed_cb,
+};
+
+static void output_attach_power(OutputLock *ol) {
+    if (!ol || !ol->output || !g_power_mgr || ol->power) return;
+    ol->power = zwlr_output_power_manager_v1_get_output_power(g_power_mgr, ol->output);
+    if (ol->power)
+        zwlr_output_power_v1_add_listener(ol->power, &g_power_l, ol);
+}
+
+static void set_all_outputs_power(bool on) {
+    if (!g_power_mgr) return;
+    bool changed = (g_dpms_off == on);
+    g_dpms_off = !on;
+    OutputLock *ol;
+    wl_list_for_each(ol, &g_outputs, link) {
+        if (!ol->power) output_attach_power(ol);
+        if (ol->power) {
+            zwlr_output_power_v1_set_mode(
+                ol->power,
+                on ? ZWLR_OUTPUT_POWER_V1_MODE_ON : ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+        }
+        if (on) {
+            ol->full_damage = 2;
+        }
+    }
+    if (g_dpy) wl_display_flush(g_dpy);
+    if (on && changed) {
+        refresh_sys_info(true);
+        mark_all_static_dirty();
+        g_dirty = true;
+    }
+}
+
+static bool wake_display_on_input(void) {
+    g_last_input_ts = now_sec();
+    if (g_dpms_off) {
+        set_all_outputs_power(true);
+        return true;
+    }
+    return false;
+}
+
 static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time_ms,
                    uint32_t key, uint32_t state) {
     (void)data; (void)kb; (void)serial; (void)time_ms;
     if (g_unlocking || state != WL_KEYBOARD_KEY_STATE_PRESSED || !g_xkb_st) return;
 
+    bool woke_dpms = wake_display_on_input();
     uint32_t kc = key + 8;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(g_xkb_st, kc);
     g_caret_t0 = now_sec();
+    /* First wake press on modifier/Escape/Space just turns the display back on. */
+    if (woke_dpms && (sym == XKB_KEY_Escape || sym == XKB_KEY_Return ||
+                      sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space ||
+                      sym == XKB_KEY_Shift_L || sym == XKB_KEY_Shift_R ||
+                      sym == XKB_KEY_Control_L || sym == XKB_KEY_Control_R ||
+                      sym == XKB_KEY_Alt_L || sym == XKB_KEY_Alt_R ||
+                      sym == XKB_KEY_Super_L || sym == XKB_KEY_Super_R)) {
+        return;
+    }
 
     /* Allow ONLY Super+N to toggle the top-bar music controller; swallow all other Super/Alt chords. */
     if (g_super && (sym == XKB_KEY_n || sym == XKB_KEY_N)) {
@@ -1820,6 +2103,7 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
         if (verify_password()) {
             clear_pw();
             g_wrong_dots = 0;
+            g_authenticated = true;
             g_exit_code = 0;
             g_unlocking = true;
             g_unlock_ts = now_sec();
@@ -1845,6 +2129,7 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
             g_pw_len += (size_t)n;
             g_pw[g_pw_len] = 0;
             if (prev_cp < MAX_SHOW_DOTS) g_bullet_ts[prev_cp] = now_sec();
+            g_last_key_ts = now_sec();
             g_wrong_dots = 0;
             set_err_state(false);
             sync_focus_state();
@@ -1865,8 +2150,20 @@ static const struct wl_keyboard_listener g_kb_l = {
 };
 
 /* Wayland pointer listener */
+static void ptr_output_dims(int *ow, int *oh) {
+    if (g_ptr_ol && g_ptr_ol->w > 0 && g_ptr_ol->h > 0) {
+        *ow = g_ptr_ol->w;
+        *oh = g_ptr_ol->h;
+    } else {
+        *ow = g_last_w;
+        *oh = g_last_h;
+    }
+}
+
 static void update_pointer_hover(void) {
-    if (g_unlocking || !g_ptr_inside || g_last_w <= 0 || g_last_h <= 0) {
+    int ow = 0, oh = 0;
+    ptr_output_dims(&ow, &oh);
+    if (g_unlocking || !g_ptr_inside || ow <= 0 || oh <= 0) {
         if (g_media_hover || g_media_btn_hover != -1) {
             g_media_hover = false;
             g_media_btn_hover = -1;
@@ -1875,14 +2172,14 @@ static void update_pointer_hover(void) {
         }
         return;
     }
-    double sc = lock_scale(g_last_w, g_last_h);
-    double vw = g_last_w / sc;
+    double sc = lock_scale(ow, oh);
+    double vw = ow / sc;
     double vx = g_ptr_x / sc;
     double vy = g_ptr_y / sc;
 
-    double ox, oy, ow, oh;
-    media_pill_rect(&ox, &oy, &ow, &oh);
-    bool hover = (vx >= ox - 8.0 && vx <= ox + ow + 8.0 && vy >= 0.0 && vy <= oy + oh + 8.0);
+    double ox, oy, owp, ohp;
+    media_pill_rect(&ox, &oy, &owp, &ohp);
+    bool hover = (vx >= ox - 8.0 && vx <= ox + owp + 8.0 && vy >= 0.0 && vy <= oy + ohp + 8.0);
     int btn = (g_media_want || g_media_anim > 0.35) ? media_hit_button(vx, vy, vw) : -1;
 
     if (hover != g_media_hover) {
@@ -1897,7 +2194,12 @@ static void update_pointer_hover(void) {
 
 static void ptr_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s,
                       wl_fixed_t sx, wl_fixed_t sy) {
-    (void)data; (void)p; (void)serial; (void)s;
+    (void)data; (void)p; (void)serial;
+    g_ptr_ol = NULL;
+    OutputLock *ol;
+    wl_list_for_each(ol, &g_outputs, link) {
+        if (ol->surface == s) { g_ptr_ol = ol; break; }
+    }
     g_ptr_inside = true;
     g_ptr_x = wl_fixed_to_double(sx);
     g_ptr_y = wl_fixed_to_double(sy);
@@ -1906,11 +2208,13 @@ static void ptr_enter(void *data, struct wl_pointer *p, uint32_t serial, struct 
 static void ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
     (void)data; (void)p; (void)serial; (void)s;
     g_ptr_inside = false;
+    g_ptr_ol = NULL;
     update_pointer_hover();
 }
 static void ptr_motion(void *data, struct wl_pointer *p, uint32_t time_ms,
                        wl_fixed_t sx, wl_fixed_t sy) {
     (void)data; (void)p; (void)time_ms;
+    wake_display_on_input();
     g_ptr_inside = true;
     g_ptr_x = wl_fixed_to_double(sx);
     g_ptr_y = wl_fixed_to_double(sy);
@@ -1919,10 +2223,13 @@ static void ptr_motion(void *data, struct wl_pointer *p, uint32_t time_ms,
 static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time_ms,
                        uint32_t button, uint32_t state) {
     (void)data; (void)p; (void)serial; (void)time_ms;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED && wake_display_on_input()) return;
     if (g_unlocking || state != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) return;
     if (!(g_media_want || g_media_anim > 0.35)) return;
-    double sc = lock_scale(g_last_w, g_last_h);
-    int btn = media_hit_button(g_ptr_x / sc, g_ptr_y / sc, g_last_w / sc);
+    int ow = 0, oh = 0;
+    ptr_output_dims(&ow, &oh);
+    double sc = lock_scale(ow, oh);
+    int btn = media_hit_button(g_ptr_x / sc, g_ptr_y / sc, ow / sc);
     if (btn == 0) spawn_playerctl("previous");
     else if (btn == 1) spawn_playerctl("play-pause");
     else if (btn == 2) spawn_playerctl("next");
@@ -2011,6 +2318,7 @@ static void output_lock_destroy(OutputLock *ol) {
     if (ol->cap_surf) cairo_surface_destroy(ol->cap_surf);
     if (ol->lock_surface) ext_session_lock_surface_v1_destroy(ol->lock_surface);
     if (ol->surface) wl_surface_destroy(ol->surface);
+    if (ol->power) zwlr_output_power_v1_destroy(ol->power);
     if (ol->output) wl_output_destroy(ol->output);
     wl_list_remove(&ol->link);
     free(ol);
@@ -2062,7 +2370,8 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
                        const char *iface, uint32_t ver) {
     (void)data;
     if (!strcmp(iface, wl_compositor_interface.name)) {
-        g_comp = wl_registry_bind(reg, name, &wl_compositor_interface, ver < 4 ? ver : 4);
+        g_comp_ver = ver < 4 ? ver : 4;
+        g_comp = wl_registry_bind(reg, name, &wl_compositor_interface, g_comp_ver);
     } else if (!strcmp(iface, wl_shm_interface.name)) {
         g_shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (!strcmp(iface, wl_seat_interface.name)) {
@@ -2070,6 +2379,11 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
         wl_seat_add_listener(g_seat, &g_seat_l, NULL);
     } else if (!strcmp(iface, ext_session_lock_manager_v1_interface.name)) {
         g_lock_mgr = wl_registry_bind(reg, name, &ext_session_lock_manager_v1_interface, 1);
+    } else if (!strcmp(iface, zwlr_output_power_manager_v1_interface.name)) {
+        g_power_mgr = wl_registry_bind(reg, name, &zwlr_output_power_manager_v1_interface, 1);
+        OutputLock *ol;
+        wl_list_for_each(ol, &g_outputs, link)
+            output_attach_power(ol);
     } else if (!strcmp(iface, wl_output_interface.name)) {
         OutputLock *ol = calloc(1, sizeof(*ol));
         if (!ol) return;
@@ -2077,6 +2391,7 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
         ol->output = wl_registry_bind(reg, name, &wl_output_interface, ver < 4 ? ver : 4);
         wl_output_add_listener(ol->output, &g_out_l, ol);
         wl_list_insert(&g_outputs, &ol->link);
+        output_attach_power(ol);
         if (g_lock) output_lock_create_surface(ol);
     }
 }
@@ -2085,7 +2400,10 @@ static void reg_remove(void *data, struct wl_registry *reg, uint32_t name) {
     (void)data; (void)reg;
     OutputLock *ol, *tmp;
     wl_list_for_each_safe(ol, tmp, &g_outputs, link) {
-        if (ol->name == name) output_lock_destroy(ol);
+        if (ol->name == name) {
+            if (g_ptr_ol == ol) g_ptr_ol = NULL;
+            output_lock_destroy(ol);
+        }
     }
 }
 static const struct wl_registry_listener g_reg_l = {
@@ -2095,6 +2413,14 @@ static const struct wl_registry_listener g_reg_l = {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_sigusr1;
+        sigaction(SIGUSR1, &sa, NULL);
+    }
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    (void)mlock(g_pw, sizeof(g_pw));
     wl_list_init(&g_outputs);
     for (int i = 0; i < MAX_SHOW_DOTS; i++) g_bullet_ts[i] = -100.0;
 
@@ -2112,8 +2438,13 @@ int main(void) {
     refresh_sys_info(true);
 
     g_xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!g_xkb_ctx) {
+        fprintf(stderr, "fioren-lock: xkb_context_new failed\n");
+        return 1;
+    }
     g_dpy = wl_display_connect(NULL);
     if (!g_dpy) {
+        xkb_context_unref(g_xkb_ctx);
         fprintf(stderr, "fioren-lock: cannot connect to Wayland display\n");
         return 1;
     }
@@ -2140,6 +2471,7 @@ int main(void) {
     }
 
     g_start_ts = now_sec();
+    g_last_input_ts = g_start_ts;
     g_caret_t0 = g_start_ts;
     g_orbit_nudge_from = -0.22;
     g_orbit_nudge = -0.22;
@@ -2161,23 +2493,30 @@ int main(void) {
     int wfd = wl_display_get_fd(g_dpy);
     while (g_running) {
         double now = now_sec();
+        if (g_dpms_req_off) {
+            g_dpms_req_off = 0;
+            if (!g_unlocking && !g_dpms_off)
+                set_all_outputs_power(false);
+        }
         if (g_unlocking && now - g_unlock_ts >= 0.26) {
             g_running = false;
             break;
         }
         if (g_wrong && now - g_wrong_ts >= 2.6)
             set_err_state(false);
-        if (g_media_recheck_ts > 0.0 && now >= g_media_recheck_ts) {
-            g_media_recheck_ts = -100.0;
-            refresh_media();
-            g_dirty = true;
-        } else if (g_media_want && now - g_media_poll_ts >= 2.0) {
-            refresh_media();
-            g_dirty = true;
+        if (!g_dpms_off) {
+            if (g_media_recheck_ts > 0.0 && now >= g_media_recheck_ts) {
+                g_media_recheck_ts = -100.0;
+                refresh_media();
+                g_dirty = true;
+            } else if (g_media_want && now - g_media_poll_ts >= 2.0) {
+                refresh_media();
+                g_dirty = true;
+            }
         }
         time_t tt = time(NULL);
         struct tm *tm = localtime(&tt);
-        if (tm && tm->tm_min != g_last_min) {
+        if (!g_dpms_off && tm && tm->tm_min != g_last_min) {
             refresh_sys_info(false);
             mark_all_static_dirty();
             g_dirty = true;
@@ -2187,9 +2526,14 @@ int main(void) {
         wl_list_for_each(ol, &g_outputs, link)
             if (ol->frame_cb) any_cb = true;
 
-        bool fast = fast_anim_active(now);
+        bool fast = !g_dpms_off && fast_anim_active(now);
 
-        if (g_dirty && (!fast || !any_cb)) {
+        if (!g_dpms_off && !g_unlocking && !fast && g_pw_len == 0 && !g_wrong &&
+            g_power_mgr && (now - g_last_input_ts >= DPMS_IDLE_SEC)) {
+            set_all_outputs_power(false);
+        }
+
+        if (!g_dpms_off && g_dirty && (!fast || !any_cb)) {
             g_dirty = false;
             render_all();
             any_cb = false;
@@ -2197,16 +2541,26 @@ int main(void) {
                 if (ol->frame_cb) any_cb = true;
         }
 
-        /* Clean event/vsync sleep — 0% CPU when idle, wakes on minute boundary! */
+        /* Clean event/vsync sleep — 0% CPU when idle or DPMS-off. */
         int poll_ms = 5000;
-        if (fast && any_cb) {
+        if (g_dpms_off) {
+            poll_ms = 60000;
+        } else if (fast && any_cb) {
             poll_ms = 250;
         } else if (fast) {
             poll_ms = 16;
+        } else if (g_pw_len > 0) {
+            poll_ms = 250;
+            g_dirty = true;
         } else if (tm) {
             int secs_left = 60 - tm->tm_sec;
             poll_ms = (secs_left > 0 ? secs_left : 1) * 1000 + 20;
             if (poll_ms > 60000) poll_ms = 60000;
+        }
+        if (!g_dpms_off && !g_unlocking && !fast && g_pw_len == 0 && !g_wrong && g_power_mgr) {
+            int rem = (int)((DPMS_IDLE_SEC - (now - g_last_input_ts)) * 1000.0) + 50;
+            if (rem < 50) rem = 50;
+            if (rem < poll_ms) poll_ms = rem;
         }
         if (g_unlocking) {
             int rem = (int)((0.26 - (now - g_unlock_ts)) * 1000.0) + 2;
@@ -2218,33 +2572,57 @@ int main(void) {
             if (rem < 10) rem = 10;
             if (rem < poll_ms) poll_ms = rem;
         }
-        if (g_media_recheck_ts > 0.0) {
+        if (!g_dpms_off && g_media_recheck_ts > 0.0) {
             int rem = (int)((g_media_recheck_ts - now) * 1000.0) + 10;
             if (rem < 15) rem = 15;
             if (rem < poll_ms) poll_ms = rem;
-        } else if (g_media_want) {
+        } else if (!g_dpms_off && g_media_want) {
             int rem = (int)((2.0 - (now - g_media_poll_ts)) * 1000.0) + 15;
             if (rem < 100) rem = 100;
             if (rem < poll_ms) poll_ms = rem;
         }
 
-        while (wl_display_prepare_read(g_dpy) != 0)
-            wl_display_dispatch_pending(g_dpy);
-        wl_display_flush(g_dpy);
+        bool wl_fatal = false;
+        while (wl_display_prepare_read(g_dpy) != 0) {
+            if (wl_display_dispatch_pending(g_dpy) < 0) {
+                wl_fatal = true;
+                break;
+            }
+        }
+        if (wl_fatal) break;
+        if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(g_dpy);
+            break;
+        }
         struct pollfd pfd = { .fd = wfd, .events = POLLIN };
         int pr = poll(&pfd, 1, poll_ms);
-        if (pr > 0 && (pfd.revents & POLLIN)) {
-            wl_display_read_events(g_dpy);
-            wl_display_dispatch_pending(g_dpy);
+        if (pr < 0) {
+            wl_display_cancel_read(g_dpy);
+            if (errno != EINTR) break;
+        } else if (pr > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                wl_display_cancel_read(g_dpy);
+                break;
+            }
+            if (pfd.revents & POLLIN) {
+                if (wl_display_read_events(g_dpy) < 0) break;
+                if (wl_display_dispatch_pending(g_dpy) < 0) break;
+            } else {
+                wl_display_cancel_read(g_dpy);
+            }
         } else {
             wl_display_cancel_read(g_dpy);
-            if (pr < 0 && errno != EINTR) break;
         }
     }
 
     clear_pw();
     lock_art_free();
-    if (g_exit_code == 0 && g_lock && g_locked) {
+    if (g_dpms_off) {
+        set_all_outputs_power(true);
+        if (g_dpy) wl_display_roundtrip(g_dpy);
+    }
+    /* Fail-closed: unlock ONLY when password authentication explicitly succeeded. */
+    if (g_authenticated && g_exit_code == 0 && g_lock && g_locked) {
         ext_session_lock_v1_unlock_and_destroy(g_lock);
         g_lock = NULL;
         wl_display_roundtrip(g_dpy);
@@ -2260,6 +2638,7 @@ int main(void) {
     if (g_ptr) wl_pointer_destroy(g_ptr);
     if (g_seat) wl_seat_destroy(g_seat);
     if (g_lock_mgr) ext_session_lock_manager_v1_destroy(g_lock_mgr);
+    if (g_power_mgr) zwlr_output_power_manager_v1_destroy(g_power_mgr);
     if (g_shm) wl_shm_destroy(g_shm);
     if (g_comp) wl_compositor_destroy(g_comp);
     if (g_reg) wl_registry_destroy(g_reg);

@@ -103,56 +103,86 @@ pipc_put_utf8(char *out, size_t o, size_t cap, unsigned cp)
 static inline int
 pipc_json_get(const char *json, const char *key, char *out, size_t cap)
 {
-	char pat[96];
+	size_t klen, o = 0;
 	const char *p;
-	size_t o = 0;
 
 	if (!cap)
 		return 0;
 	out[0] = 0;
-	if (!json || !key || snprintf(pat, sizeof(pat), "\"%s\":", key) >= (int)sizeof(pat))
+	if (!json || !key || !key[0])
 		return 0;
-	if (!(p = strstr(json, pat)))
-		return 0;
-	p += strlen(pat);
-	while (*p == ' ')
-		p++;
-	if (*p == '"') {
-		for (p++; *p && *p != '"' && o + 1 < cap; p++) {
-			if (*p != '\\' || !p[1]) {
-				out[o++] = *p;
-				continue;
-			}
-			p++;
-			switch (*p) {
-			case 'n': out[o++] = '\n'; break;
-			case 't': out[o++] = '\t'; break;
-			case 'r': out[o++] = '\r'; break;
-			case 'b': out[o++] = '\b'; break;
-			case 'f': out[o++] = '\f'; break;
-			case 'u': {
-				char hex[5] = { 0 };
-				unsigned cp;
+	klen = strlen(key);
 
-				if (p[1] && p[2] && p[3] && p[4]) {
-					memcpy(hex, p + 1, 4);
-					cp = (unsigned)strtoul(hex, NULL, 16);
-					o = pipc_put_utf8(out, o, cap, cp);
-					p += 4;
-				}
-				break;
-			}
-			default: out[o++] = *p; break;
-			}
+	/* Scan top-level/nested JSON tokens while skipping string values so a key
+	 * substring inside another string value can never match falsely. */
+	p = json;
+	while (*p) {
+		if (*p != '"') {
+			p++;
+			continue;
 		}
-	} else if (!strncmp(p, "null", 4)) {
-		/* empty value */
-	} else {
-		while (*p && *p != ',' && *p != '}' && *p != ' ' && o + 1 < cap)
-			out[o++] = *p++;
+		const char *ks = p + 1;
+		p++;
+		while (*p && *p != '"') {
+			if (*p == '\\' && p[1])
+				p += 2;
+			else
+				p++;
+		}
+		if (*p != '"')
+			return 0;
+		const char *ke = p;
+		p++;
+		const char *q = p;
+		while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')
+			q++;
+		if (*q == ':' && (size_t)(ke - ks) == klen && memcmp(ks, key, klen) == 0) {
+			p = q + 1;
+			while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+				p++;
+			if (*p == '"') {
+				for (p++; *p && *p != '"' && o + 1 < cap; p++) {
+					if (*p != '\\' || !p[1]) {
+						out[o++] = *p;
+						continue;
+					}
+					p++;
+					switch (*p) {
+					case 'n': out[o++] = '\n'; break;
+					case 't': out[o++] = '\t'; break;
+					case 'r': out[o++] = '\r'; break;
+					case 'b': out[o++] = '\b'; break;
+					case 'f': out[o++] = '\f'; break;
+					case 'u': {
+						char hex[5] = { 0 };
+						unsigned cp;
+
+						if (p[1] && p[2] && p[3] && p[4]) {
+							memcpy(hex, p + 1, 4);
+							cp = (unsigned)strtoul(hex, NULL, 16);
+							o = pipc_put_utf8(out, o, cap, cp);
+							p += 4;
+						}
+						break;
+					}
+					default: out[o++] = *p; break;
+					}
+				}
+			} else if (!strncmp(p, "null", 4) &&
+			           (p[4] == '\0' || p[4] == ',' || p[4] == '}' || p[4] == ']' ||
+			            p[4] == ' ' || p[4] == '\t' || p[4] == '\r' || p[4] == '\n')) {
+				/* empty value */
+			} else {
+				while (*p && *p != ',' && *p != '}' && *p != ']' &&
+				       *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' &&
+				       o + 1 < cap)
+					out[o++] = *p++;
+			}
+			out[o] = 0;
+			return 1;
+		}
 	}
-	out[o] = 0;
-	return 1;
+	return 0;
 }
 
 #endif

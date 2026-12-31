@@ -8,11 +8,13 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -36,11 +38,11 @@
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
 
-static volatile sig_atomic_t g_stop = 0;
+static _Atomic int g_stop = 0;
 
 static void on_sig(int sig) {
     (void)sig;
-    g_stop = 1;
+    atomic_store_explicit(&g_stop, 1, memory_order_relaxed);
 }
 
 static void install_signals(void) {
@@ -104,15 +106,53 @@ static bool read_active_rec(pid_t *out_pid, int64_t *out_start_ms, char *out_fil
     return ok;
 }
 
+static void lock_file_path(char *out, size_t cap) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0] == '/')
+        snprintf(out, cap, "%s/fioren-rec.lock", rt);
+    else
+        snprintf(out, cap, "/tmp/fioren-rec-%u.lock", (unsigned)getuid());
+}
+
+static void gsr_log_path(char *out, size_t cap) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0] == '/')
+        snprintf(out, cap, "%s/fioren-rec-gsr.log", rt);
+    else
+        snprintf(out, cap, "/tmp/fioren-rec-gsr-%u.log", (unsigned)getuid());
+}
+
+static int acquire_rec_lock(void) {
+    char lp[384];
+    lock_file_path(lp, sizeof(lp));
+    int fd = open(lp, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        close(fd);
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 static void write_state_file(pid_t pid, int64_t start_ms, const char *filepath) {
     char sp[384], tmp[416];
     state_file_path(sp, sizeof(sp));
     snprintf(tmp, sizeof(tmp), "%s.tmp.%d", sp, (int)pid);
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return; }
     fprintf(f, "%d\t%lld\t%s\n", (int)pid, (long long)start_ms, filepath ? filepath : "");
-    fclose(f);
-    rename(tmp, sp);
+    bool ok = (fflush(f) == 0 && !ferror(f));
+    if (fclose(f) != 0) ok = false;
+    if (ok) rename(tmp, sp);
+    else unlink(tmp);
 }
 
 static void remove_state_file(void) {
@@ -121,9 +161,25 @@ static void remove_state_file(void) {
     unlink(sp);
 }
 
+static bool pid_catches_sig(pid_t pid, int sig) {
+    char p[64], buf[4096];
+    snprintf(p, sizeof(p), "/proc/%d/status", (int)pid);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    const char *k = strstr(buf, "SigCgt:\t");
+    if (!k) return false;
+    unsigned long long mask = strtoull(k + 8, NULL, 16);
+    return (sig >= 1 && sig <= 64) && ((mask & (1ULL << (sig - 1))) != 0);
+}
+
 static void signal_fioren_bar(void) {
     DIR *d = opendir("/proc");
     if (!d) return;
+    int sig = SIGRTMIN + 5;
     uid_t me = getuid();
     struct dirent *de;
     while ((de = readdir(d))) {
@@ -134,18 +190,67 @@ static void signal_fioren_bar(void) {
         snprintf(p, sizeof(p), "/proc/%d/comm", (int)pid);
         struct stat st;
         if (stat(p, &st) != 0 || st.st_uid != me) continue;
-        FILE *f = fopen(p, "r");
-        if (!f) continue;
-        bool match = (fgets(comm, sizeof(comm), f) != NULL) && strncmp(comm, "fioren-bar", 10) == 0;
-        fclose(f);
-        if (match) kill(pid, SIGRTMIN + 5);
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, comm, sizeof(comm) - 1);
+        close(fd);
+        if ((n == 10 && memcmp(comm, "fioren-bar", 10) == 0) ||
+            (n == 11 && memcmp(comm, "fioren-bar\n", 11) == 0)) {
+            if (pid_catches_sig(pid, sig))
+                kill(pid, sig);
+        }
     }
     closedir(d);
 }
 
+static bool resolve_notify_send(char *out, size_t cap) {
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        snprintf(out, cap, "%s/.nix-profile/bin/notify-send", home);
+        if (access(out, X_OK) == 0) return true;
+        snprintf(out, cap, "%s/.local/bin/notify-send", home);
+        if (access(out, X_OK) == 0) return true;
+    }
+    static const char *const cands[] = { "/usr/local/bin/notify-send", "/usr/bin/notify-send", "/bin/notify-send", NULL };
+    for (int i = 0; cands[i]; i++) {
+        if (access(cands[i], X_OK) == 0) {
+            snprintf(out, cap, "%s", cands[i]);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Async-signal-safe multithreaded fork + double-fork reap so notify_user never deadlocks or leaks zombies. */
 static void notify_user(bool critical, int timeout_ms, const char *summary, const char *body) {
+    char bin[512];
+    if (!resolve_notify_send(bin, sizeof(bin))) return;
+
+    char tbuf[24];
+    snprintf(tbuf, sizeof(tbuf), "%d", timeout_ms);
+    const char *argv[14];
+    int i = 0;
+    argv[i++] = bin;
+    argv[i++] = "-a";
+    argv[i++] = "Screen Recorder";
+    argv[i++] = "-i";
+    argv[i++] = "camera-video";
+    if (critical) {
+        argv[i++] = "-u";
+        argv[i++] = "critical";
+    }
+    argv[i++] = "-t";
+    argv[i++] = tbuf;
+    argv[i++] = summary ? summary : "";
+    argv[i++] = body ? body : "";
+    argv[i++] = NULL;
+
     pid_t p = fork();
+    if (p < 0) return;
     if (p == 0) {
+        /* Only async-signal-safe syscalls after fork() in a multithreaded process. */
+        pid_t gp = fork();
+        if (gp != 0) _exit(0);
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
             dup2(dn, STDIN_FILENO);
@@ -153,35 +258,11 @@ static void notify_user(bool critical, int timeout_ms, const char *summary, cons
             dup2(dn, STDERR_FILENO);
             if (dn > 2) close(dn);
         }
-        const char *home = getenv("HOME");
-        char pathbuf[512];
-        if (home && home[0])
-            snprintf(pathbuf, sizeof(pathbuf), "%s/.nix-profile/bin:%s/.local/bin:/usr/local/bin:/usr/bin:/bin", home, home);
-        else
-            snprintf(pathbuf, sizeof(pathbuf), "/usr/local/bin:/usr/bin:/bin");
-        setenv("PATH", pathbuf, 1);
-
-        char tbuf[24];
-        snprintf(tbuf, sizeof(tbuf), "%d", timeout_ms);
-        const char *argv[14];
-        int i = 0;
-        argv[i++] = "notify-send";
-        argv[i++] = "-a";
-        argv[i++] = "Screen Recorder";
-        argv[i++] = "-i";
-        argv[i++] = "camera-video";
-        if (critical) {
-            argv[i++] = "-u";
-            argv[i++] = "critical";
-        }
-        argv[i++] = "-t";
-        argv[i++] = tbuf;
-        argv[i++] = summary;
-        argv[i++] = body;
-        argv[i++] = NULL;
-        execvp("notify-send", (char *const *)argv);
+        execv(bin, (char *const *)argv);
         _exit(127);
     }
+    int st = 0;
+    while (waitpid(p, &st, 0) < 0 && errno == EINTR) ;
 }
 
 static void fmt_dur(double sec, char *out, size_t cap) {
@@ -222,6 +303,10 @@ static void shm_slot_free(ShmSlot *s) {
 }
 
 static bool shm_slot_ensure(ShmSlot *s, struct wl_shm *shm, uint32_t fmt, uint32_t w, uint32_t h, uint32_t stride) {
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 || stride < w * 4)
+        return false;
+    if ((uint64_t)stride * (uint64_t)h > (uint64_t)INT32_MAX)
+        return false;
     size_t need = (size_t)stride * (size_t)h;
     if (s->buf && s->fmt == fmt && s->w == w && s->h == h && s->stride == stride && s->size == need)
         return true;
@@ -232,6 +317,7 @@ static bool shm_slot_ensure(ShmSlot *s, struct wl_shm *shm, uint32_t fmt, uint32
     uint8_t *data = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (data == MAP_FAILED) { close(fd); return false; }
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)need);
+    if (!pool) { close(fd); munmap(data, need); return false; }
     struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, (int32_t)w, (int32_t)h, (int32_t)stride, fmt);
     wl_shm_pool_destroy(pool);
     close(fd);
@@ -304,8 +390,8 @@ static void rgbx_to_yuv420p_bt709(const uint8_t *src, uint32_t src_h, int stride
     const __m128i mask_u8 = _mm_set1_epi32(0xFF);
     const __m128i c_yrg   = _mm_set1_epi32((10064 << 16) | 2991);
     const __m128i c_yb    = _mm_set1_epi32(1016);
-    const __m128i c_urg   = _mm_set1_epi32(((-5547 & 0xFFFF) << 16) | (-1649 & 0xFFFF));
-    const __m128i c_vrg   = _mm_set1_epi32(((-6536 & 0xFFFF) << 16) | (7196 & 0xFFFF));
+    const __m128i c_urg   = _mm_set1_epi32((int32_t)(((uint32_t)(uint16_t)(-5547) << 16) | (uint16_t)(-1649)));
+    const __m128i c_vrg   = _mm_set1_epi32((int32_t)(((uint32_t)(uint16_t)(-6536) << 16) | (uint16_t)7196));
     const __m128i c_ub    = _mm_set1_epi32(7196);
     const __m128i c_vb    = _mm_set1_epi32(-660);
     const __m128i c_round = _mm_set1_epi32(8192);
@@ -386,9 +472,8 @@ static void rgbx_to_yuv420p_bt709(const uint8_t *src, uint32_t src_h, int stride
                     _mm_madd_epi16(rga, c_vrg), _mm_madd_epi16(bza, c_vb)), c_round), 14);
                 __m128i u8 = _mm_packus_epi16(_mm_add_epi16(_mm_packs_epi32(uv_u, zero), c_coff), zero);
                 __m128i v8 = _mm_packus_epi16(_mm_add_epi16(_mm_packs_epi32(uv_v, zero), c_coff), zero);
-                uint32_t u4, v4;
-                _mm_store_ss((float *)&u4, _mm_castsi128_ps(u8));
-                _mm_store_ss((float *)&v4, _mm_castsi128_ps(v8));
+                uint32_t u4 = (uint32_t)_mm_cvtsi128_si32(u8);
+                uint32_t v4 = (uint32_t)_mm_cvtsi128_si32(v8);
                 memcpy(u0 + (x >> 1), &u4, 4);
                 memcpy(v0 + (x >> 1), &v4, 4);
             }
@@ -412,6 +497,7 @@ typedef struct {
     struct wl_registry *reg;
     struct wl_shm *shm;
     struct wl_output *output;
+    uint32_t output_name;
     struct zwlr_screencopy_manager_v1 *sc_mgr;
     uint32_t sc_ver;
     struct zwlr_screencopy_frame_v1 *cur_frame;
@@ -419,6 +505,8 @@ typedef struct {
     bool frame_copy_sent;
     uint32_t cur_fmt, cur_w, cur_h, cur_stride;
     bool cur_y_invert;
+    int sc_fail_streak;
+    int64_t next_retry_us;
 
     ShmSlot slots[SLOT_COUNT];
     bool slot_busy[SLOT_COUNT];
@@ -436,7 +524,7 @@ typedef struct {
     bool enc_started;
 
     int64_t wl_start_us;
-    int64_t mono_start_us;
+    _Atomic int64_t mono_start_us;
     int64_t last_cap_pts_us;
     int64_t last_enc_pts_us;
     uint64_t frames_encoded;
@@ -486,9 +574,13 @@ static void pw_on_process(void *userdata) {
     if (!b) return;
 
     struct spa_buffer *sb = b->buffer;
-    if (sb->datas[0].data && r->audio_active && !g_stop && r->mono_start_us > 0) {
+    int64_t start_us = atomic_load_explicit(&r->mono_start_us, memory_order_acquire);
+    if (sb && sb->n_datas > 0 && sb->datas[0].data && sb->datas[0].chunk &&
+        r->audio_active && !atomic_load_explicit(&g_stop, memory_order_relaxed) && start_us > 0) {
         uint32_t off = sb->datas[0].chunk->offset;
         uint32_t sz = sb->datas[0].chunk->size;
+        uint32_t maxsz = sb->datas[0].maxsize;
+        if (off > maxsz || sz > maxsz - off) sz = 0;
         int n = (int)(sz / (sizeof(float) * 2));
         if (n > 0 && r->a_ring) {
             const float *in = (const float *)((const uint8_t *)sb->datas[0].data + off);
@@ -768,6 +860,7 @@ static bool muxer_init(Rec *r, int w, int h) {
     r->v_stream->avg_frame_rate = (AVRational){r->target_fps, 1};
 
     r->v_frame = av_frame_alloc();
+    if (!r->v_frame) return false;
     r->v_frame->format = r->v_ctx->pix_fmt;
     r->v_frame->width = r->enc_w;
     r->v_frame->height = r->enc_h;
@@ -777,6 +870,7 @@ static bool muxer_init(Rec *r, int w, int h) {
     r->v_frame->color_range = AVCOL_RANGE_MPEG;
     if (av_frame_get_buffer(r->v_frame, 32) < 0) return false;
     r->v_pkt = av_packet_alloc();
+    if (!r->v_pkt) return false;
 
     audio_init(r);
 
@@ -823,9 +917,9 @@ static void *encoder_thread_main(void *arg) {
     while (1) {
         pthread_mutex_lock(&r->handoff_mtx);
         while (r->q_count == 0 && !r->enc_quit) {
-            /* Poll every 40ms so audio still drains when the screen is idle. */
+            /* Poll every 40ms on CLOCK_MONOTONIC so NTP steps never stall audio draining. */
             struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
+            clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_nsec += 40000000L;
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
             pthread_cond_timedwait(&r->handoff_cv, &r->handoff_mtx, &ts);
@@ -848,13 +942,13 @@ static void *encoder_thread_main(void *arg) {
         if (!r->header_written) {
             if (!muxer_init(r, (int)r->slots[idx].w, (int)r->slots[idx].h)) {
                 r->enc_failed = true;
-                g_stop = 1;
+                atomic_store_explicit(&g_stop, 1, memory_order_relaxed);
             }
         }
         if (r->header_written && !r->enc_failed) {
             if (!encode_slot(r, &r->slots[idx], pts)) {
                 r->enc_failed = true;
-                g_stop = 1;
+                atomic_store_explicit(&g_stop, 1, memory_order_relaxed);
             }
             audio_drain_encode(r);
         }
@@ -869,8 +963,9 @@ static void *encoder_thread_main(void *arg) {
 
     if (r->header_written && !r->enc_failed) {
         audio_drain_encode(r);
-        if (r->frames_encoded > 0 && r->mono_start_us > 0) {
-            int64_t end_pts = mono_us() - r->mono_start_us;
+        int64_t start_us = atomic_load_explicit(&r->mono_start_us, memory_order_acquire);
+        if (r->frames_encoded > 0 && start_us > 0) {
+            int64_t end_pts = mono_us() - start_us;
             if (end_pts > r->last_enc_pts_us + 20000 && av_frame_make_writable(r->v_frame) >= 0) {
                 r->v_frame->pts = end_pts;
                 if (avcodec_send_frame(r->v_ctx, r->v_frame) >= 0)
@@ -898,7 +993,7 @@ static void sc_send_copy(Rec *r) {
 
     int idx = -1;
     pthread_mutex_lock(&r->handoff_mtx);
-    while (idx < 0 && !g_stop) {
+    while (idx < 0 && !atomic_load_explicit(&g_stop, memory_order_relaxed)) {
         for (int i = 0; i < SLOT_COUNT; i++) {
             int cand = (r->cap_idx + 1 + i) % SLOT_COUNT;
             if (!r->slot_busy[cand]) {
@@ -914,14 +1009,14 @@ static void sc_send_copy(Rec *r) {
         r->cap_idx = idx;
     }
     pthread_mutex_unlock(&r->handoff_mtx);
-    if (g_stop || idx < 0) return;
+    if (atomic_load_explicit(&g_stop, memory_order_relaxed) || idx < 0) return;
 
     if (!shm_slot_ensure(&r->slots[idx], r->shm, r->cur_fmt, r->cur_w, r->cur_h, r->cur_stride)) {
         pthread_mutex_lock(&r->handoff_mtx);
         r->slot_busy[idx] = false;
         pthread_mutex_unlock(&r->handoff_mtx);
         fprintf(stderr, "fioren-rec: failed to allocate SHM capture buffer\n");
-        g_stop = 1;
+        atomic_store_explicit(&g_stop, 1, memory_order_relaxed);
         return;
     }
 
@@ -960,10 +1055,12 @@ static void sc_ready(void *data, struct zwlr_screencopy_frame_v1 *frame,
     int64_t wl_us = (((int64_t)tv_sec_hi << 32) | (int64_t)tv_sec_lo) * 1000000LL + (int64_t)tv_nsec / 1000LL;
     if (r->wl_start_us < 0) {
         r->wl_start_us = wl_us;
-        r->mono_start_us = mono_us();
+        atomic_store_explicit(&r->mono_start_us, mono_us(), memory_order_release);
     }
     int64_t pts_us = wl_us - r->wl_start_us;
-    if (pts_us < 0) pts_us = mono_us() - r->mono_start_us;
+    if (pts_us < 0) pts_us = mono_us() - atomic_load_explicit(&r->mono_start_us, memory_order_relaxed);
+    r->sc_fail_streak = 0;
+    r->next_retry_us = 0;
 
     int64_t min_step = (r->target_fps > 0) ? (1000000LL / r->target_fps - 2500LL) : 0;
     int idx = r->cap_idx;
@@ -985,7 +1082,7 @@ static void sc_ready(void *data, struct zwlr_screencopy_frame_v1 *frame,
         pthread_mutex_unlock(&r->handoff_mtx);
     }
 
-    if (!g_stop) request_next_frame(r);
+    if (!atomic_load_explicit(&g_stop, memory_order_relaxed)) request_next_frame(r);
 }
 
 static void sc_failed(void *data, struct zwlr_screencopy_frame_v1 *frame) {
@@ -1001,7 +1098,16 @@ static void sc_failed(void *data, struct zwlr_screencopy_frame_v1 *frame) {
         r->slot_busy[idx] = false;
         pthread_mutex_unlock(&r->handoff_mtx);
     }
-    if (!g_stop) request_next_frame(r);
+    /* Exponential backoff + cap so DPMS/lock/unplug never triggers a 100% CPU IPC storm. */
+    r->sc_fail_streak++;
+    if (r->sc_fail_streak >= 20) {
+        fprintf(stderr, "fioren-rec: screencopy failed %d times consecutively, stopping\n", r->sc_fail_streak);
+        atomic_store_explicit(&g_stop, 1, memory_order_relaxed);
+        return;
+    }
+    int64_t backoff_ms = 20LL << (r->sc_fail_streak > 5 ? 5 : r->sc_fail_streak - 1);
+    if (backoff_ms > 500) backoff_ms = 500;
+    r->next_retry_us = mono_us() + backoff_ms * 1000LL;
 }
 
 static void sc_damage(void *data, struct zwlr_screencopy_frame_v1 *frame,
@@ -1015,9 +1121,17 @@ static void sc_dmabuf(void *data, struct zwlr_screencopy_frame_v1 *frame,
 }
 
 static void sc_buffer_done(void *data, struct zwlr_screencopy_frame_v1 *frame) {
-    (void)frame;
     Rec *r = data;
-    if (r->cur_w > 0 && r->cur_h > 0) sc_send_copy(r);
+    if (r->cur_w > 0 && r->cur_h > 0) {
+        sc_send_copy(r);
+    } else {
+        /* Compositor offered no supported SHM format; fail cleanly instead of hanging. */
+        zwlr_screencopy_frame_v1_destroy(frame);
+        if (r->cur_frame == frame) r->cur_frame = NULL;
+        r->frame_pending = false;
+        fprintf(stderr, "fioren-rec: compositor offered no supported SHM pixel format\n");
+        atomic_store_explicit(&g_stop, 1, memory_order_relaxed);
+    }
 }
 
 static const struct zwlr_screencopy_frame_v1_listener g_sc_frame_listener = {
@@ -1035,6 +1149,7 @@ static void request_next_frame(Rec *r) {
     r->frame_pending = true;
     r->frame_copy_sent = false;
     r->cur_y_invert = false;
+    r->cur_fmt = r->cur_w = r->cur_h = r->cur_stride = 0;
     r->cur_frame = zwlr_screencopy_manager_v1_capture_output(r->sc_mgr, 1, r->output);
     zwlr_screencopy_frame_v1_add_listener(r->cur_frame, &g_sc_frame_listener, r);
 }
@@ -1045,6 +1160,7 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
     if (!strcmp(iface, wl_shm_interface.name)) {
         r->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (!strcmp(iface, wl_output_interface.name) && !r->output) {
+        r->output_name = name;
         r->output = wl_registry_bind(reg, name, &wl_output_interface, version < 3 ? version : 3);
     } else if (!strcmp(iface, zwlr_screencopy_manager_v1_interface.name)) {
         uint32_t v = version < 3 ? version : 3;
@@ -1054,7 +1170,12 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
 }
 
 static void reg_remove(void *data, struct wl_registry *reg, uint32_t name) {
-    (void)data; (void)reg; (void)name;
+    (void)reg;
+    Rec *r = data;
+    if (r->output && name == r->output_name) {
+        fprintf(stderr, "fioren-rec: captured output removed, stopping\n");
+        atomic_store_explicit(&g_stop, 1, memory_order_relaxed);
+    }
 }
 
 static const struct wl_registry_listener g_reg_listener = {
@@ -1143,6 +1264,76 @@ static bool find_vaapi_dri_dir(char *out, size_t cap) {
     return ok;
 }
 
+/* Shared zero-polling wait/teardown helper for external recorder backends (GSR & VA-API). */
+static int wait_and_finish_child(pid_t child, const char *out_path, int target_fps,
+                                 const char *backend_label, int64_t start_wall_ms,
+                                 int64_t t_wall_start, bool send_notifs) {
+    int st = 0;
+    for (int i = 0; i < 8; i++) {
+        usleep(30000);
+        if (atomic_load_explicit(&g_stop, memory_order_relaxed)) break;
+        pid_t wr = waitpid(child, &st, WNOHANG);
+        if (wr == child) {
+            unlink(out_path);
+            return -1;
+        }
+    }
+
+    write_state_file(getpid(), start_wall_ms, out_path);
+    signal_fioren_bar();
+    if (send_notifs && !atomic_load_explicit(&g_stop, memory_order_relaxed)) {
+        char body[128];
+        snprintf(body, sizeof(body), "%d fps · %s · Press Super+R to stop", target_fps, backend_label);
+        notify_user(false, 2200, "Recording started", body);
+    }
+
+    /* Non-blocking waitpid + 25ms nanosleep prevents the lost-signal race where SIGTERM
+     * arrives between checking g_stop and entering a blocking waitpid(child, &st, 0). */
+    bool child_exited = false;
+    while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
+        pid_t wr = waitpid(child, &st, WNOHANG);
+        if (wr == child) { child_exited = true; break; }
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        struct timespec ts = { 0, 25000000 }; /* 25 ms */
+        nanosleep(&ts, NULL);
+    }
+
+    if (!child_exited) {
+        kill(child, SIGINT);
+        for (int i = 0; i < 160; i++) {
+            pid_t wr = waitpid(child, &st, WNOHANG);
+            if (wr == child) { child_exited = true; break; }
+            usleep(25000);
+        }
+        if (!child_exited) {
+            kill(child, SIGKILL);
+            while (waitpid(child, &st, 0) < 0 && errno == EINTR) ;
+        }
+    }
+
+    remove_state_file();
+    signal_fioren_bar();
+
+    double elapsed = (double)(mono_us() - t_wall_start) / 1e6;
+    struct stat fst;
+    if (stat(out_path, &fst) == 0 && fst.st_size > 0) {
+        const char *base = strrchr(out_path, '/');
+        base = base ? base + 1 : out_path;
+        char dbuf[24], sbuf[24], body[256];
+        fmt_dur(elapsed, dbuf, sizeof(dbuf));
+        fmt_bytes((uint64_t)fst.st_size, sbuf, sizeof(sbuf));
+        snprintf(body, sizeof(body), "%.180s · %s · %s", base, dbuf, sbuf);
+        if (send_notifs) notify_user(false, 4000, "Recording saved", body);
+        return 0;
+    }
+    unlink(out_path);
+    if (send_notifs) notify_user(true, 4000, "Recording failed", "No video frames were captured");
+    return 1;
+}
+
 /* Preferred KMS/DRM direct-scanout path via gpu-screen-recorder; returns -1 to fall back to wf-recorder/SHM. */
 static int run_record_gsr(const char *out_path, int fps, bool want_audio, bool send_notifs) {
     if (access("/dev/dri/card1", F_OK) != 0 && access("/dev/dri/card0", F_OK) != 0) return -1;
@@ -1170,7 +1361,9 @@ static int run_record_gsr(const char *out_path, int fps, bool want_audio, bool s
             dup2(dn, STDERR_FILENO);
             if (dn > 2) close(dn);
         }
-        int logfd = open("/tmp/fioren-rec-gsr.log", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        char logp[384];
+        gsr_log_path(logp, sizeof(logp));
+        int logfd = open(logp, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (logfd >= 0) {
             dup2(logfd, STDERR_FILENO);
             if (logfd > 2) close(logfd);
@@ -1242,64 +1435,7 @@ static int run_record_gsr(const char *out_path, int fps, bool want_audio, bool s
         _exit(127);
     }
 
-    int st = 0;
-    for (int i = 0; i < 8; i++) {
-        usleep(30000);
-        if (g_stop) break;
-        pid_t wr = waitpid(child, &st, WNOHANG);
-        if (wr == child) {
-            unlink(out_path);
-            return -1;
-        }
-    }
-
-    write_state_file(getpid(), start_wall_ms, out_path);
-    signal_fioren_bar();
-    if (send_notifs && !g_stop) {
-        char body[128];
-        snprintf(body, sizeof(body), "%d fps · GPU Screen Recorder · Press Super+R to stop", target_fps);
-        notify_user(false, 2200, "Recording started", body);
-    }
-
-    bool child_exited = false;
-    while (!g_stop) {
-        pid_t wr = waitpid(child, &st, WNOHANG);
-        if (wr == child) { child_exited = true; break; }
-        if (wr < 0 && errno != EINTR) break;
-        usleep(25000);
-    }
-
-    if (!child_exited) {
-        kill(child, SIGINT);
-        for (int i = 0; i < 160; i++) {
-            pid_t wr = waitpid(child, &st, WNOHANG);
-            if (wr == child) { child_exited = true; break; }
-            usleep(25000);
-        }
-        if (!child_exited) {
-            kill(child, SIGKILL);
-            waitpid(child, &st, 0);
-        }
-    }
-
-    remove_state_file();
-    signal_fioren_bar();
-
-    double elapsed = (double)(mono_us() - t_wall_start) / 1e6;
-    struct stat fst;
-    if (stat(out_path, &fst) == 0 && fst.st_size > 0) {
-        const char *base = strrchr(out_path, '/');
-        base = base ? base + 1 : out_path;
-        char dbuf[24], sbuf[24], body[256];
-        fmt_dur(elapsed, dbuf, sizeof(dbuf));
-        fmt_bytes((uint64_t)fst.st_size, sbuf, sizeof(sbuf));
-        snprintf(body, sizeof(body), "%.180s · %s · %s", base, dbuf, sbuf);
-        if (send_notifs) notify_user(false, 4000, "Recording saved", body);
-        return 0;
-    }
-    unlink(out_path);
-    if (send_notifs) notify_user(true, 4000, "Recording failed", "No video frames were captured");
-    return 1;
+    return wait_and_finish_child(child, out_path, target_fps, "GPU Screen Recorder", start_wall_ms, t_wall_start, send_notifs);
 }
 
 /* Preferred zero-copy DMA-BUF + Vega VCN VA-API path via wf-recorder; returns -1 to fall back to SHM. */
@@ -1364,69 +1500,17 @@ static int run_record_vaapi(const char *out_path, int fps, int crf, bool want_au
         _exit(127);
     }
 
-    int st = 0;
-    for (int i = 0; i < 8; i++) {
-        usleep(30000);
-        if (g_stop) break;
-        pid_t wr = waitpid(child, &st, WNOHANG);
-        if (wr == child) {
-            unlink(out_path);
-            return -1;
-        }
-    }
-
-    write_state_file(getpid(), start_wall_ms, out_path);
-    signal_fioren_bar();
-    if (send_notifs && !g_stop) {
-        char body[128];
-        snprintf(body, sizeof(body), "%d fps · HW VA-API · Press Super+R to stop", target_fps);
-        notify_user(false, 2200, "Recording started", body);
-    }
-
-    bool child_exited = false;
-    while (!g_stop) {
-        pid_t wr = waitpid(child, &st, WNOHANG);
-        if (wr == child) { child_exited = true; break; }
-        if (wr < 0 && errno != EINTR) break;
-        usleep(25000);
-    }
-
-    if (!child_exited) {
-        kill(child, SIGINT);
-        for (int i = 0; i < 160; i++) {
-            pid_t wr = waitpid(child, &st, WNOHANG);
-            if (wr == child) { child_exited = true; break; }
-            usleep(25000);
-        }
-        if (!child_exited) {
-            kill(child, SIGKILL);
-            waitpid(child, &st, 0);
-        }
-    }
-
-    remove_state_file();
-    signal_fioren_bar();
-
-    double elapsed = (double)(mono_us() - t_wall_start) / 1e6;
-    struct stat fst;
-    if (stat(out_path, &fst) == 0 && fst.st_size > 0) {
-        const char *base = strrchr(out_path, '/');
-        base = base ? base + 1 : out_path;
-        char dbuf[24], sbuf[24], body[256];
-        fmt_dur(elapsed, dbuf, sizeof(dbuf));
-        fmt_bytes((uint64_t)fst.st_size, sbuf, sizeof(sbuf));
-        snprintf(body, sizeof(body), "%.180s · %s · %s", base, dbuf, sbuf);
-        if (send_notifs) notify_user(false, 4000, "Recording saved", body);
-        return 0;
-    }
-    unlink(out_path);
-    if (send_notifs) notify_user(true, 4000, "Recording failed", "No video frames were captured");
-    return 1;
+    return wait_and_finish_child(child, out_path, target_fps, "HW VA-API", start_wall_ms, t_wall_start, send_notifs);
 }
 
 static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bool send_notifs) {
     install_signals();
     av_log_set_level(AV_LOG_ERROR);
+
+    /* Serialize startup so rapid Super+R double-press cannot spawn overlapping recorders. */
+    int lock_fd = acquire_rec_lock();
+    if (lock_fd < 0)
+        return 0;
 
     char out_path[512];
     if (opt_out && opt_out[0]) {
@@ -1444,9 +1528,11 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
         }
         mkdir(tmp, 0755);
         time_t now = time(NULL);
-        struct tm *tm = localtime(&now);
+        struct tm tm_buf;
+        struct tm *tm = localtime_r(&now, &tm_buf);
         char stamp[32];
-        strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", tm);
+        if (tm) strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", tm);
+        else snprintf(stamp, sizeof(stamp), "%ld", (long)now);
         snprintf(out_path, sizeof(out_path), "%s/rec_%s.mp4", dir, stamp);
     }
 
@@ -1454,10 +1540,10 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
         const char *backend = getenv("FIOREN_REC_BACKEND");
         if (!backend || strcmp(backend, "wf") != 0) {
             int gr = run_record_gsr(out_path, fps, want_audio, send_notifs);
-            if (gr >= 0) return gr;
+            if (gr >= 0) { close(lock_fd); return gr; }
         }
         int vr = run_record_vaapi(out_path, fps, crf, want_audio, send_notifs);
-        if (vr >= 0) return vr;
+        if (vr >= 0) { close(lock_fd); return vr; }
     }
 
     Rec r;
@@ -1468,16 +1554,22 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
     r.want_audio = want_audio;
     r.cap_idx = -1;
     r.wl_start_us = -1;
+    atomic_init(&r.mono_start_us, 0);
     r.last_cap_pts_us = -1;
     r.last_enc_pts_us = -1;
     pthread_mutex_init(&r.handoff_mtx, NULL);
-    pthread_cond_init(&r.handoff_cv, NULL);
+    pthread_condattr_t cv_attr;
+    pthread_condattr_init(&cv_attr);
+    pthread_condattr_setclock(&cv_attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&r.handoff_cv, &cv_attr);
+    pthread_condattr_destroy(&cv_attr);
     pthread_mutex_init(&r.a_mtx, NULL);
 
     r.dpy = wl_display_connect(NULL);
     if (!r.dpy) {
         fprintf(stderr, "fioren-rec: cannot connect to Wayland display\n");
         if (send_notifs) notify_user(true, 3500, "Recording failed", "Cannot connect to Wayland display");
+        close(lock_fd);
         return 1;
     }
     r.reg = wl_display_get_registry(r.dpy);
@@ -1487,11 +1579,27 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
     if (!r.shm || !r.output || !r.sc_mgr) {
         fprintf(stderr, "fioren-rec: compositor missing wl_shm / wl_output / wlr-screencopy\n");
         if (send_notifs) notify_user(true, 3500, "Recording failed", "Compositor missing screencopy support");
+        if (r.sc_mgr) zwlr_screencopy_manager_v1_destroy(r.sc_mgr);
+        if (r.output) wl_output_destroy(r.output);
+        if (r.shm) wl_shm_destroy(r.shm);
+        if (r.reg) wl_registry_destroy(r.reg);
+        wl_display_disconnect(r.dpy);
+        close(lock_fd);
         return 1;
     }
 
-    if (pthread_create(&r.enc_thread, NULL, encoder_thread_main, &r) == 0)
-        r.enc_started = true;
+    if (pthread_create(&r.enc_thread, NULL, encoder_thread_main, &r) != 0) {
+        fprintf(stderr, "fioren-rec: failed to spawn encoder thread\n");
+        if (send_notifs) notify_user(true, 3500, "Recording failed", "Encoder thread creation failed");
+        zwlr_screencopy_manager_v1_destroy(r.sc_mgr);
+        wl_output_destroy(r.output);
+        wl_shm_destroy(r.shm);
+        wl_registry_destroy(r.reg);
+        wl_display_disconnect(r.dpy);
+        close(lock_fd);
+        return 1;
+    }
+    r.enc_started = true;
 
     struct timespec rt_ts;
     clock_gettime(CLOCK_REALTIME, &rt_ts);
@@ -1511,22 +1619,42 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
     }
 
     int wl_fd = wl_display_get_fd(r.dpy);
-    while (!g_stop) {
-        while (wl_display_prepare_read(r.dpy) != 0)
-            wl_display_dispatch_pending(r.dpy);
+    while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
+        if (!r.frame_pending && r.next_retry_us > 0 && mono_us() >= r.next_retry_us) {
+            r.next_retry_us = 0;
+            request_next_frame(&r);
+        }
+        bool wl_fatal = false;
+        while (wl_display_prepare_read(r.dpy) != 0) {
+            if (wl_display_dispatch_pending(r.dpy) < 0) {
+                wl_fatal = true;
+                break;
+            }
+        }
+        if (wl_fatal) break;
         if (wl_display_flush(r.dpy) < 0 && errno != EAGAIN) {
             wl_display_cancel_read(r.dpy);
             break;
         }
+        int poll_ms = 100;
+        if (!r.frame_pending && r.next_retry_us > 0) {
+            int64_t rem = (r.next_retry_us - mono_us()) / 1000LL + 2;
+            if (rem < 5) rem = 5;
+            if (rem < poll_ms) poll_ms = (int)rem;
+        }
         struct pollfd pfd = { .fd = wl_fd, .events = POLLIN };
-        int pr = poll(&pfd, 1, 100);
+        int pr = poll(&pfd, 1, poll_ms);
         if (pr > 0) {
-            if (pfd.revents & (POLLERR | POLLHUP)) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
                 wl_display_cancel_read(r.dpy);
                 break;
             }
-            if (wl_display_read_events(r.dpy) < 0) break;
-            wl_display_dispatch_pending(r.dpy);
+            if (pfd.revents & POLLIN) {
+                if (wl_display_read_events(r.dpy) < 0) break;
+                if (wl_display_dispatch_pending(r.dpy) < 0) break;
+            } else {
+                wl_display_cancel_read(r.dpy);
+            }
         } else {
             wl_display_cancel_read(r.dpy);
             if (pr < 0 && errno != EINTR) break;
@@ -1565,6 +1693,7 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
     if (r.shm) wl_shm_destroy(r.shm);
     if (r.reg) wl_registry_destroy(r.reg);
     if (r.dpy) wl_display_disconnect(r.dpy);
+    close(lock_fd);
 
     double elapsed = (double)(mono_us() - t_wall_start) / 1e6;
     struct stat fst;

@@ -71,6 +71,7 @@ typedef struct {
     int fd;
     pid_t pid;
     int kind; /* 1=status, 2=list, 3=connect, 4=probe, 5=simple */
+    double start_ts;
     char buf[65536];
     size_t len;
 } WfJob;
@@ -175,10 +176,16 @@ static struct {
     char err_ssid[65];
 
     WfJob job[2]; /* 0=query (status/list), 1=action (connect/probe/simple) */
+    pid_t reap_pids[64];
+    int n_reap_pids;
     double last_poll_ts;
+    double next_probe_ts;
+    int probe_fail_count;
+    char last_probe_ssid[65];
     bool need_list_after_status;
     bool need_refresh_after_action;
 } g_wf = {
+    .recheck_idx = 3,
     .job = { { .fd = -1, .pid = -1 }, { .fd = -1, .pid = -1 } },
     .hover_row = -1,
     .hover_saved = -1,
@@ -428,18 +435,52 @@ static bool wf_portal_needed(void) {
     return g_wf.portal == WF_PORTAL_REQUIRED;
 }
 
+static void wf_reap_abandoned(void) {
+    int out = 0;
+    for (int i = 0; i < g_wf.n_reap_pids; i++) {
+        pid_t pid = g_wf.reap_pids[i];
+        if (pid <= 0) continue;
+        int st = 0;
+        pid_t wr = waitpid(pid, &st, WNOHANG);
+        if (wr == 0) {
+            g_wf.reap_pids[out++] = pid;
+        }
+    }
+    g_wf.n_reap_pids = out;
+}
+
+static void wf_track_reap_pid(pid_t pid) {
+    if (pid <= 0) return;
+    wf_reap_abandoned();
+    int st = 0;
+    pid_t wr = waitpid(pid, &st, WNOHANG);
+    if (wr != 0) return;
+    if (g_wf.n_reap_pids < (int)(sizeof(g_wf.reap_pids) / sizeof(g_wf.reap_pids[0]))) {
+        g_wf.reap_pids[g_wf.n_reap_pids++] = pid;
+    }
+}
+
 static void wf_job_stop(int slot) {
     WfJob *j = &g_wf.job[slot];
-    if (j->fd >= 0) { close(j->fd); j->fd = -1; }
+    if (j->fd >= 0) {
+        /* Closing stdout pipe triggers POLLERR in fioren-wifictl's caller_pipe_closed()
+         * so privileged root helpers abort cleanly without requiring kill(). */
+        close(j->fd);
+        j->fd = -1;
+    }
     if (j->pid > 0) {
         int st = 0;
-        if (waitpid(j->pid, &st, WNOHANG) == 0) {
-            kill(j->pid, SIGTERM);
-            waitpid(j->pid, &st, WNOHANG);
+        pid_t wr = waitpid(j->pid, &st, WNOHANG);
+        if (wr == 0) {
+            /* Best-effort SIGTERM; expected to fail with EPERM for setuid doas children.
+             * Never block on waitpid(..., 0) on the Wayland event loop thread. */
+            (void)kill(j->pid, SIGTERM);
+            wf_track_reap_pid(j->pid);
         }
         j->pid = -1;
     }
     j->kind = 0;
+    j->start_ts = 0.0;
     j->len = 0;
     j->buf[0] = 0;
 }
@@ -463,16 +504,37 @@ static bool wf_spawn(int slot, int kind, const char *arg1, const char *arg2, con
         return false;
     }
     if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        /* Move pipe ends above stdio fds 0/1/2 before dup2 so closed stdio never collides. */
+        int wfd = outp[1];
+        if (wfd <= STDERR_FILENO) {
+            wfd = fcntl(wfd, F_DUPFD_CLOEXEC, 3);
+            if (wfd < 0) _exit(127);
+        }
         if (stdin_data) {
-            dup2(inp[0], 0);
-            close(inp[0]); close(inp[1]);
+            int rfd = inp[0];
+            if (rfd <= STDERR_FILENO) {
+                rfd = fcntl(rfd, F_DUPFD_CLOEXEC, 3);
+                if (rfd < 0) _exit(127);
+            }
+            dup2(rfd, STDIN_FILENO);
+            if (rfd > STDERR_FILENO) close(rfd);
+            if (inp[0] > STDERR_FILENO && inp[0] != rfd) close(inp[0]);
+            if (inp[1] > STDERR_FILENO) close(inp[1]);
         } else {
             int dn = open("/dev/null", O_RDONLY);
-            if (dn >= 0) { dup2(dn, 0); close(dn); }
+            if (dn >= 0) {
+                if (dn != STDIN_FILENO) dup2(dn, STDIN_FILENO);
+                if (dn > STDERR_FILENO) close(dn);
+            }
         }
-        dup2(outp[1], 1);
-        dup2(outp[1], 2);
-        close(outp[0]); close(outp[1]);
+        dup2(wfd, STDOUT_FILENO);
+        dup2(wfd, STDERR_FILENO);
+        if (wfd > STDERR_FILENO) close(wfd);
+        if (outp[0] > STDERR_FILENO) close(outp[0]);
+        if (outp[1] > STDERR_FILENO && outp[1] != wfd) close(outp[1]);
         char *argv[6];
         int ac = 0;
         argv[ac++] = "doas";
@@ -491,7 +553,11 @@ static bool wf_spawn(int slot, int kind, const char *arg1, const char *arg2, con
         size_t slen = strlen(stdin_data), off = 0;
         while (off < slen) {
             ssize_t w = write(inp[1], stdin_data + off, slen - off);
-            if (w <= 0) break;
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (w == 0) break;
             off += (size_t)w;
         }
         close(inp[1]);
@@ -502,6 +568,7 @@ static bool wf_spawn(int slot, int kind, const char *arg1, const char *arg2, con
     j->fd = outp[0];
     j->pid = pid;
     j->kind = kind;
+    j->start_ts = anim_now_sec();
     j->len = 0;
     j->buf[0] = 0;
     return true;
@@ -521,13 +588,8 @@ static void wf_open_portal_browser(void) {
                     : (g_wf.opt114_url[0] ? g_wf.opt114_url : "http://neverssl.com");
     if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)
         url = "http://neverssl.com";
-    pid_t pid = fork();
-    if (pid == 0) {
-        setsid();
-        char *const argv[] = { "firefox", "--new-window", (char *)url, NULL };
-        execvp("firefox", argv);
-        _exit(127);
-    }
+    char *const argv[] = { "firefox", "--new-window", (char *)url, NULL };
+    spawn_argv_detached(argv);
     double now = anim_now_sec();
     g_wf.recheck_at[0] = now + 4.0;
     g_wf.recheck_at[1] = now + 10.0;
@@ -539,42 +601,72 @@ static void wf_copy_text(const char *txt) {
     if (!txt || !txt[0]) return;
     int pf[2];
     if (pipe2(pf, O_CLOEXEC) < 0) return;
+    /* Double-fork so wl-copy stays alive as selection owner without leaving zombies. */
     pid_t pid = fork();
-    if (pid == 0) {
-        dup2(pf[0], 0);
+    if (pid < 0) {
         close(pf[0]); close(pf[1]);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); close(dn); }
-        char *const argv[] = { "wl-copy", NULL };
-        execvp("wl-copy", argv);
-        _exit(127);
+        return;
+    }
+    if (pid == 0) {
+        pid_t gp = fork();
+        if (gp == 0) {
+            setsid();
+            signal(SIGPIPE, SIG_DFL);
+            signal(SIGCHLD, SIG_DFL);
+            int rfd = pf[0];
+            if (rfd <= STDERR_FILENO) {
+                rfd = fcntl(rfd, F_DUPFD_CLOEXEC, 3);
+                if (rfd < 0) _exit(127);
+            }
+            dup2(rfd, STDIN_FILENO);
+            if (rfd > STDERR_FILENO) close(rfd);
+            if (pf[0] > STDERR_FILENO && pf[0] != rfd) close(pf[0]);
+            if (pf[1] > STDERR_FILENO) close(pf[1]);
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) {
+                if (dn != STDOUT_FILENO) dup2(dn, STDOUT_FILENO);
+                if (dn != STDERR_FILENO) dup2(dn, STDERR_FILENO);
+                if (dn > STDERR_FILENO) close(dn);
+            }
+            char *const argv[] = { "wl-copy", NULL };
+            execvp("wl-copy", argv);
+            _exit(127);
+        }
+        _exit(0);
     }
     close(pf[0]);
-    size_t n = strlen(txt);
-    ssize_t wr = write(pf[1], txt, n);
-    (void)wr;
+    size_t n = strlen(txt), off = 0;
+    while (off < n) {
+        ssize_t wr = write(pf[1], txt + off, n - off);
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (wr == 0) break;
+        off += (size_t)wr;
+    }
     close(pf[1]);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
 static void wf_paste_into(char *dst, size_t cap) {
-    int pf[2];
-    if (pipe2(pf, O_CLOEXEC) < 0) return;
-    pid_t pid = fork();
-    if (pid == 0) {
-        dup2(pf[1], 1);
-        close(pf[0]); close(pf[1]);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, 2); close(dn); }
+    char buf[256] = "";
+    ssize_t r = 0;
+
+    /* Avoid Wayland self-deadlock when fioren-bar itself owns the current clipboard
+     * selection (wl-paste would wait on our Wayland loop while we block waiting on it). */
+    if (g_clip_src != NULL && g_clip_src_path[0]) {
+        if (strncmp(g_clip_src_mime, "text/", 5) != 0)
+            return;
+        int fd = open(g_clip_src_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return;
+        r = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+    } else {
         char *const argv[] = { "wl-paste", "--no-newline", NULL };
-        execvp("wl-paste", argv);
-        _exit(127);
+        if (run_cmd_capture_timeout(argv, buf, sizeof(buf), 400))
+            r = (ssize_t)strlen(buf);
     }
-    close(pf[1]);
-    char buf[256];
-    ssize_t r = read(pf[0], buf, sizeof(buf) - 1);
-    close(pf[0]);
-    int st = 0;
-    waitpid(pid, &st, 0);
     if (r > 0) {
         buf[r] = 0;
         for (ssize_t i = 0; i < r; i++) {
@@ -639,10 +731,17 @@ static void wf_parse_status(const char *buf) {
     if (g_wf.portal == WF_PORTAL_ONLINE) {
         g_wf.portal_notified = false;
         g_wf.recheck_idx = 3;
+        g_wf.probe_fail_count = 0;
+        g_wf.next_probe_ts = 0.0;
     } else if (g_wf.portal == WF_PORTAL_REQUIRED && !prev_portal && !g_wf.portal_notified) {
         g_wf.portal_notified = true;
         nt_push_internal("Network", "Sign-in required",
                          g_wf.portal_url[0] ? g_wf.portal_url : g_wf.ssid, 1, 7000);
+    }
+    if (strcmp(g_wf.ssid, g_wf.last_probe_ssid) != 0) {
+        snprintf(g_wf.last_probe_ssid, sizeof(g_wf.last_probe_ssid), "%.64s", g_wf.ssid);
+        g_wf.probe_fail_count = 0;
+        g_wf.next_probe_ts = 0.0;
     }
     if (g_wf.ssid[0]) {
         snprintf(g_cc_wifi_ssid, sizeof(g_cc_wifi_ssid), "%.63s", g_wf.ssid);
@@ -656,8 +755,8 @@ static void wf_parse_status(const char *buf) {
 static void wf_parse_list(const char *buf) {
     g_wf.nnets = 0;
     g_wf.nsaved = 0;
-    char copy[65536];
-    snprintf(copy, sizeof(copy), "%s", buf);
+    char *copy = strdup(buf ? buf : "");
+    if (!copy) return;
     char *line = copy;
     while (*line) {
         char *nl = strchr(line, '\n');
@@ -718,6 +817,7 @@ static void wf_parse_list(const char *buf) {
         if (!nl) break;
         line = nl + 1;
     }
+    free(copy);
     if (g_wf.sel >= g_wf.nnets) g_wf.sel = g_wf.nnets > 0 ? g_wf.nnets - 1 : 0;
     if (g_wf.saved_sel >= g_wf.nsaved) g_wf.saved_sel = g_wf.nsaved > 0 ? g_wf.nsaved - 1 : 0;
 }
@@ -777,24 +877,111 @@ static void wf_handle_action_line(const char *line) {
         } else if (!strcmp(kind, "no_internet")) {
             g_wf.portal = WF_PORTAL_NO_INET;
             g_wf.connecting = false;
+            g_wf.probe_fail_count++;
+            double backoff = (g_wf.probe_fail_count == 1) ? 10.0 : 25.0;
+            g_wf.next_probe_ts = anim_now_sec() + backoff;
             g_wf.need_refresh_after_action = true;
         } else if (!strcmp(kind, "wrong_key") || !strcmp(kind, "cert_err") ||
                    !strcmp(kind, "eap_fail") || !strcmp(kind, "assoc_reject") ||
-                   !strcmp(kind, "not_found") || !strcmp(kind, "timeout")) {
+                   !strcmp(kind, "not_found") || !strcmp(kind, "timeout") ||
+                   !strcmp(kind, "dhcp_timeout") || !strcmp(kind, "select_failed")) {
             g_wf.connecting = false;
+            g_wf.target_ssid[0] = 0;
             snprintf(g_wf.last_err, sizeof(g_wf.last_err), "%.23s", kind);
             snprintf(g_wf.last_err_detail, sizeof(g_wf.last_err_detail), "%.159s", detail);
             snprintf(g_wf.err_ssid, sizeof(g_wf.err_ssid), "%.64s", g_wf.f_ssid[0] ? g_wf.f_ssid : g_wf.ssid);
             g_wf.err_pw[0] = 0;
-            g_wf.status_msg[0] = 0;
+            if (!strcmp(kind, "dhcp_timeout"))
+                snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Connected, DHCP timed out");
+            else if (!strcmp(kind, "select_failed"))
+                snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Failed to select network");
+            else if (!strcmp(kind, "timeout"))
+                snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Connection timed out");
+            else if (!strcmp(kind, "assoc_reject"))
+                snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Rejected by access point");
+            else if (!strcmp(kind, "not_found"))
+                snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Network out of range");
+            else if (!strcmp(kind, "eap_fail"))
+                snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "802.1X authentication failed");
+            else
+                g_wf.status_msg[0] = 0;
             if (!strcmp(kind, "wrong_key") || !strcmp(kind, "cert_err")) {
                 wf_set_view(WF_VIEW_DETAILS, 1);
                 g_wf.err_focus = (!strcmp(kind, "wrong_key"));
             }
-        } else if (!strcmp(kind, "wpa_socket_missing")) {
+        } else if (!strcmp(kind, "wpa_socket_missing") || !strcmp(kind, "wpa_disconnected")) {
             g_wf.connecting = false;
+            g_wf.target_ssid[0] = 0;
+            if (!strcmp(kind, "wpa_socket_missing")) g_wf.wpa_ok = false;
+            snprintf(g_wf.last_err, sizeof(g_wf.last_err), "wpa_err");
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "%s",
+                     detail[0] ? detail : "wpa_supplicant unavailable");
+        } else if (!strcmp(kind, "wpa_busy")) {
+            g_wf.connecting = false;
+            g_wf.target_ssid[0] = 0;
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Wi-Fi busy, retry shortly");
+        } else if (!strcmp(kind, "invalid_ssid")) {
+            g_wf.connecting = false;
+            g_wf.target_ssid[0] = 0;
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Invalid network name (SSID)");
+        } else if (!strcmp(kind, "add_failed")) {
+            g_wf.connecting = false;
+            g_wf.target_ssid[0] = 0;
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Failed to save network profile");
+        } else if (!strcmp(kind, "no_adapter")) {
+            g_wf.connecting = false;
+            g_wf.scanning = false;
+            g_wf.target_ssid[0] = 0;
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "No Wi-Fi adapter detected");
+        } else if (!strcmp(kind, "rfkill_hard")) {
+            g_wf.connecting = false;
+            g_wf.scanning = false;
+            g_wf.target_ssid[0] = 0;
+            snprintf(g_wf.rfkill, sizeof(g_wf.rfkill), "hard");
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Hardware Wi-Fi switch is off");
+        } else if (!strcmp(kind, "rfkill_soft")) {
+            g_wf.connecting = false;
+            g_wf.scanning = false;
+            g_wf.target_ssid[0] = 0;
+            snprintf(g_wf.rfkill, sizeof(g_wf.rfkill), "soft");
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Wi-Fi is turned off");
+        }
+    } else if (!strncmp(line, "ERR\t", 4)) {
+        const char *ev = line + 4;
+        const char *tab = strchr(ev, '\t');
+        char kind[32], detail[160] = "";
+        size_t kl = tab ? (size_t)(tab - ev) : strlen(ev);
+        if (kl >= sizeof(kind)) kl = sizeof(kind) - 1;
+        memcpy(kind, ev, kl);
+        kind[kl] = 0;
+        if (tab) snprintf(detail, sizeof(detail), "%.159s", tab + 1);
+
+        g_wf.connecting = false;
+        g_wf.scanning = false;
+        g_wf.target_ssid[0] = 0;
+        if (!strcmp(kind, "wpa_socket_missing")) {
             g_wf.wpa_ok = false;
             snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "wpa_supplicant unavailable");
+        } else if (!strcmp(kind, "no_adapter")) {
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "No Wi-Fi adapter detected");
+        } else if (!strcmp(kind, "rfkill_hard")) {
+            snprintf(g_wf.rfkill, sizeof(g_wf.rfkill), "hard");
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Hardware Wi-Fi switch is off");
+        } else if (!strcmp(kind, "rfkill_soft")) {
+            snprintf(g_wf.rfkill, sizeof(g_wf.rfkill), "soft");
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Wi-Fi is turned off");
+        } else if (!strcmp(kind, "wpa_busy")) {
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Wi-Fi busy, retry shortly");
+        } else if (!strcmp(kind, "scan_failed")) {
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "%s",
+                     detail[0] ? detail : "Wi-Fi scan failed");
+        } else if (!strcmp(kind, "rfkill_failed")) {
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Failed to toggle Wi-Fi radio");
+        } else if (!strcmp(kind, "invalid_dns")) {
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Invalid DNS address");
+        } else {
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "%s",
+                     detail[0] ? detail : "Wi-Fi operation failed");
         }
     } else if (!strncmp(line, "STATE\t", 6)) {
         const char *st = line + 6;
@@ -810,11 +997,17 @@ static void wf_handle_action_line(const char *line) {
             g_wf.portal_url[0] = 0;
             g_wf.portal_notified = false;
             g_wf.recheck_idx = 3;
+            g_wf.probe_fail_count = 0;
+            g_wf.next_probe_ts = 0.0;
         } else if (!strcmp(kind, "portal")) {
             g_wf.portal = WF_PORTAL_REQUIRED;
             snprintf(g_wf.portal_url, sizeof(g_wf.portal_url), "%.255s", url);
+            g_wf.probe_fail_count = 0;
         } else if (!strcmp(kind, "no_internet")) {
             g_wf.portal = WF_PORTAL_NO_INET;
+            g_wf.probe_fail_count++;
+            double backoff = (g_wf.probe_fail_count == 1) ? 10.0 : 25.0;
+            g_wf.next_probe_ts = anim_now_sec() + backoff;
         }
     }
     g_dirty = true;
@@ -871,10 +1064,29 @@ static void wf_job_read(int slot) {
     j->fd = -1;
     j->pid = -1;
     j->kind = 0;
-    if (pid > 0) waitpid(pid, &st, 0);
-    int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    j->start_ts = 0.0;
 
-    if (rc == 127 || strstr(j->buf, "doas: Authentication failed") ||
+    int rc = 0;
+    bool have_rc = false;
+    if (pid > 0) {
+        pid_t wr = waitpid(pid, &st, WNOHANG);
+        if (wr == 0) {
+            /* Pipe EOF typically races process exit by <1ms; wait at most 5ms non-blocking. */
+            for (int k = 0; k < 5 && wr == 0; k++) {
+                struct timespec ts = { 0, 1000000 }; /* 1 ms */
+                nanosleep(&ts, NULL);
+                wr = waitpid(pid, &st, WNOHANG);
+            }
+        }
+        if (wr == pid) {
+            rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+            have_rc = true;
+        } else if (wr == 0) {
+            wf_track_reap_pid(pid);
+        }
+    }
+
+    if ((have_rc && rc == 127) || strstr(j->buf, "doas: Authentication failed") ||
         strstr(j->buf, "doas: Operation not permitted")) {
         g_wf.doas_err = true;
         g_wf.connecting = false;
@@ -887,7 +1099,13 @@ static void wf_job_read(int slot) {
     g_wf.doas_err = false;
 
     if (kind == 1) {
-        wf_parse_status(j->buf);
+        if (strstr(j->buf, "iface=") != NULL) {
+            wf_parse_status(j->buf);
+        } else if (!strncmp(j->buf, "ERR\t", 4)) {
+            char *nl = strchr(j->buf, '\n');
+            if (nl) *nl = 0;
+            wf_handle_action_line(j->buf);
+        }
         if (g_wf.need_list_after_status) {
             g_wf.need_list_after_status = false;
             j->len = 0; j->buf[0] = 0;
@@ -896,11 +1114,36 @@ static void wf_job_read(int slot) {
             return;
         }
     } else if (kind == 2) {
-        wf_parse_list(j->buf);
+        /* Preserve existing network list when list command returns an error instead of wiping UI. */
+        if (!strncmp(j->buf, "ERR\t", 4)) {
+            char *nl = strchr(j->buf, '\n');
+            if (nl) *nl = 0;
+            wf_handle_action_line(j->buf);
+        } else if (!(have_rc && rc != 0 && !strstr(j->buf, "NET\t") && !strstr(j->buf, "SAVED\t"))) {
+            wf_parse_list(j->buf);
+        }
         g_wf.scanning = false;
     } else if (kind == 3 || kind == 4 || kind == 5) {
-        if (j->buf[0]) wf_handle_action_line(j->buf);
-        g_wf.connecting = false;
+        char *line = j->buf;
+        while (*line) {
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = 0;
+            if (*line) wf_handle_action_line(line);
+            if (!nl) break;
+            line = nl + 1;
+        }
+        if (kind == 3 && g_wf.connecting) {
+            g_wf.connecting = false;
+            g_wf.target_ssid[0] = 0;
+            if (have_rc && rc != 0) {
+                snprintf(g_wf.last_err, sizeof(g_wf.last_err), "connect_err");
+                snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Wi-Fi connection failed");
+            }
+        }
+        if (kind == 5 && have_rc && rc != 0 && !g_wf.status_msg[0]) {
+            snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Wi-Fi action failed");
+            g_wf.scanning = false;
+        }
         g_wf.need_refresh_after_action = true;
     }
     j->len = 0;
@@ -913,18 +1156,53 @@ static void wf_job_read(int slot) {
 }
 
 static void wf_tick(void) {
-    if (!g_ln_open || g_ln_mode != 6) return;
+    /* Always reap abandoned children and enforce job watchdogs even when popup is closed. */
+    wf_reap_abandoned();
     double now = anim_now_sec();
+
+    for (int s = 0; s < 2; s++) {
+        WfJob *j = &g_wf.job[s];
+        if (j->fd < 0 || j->start_ts <= 0.0) continue;
+        double limit = (s == 0) ? 8.0
+                     : (j->kind == 3 ? 30.0 : (j->kind == 4 ? 12.0 : 10.0));
+        if (now - j->start_ts >= limit) {
+            int timed_kind = j->kind;
+            wf_job_stop(s);
+            if (s == 0) {
+                g_wf.scanning = false;
+                g_wf.need_list_after_status = false;
+                snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Wi-Fi status timed out");
+            } else {
+                g_wf.connecting = false;
+                g_wf.target_ssid[0] = 0;
+                if (timed_kind == 3) {
+                    snprintf(g_wf.last_err, sizeof(g_wf.last_err), "timeout");
+                    snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Connection timed out");
+                } else if (timed_kind == 4) {
+                    g_wf.probe_fail_count++;
+                    g_wf.next_probe_ts = now + ((g_wf.probe_fail_count == 1) ? 10.0 : 25.0);
+                } else {
+                    g_wf.scanning = false;
+                    snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Wi-Fi action timed out");
+                }
+            }
+            g_dirty = true;
+        }
+    }
+
+    if (!g_ln_open || g_ln_mode != 6) return;
+
     if (g_wf.recheck_idx < 3 && now >= g_wf.recheck_at[g_wf.recheck_idx]) {
         g_wf.recheck_idx++;
         if (g_wf.portal == WF_PORTAL_REQUIRED && g_wf.job[1].fd < 0)
             wf_spawn(1, 4, "probe", NULL, NULL);
     }
-    if (!g_wf.connecting && g_wf.job[0].fd < 0 && g_wf.job[1].fd < 0 &&
-        now - g_wf.last_poll_ts >= 4.0) {
+    if (!g_wf.connecting && g_wf.job[0].fd < 0 && now - g_wf.last_poll_ts >= 5.0) {
         g_wf.last_poll_ts = now;
-        if (!strcmp(g_wf.state, "COMPLETED") && g_wf.ssid[0] &&
-            (g_wf.portal == WF_PORTAL_UNKNOWN || g_wf.portal == WF_PORTAL_NO_INET))
+        bool want_probe = (!strcmp(g_wf.state, "COMPLETED") && g_wf.ssid[0] &&
+                           (g_wf.portal == WF_PORTAL_UNKNOWN || g_wf.portal == WF_PORTAL_NO_INET) &&
+                           g_wf.probe_fail_count < 3 && now >= g_wf.next_probe_ts);
+        if (want_probe && g_wf.job[1].fd < 0)
             wf_spawn(1, 4, "probe", NULL, NULL);
         else
             wf_spawn(0, 1, "status", NULL, NULL);
@@ -977,6 +1255,30 @@ static void wf_load_details_for(const char *ssid) {
     g_wf.focus_field = 0;
 }
 
+static void wf_prepare_saved_connect(const char *ssid, const char *sec, int saved_id) {
+    memset(g_wf.f_psk, 0, sizeof(g_wf.f_psk));
+    memset(g_wf.f_pass, 0, sizeof(g_wf.f_pass));
+    g_wf.f_ident[0] = 0;
+    g_wf.f_anon[0] = 0;
+    g_wf.f_domain[0] = 0;
+    g_wf.f_ca_path[0] = 0;
+    WfSaved *s = wf_find_saved(ssid);
+    snprintf(g_wf.f_ssid, sizeof(g_wf.f_ssid), "%.64s", ssid);
+    snprintf(g_wf.f_sec, sizeof(g_wf.f_sec), "%.15s", (s && s->sec[0]) ? s->sec : (sec ? sec : "WPA2"));
+    g_wf.f_saved_id = s ? s->id : saved_id;
+    g_wf.f_autoconnect = s ? s->autoconnect : true;
+    g_wf.f_hidden = s ? s->hidden : false;
+    snprintf(g_wf.f_band, sizeof(g_wf.f_band), "%s", (s && s->band_pref[0]) ? s->band_pref : "auto");
+    snprintf(g_wf.f_mac, sizeof(g_wf.f_mac), "%s", (s && s->mac_mode[0]) ? s->mac_mode : "rand");
+    snprintf(g_wf.f_ip_mode, sizeof(g_wf.f_ip_mode), "%s", (s && s->ip_mode[0]) ? s->ip_mode : "dhcp");
+    snprintf(g_wf.f_ip4, sizeof(g_wf.f_ip4), "%s", s ? s->ip4 : "");
+    snprintf(g_wf.f_gw, sizeof(g_wf.f_gw), "%s", s ? s->gw : "");
+    snprintf(g_wf.f_dns, sizeof(g_wf.f_dns), "%s", s ? s->dns : "");
+    snprintf(g_wf.f_eap, sizeof(g_wf.f_eap), "%s", (s && s->eap[0]) ? s->eap : "PEAP");
+    snprintf(g_wf.f_phase2, sizeof(g_wf.f_phase2), "%s", (s && s->phase2[0]) ? s->phase2 : "MSCHAPV2");
+    snprintf(g_wf.f_ca_mode, sizeof(g_wf.f_ca_mode), "%s", (s && s->ca_mode[0]) ? s->ca_mode : "system");
+}
+
 static void wf_submit_connect(void) {
     char kv[2048];
     const char *sec = g_wf.f_sec;
@@ -984,30 +1286,40 @@ static void wf_submit_connect(void) {
     else if (!strcasecmp(sec, "Open")) sec = "open";
     else if (!strcasecmp(sec, "OWE")) sec = "owe";
     else if (!strcasecmp(sec, "WPA3")) sec = "wpa3";
+    else if (!strcasecmp(sec, "WPA2/3")) sec = "wpa2/3";
     else sec = "wpa2";
 
-    if (!strcasecmp(sec, "eap") && !g_wf.f_domain[0] &&
-        strcasecmp(g_wf.f_ssid, "eduroam") == 0) {
-        char *at = strchr(g_wf.f_ident, '@');
-        if (at && at[1]) snprintf(g_wf.f_domain, sizeof(g_wf.f_domain), "%.127s", at + 1);
-    }
+    /* Quick-connect to an already saved profile without editing credentials:
+     * omit optional metadata fields so fioren-wifictl preserves /etc/fioren-wifictl.conf. */
+    if (g_wf.f_saved_id >= 0 && !g_wf.f_psk[0] && !g_wf.f_pass[0] && !g_wf.f_ident[0]) {
+        snprintf(kv, sizeof(kv), "ssid=%s\nid=%d\nsec=%s\n",
+                 g_wf.f_ssid, g_wf.f_saved_id, sec);
+    } else {
+        if (!strcasecmp(sec, "eap") && !g_wf.f_domain[0] &&
+            strcasecmp(g_wf.f_ssid, "eduroam") == 0) {
+            char *at = strchr(g_wf.f_ident, '@');
+            if (at && at[1]) snprintf(g_wf.f_domain, sizeof(g_wf.f_domain), "%.127s", at + 1);
+        }
 
-    snprintf(kv, sizeof(kv),
-             "ssid=%s\nid=%d\nsec=%s\npsk=%s\nhidden=%d\nautoconnect=%d\n"
-             "eap=%s\nphase2=%s\nidentity=%s\npassword=%s\nanon_id=%s\n"
-             "domain_match=%s\nca_mode=%s\nca_path=%s\nuse_nthash=1\n"
-             "mac_mode=%s\nband_pref=%s\nip_mode=%s\nip4=%s\ngw=%s\ndns=%s\n",
-             g_wf.f_ssid, g_wf.f_saved_id, sec, g_wf.f_psk,
-             g_wf.f_hidden ? 1 : 0, g_wf.f_autoconnect ? 1 : 0,
-             g_wf.f_eap[0] ? g_wf.f_eap : "PEAP",
-             g_wf.f_phase2[0] ? g_wf.f_phase2 : "MSCHAPV2",
-             g_wf.f_ident, g_wf.f_pass, g_wf.f_anon, g_wf.f_domain,
-             g_wf.f_ca_mode[0] ? g_wf.f_ca_mode : "system", g_wf.f_ca_path,
-             g_wf.f_mac[0] ? g_wf.f_mac : "rand",
-             g_wf.f_band[0] ? g_wf.f_band : "auto",
-             g_wf.f_ip_mode[0] ? g_wf.f_ip_mode : "dhcp",
-             g_wf.f_ip4, g_wf.f_gw, g_wf.f_dns);
+        snprintf(kv, sizeof(kv),
+                 "ssid=%s\nid=%d\nsec=%s\npsk=%s\nhidden=%d\nautoconnect=%d\n"
+                 "eap=%s\nphase2=%s\nidentity=%s\npassword=%s\nanon_id=%s\n"
+                 "domain_match=%s\nca_mode=%s\nca_path=%s\nuse_nthash=1\n"
+                 "mac_mode=%s\nband_pref=%s\nip_mode=%s\nip4=%s\ngw=%s\ndns=%s\n",
+                 g_wf.f_ssid, g_wf.f_saved_id, sec, g_wf.f_psk,
+                 g_wf.f_hidden ? 1 : 0, g_wf.f_autoconnect ? 1 : 0,
+                 g_wf.f_eap[0] ? g_wf.f_eap : "PEAP",
+                 g_wf.f_phase2[0] ? g_wf.f_phase2 : "MSCHAPV2",
+                 g_wf.f_ident, g_wf.f_pass, g_wf.f_anon, g_wf.f_domain,
+                 g_wf.f_ca_mode[0] ? g_wf.f_ca_mode : "system", g_wf.f_ca_path,
+                 g_wf.f_mac[0] ? g_wf.f_mac : "rand",
+                 g_wf.f_band[0] ? g_wf.f_band : "auto",
+                 g_wf.f_ip_mode[0] ? g_wf.f_ip_mode : "dhcp",
+                 g_wf.f_ip4, g_wf.f_gw, g_wf.f_dns);
+    }
     g_wf.connecting = true;
+    g_wf.probe_fail_count = 0;
+    g_wf.next_probe_ts = 0.0;
     snprintf(g_wf.target_ssid, sizeof(g_wf.target_ssid), "%.64s", g_wf.f_ssid);
     snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Connecting...");
     wf_spawn(1, 3, "connect", NULL, kv);
@@ -1028,11 +1340,7 @@ static void wf_activate_net(int idx) {
     }
 
     if (n->saved_id >= 0) {
-        memset(g_wf.f_psk, 0, sizeof(g_wf.f_psk));
-        memset(g_wf.f_pass, 0, sizeof(g_wf.f_pass));
-        snprintf(g_wf.f_ssid, sizeof(g_wf.f_ssid), "%s", n->ssid);
-        snprintf(g_wf.f_sec, sizeof(g_wf.f_sec), "%s", n->sec);
-        g_wf.f_saved_id = n->saved_id;
+        wf_prepare_saved_connect(n->ssid, n->sec, n->saved_id);
         wf_submit_connect();
         return;
     }
@@ -1071,7 +1379,32 @@ static void wf_activate_net(int idx) {
     g_dirty = true;
 }
 
+static void wf_detect_rfkill_local(void) {
+    DIR *d = opendir("/sys/class/rfkill");
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char tp[256], tv[32];
+        snprintf(tp, sizeof(tp), "/sys/class/rfkill/%.64s/type", de->d_name);
+        if (!read_small_file(tp, tv, sizeof(tv)) || strcmp(tv, "wlan") != 0)
+            continue;
+        char hp[256], sp[256], hv[16] = "", sv[16] = "";
+        snprintf(hp, sizeof(hp), "/sys/class/rfkill/%.64s/hard", de->d_name);
+        snprintf(sp, sizeof(sp), "/sys/class/rfkill/%.64s/soft", de->d_name);
+        if (read_small_file(hp, hv, sizeof(hv)) && atoi(hv) != 0)
+            snprintf(g_wf.rfkill, sizeof(g_wf.rfkill), "hard");
+        else if (read_small_file(sp, sv, sizeof(sv)) && atoi(sv) != 0)
+            snprintf(g_wf.rfkill, sizeof(g_wf.rfkill), "soft");
+        else
+            snprintf(g_wf.rfkill, sizeof(g_wf.rfkill), "unblocked");
+        break;
+    }
+    closedir(d);
+}
+
 static void wf_toggle_radio(void) {
+    if (!g_wf.rfkill[0]) wf_detect_rfkill_local();
     bool is_off = (!strcmp(g_wf.rfkill, "soft"));
     if (!strcmp(g_wf.rfkill, "hard")) {
         snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Hardware Wi-Fi switch is off");
@@ -1214,6 +1547,8 @@ static void wf_handle_keysym(xkb_keysym_t sym, const char *utf8) {
         } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
             wf_activate_net(g_wf.sel);
         } else if (sym == XKB_KEY_r || sym == XKB_KEY_R) {
+            g_wf.probe_fail_count = 0;
+            g_wf.next_probe_ts = 0.0;
             if (wf_portal_needed()) wf_spawn(1, 4, "probe", NULL, NULL);
             else { g_wf.scanning = true; wf_spawn(1, 5, "scan", NULL, NULL); wf_refresh_all(); }
             g_dirty = true;
@@ -1250,10 +1585,7 @@ static void wf_handle_keysym(xkb_keysym_t sym, const char *utf8) {
         } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
             if (g_wf.saved_sel < g_wf.nsaved) {
                 WfSaved *s = &g_wf.saved[g_wf.saved_sel];
-                snprintf(g_wf.f_ssid, sizeof(g_wf.f_ssid), "%s", s->ssid);
-                snprintf(g_wf.f_sec, sizeof(g_wf.f_sec), "%s", s->sec);
-                g_wf.f_saved_id = s->id;
-                g_wf.f_psk[0] = 0; g_wf.f_pass[0] = 0;
+                wf_prepare_saved_connect(s->ssid, s->sec, s->id);
                 wf_submit_connect();
             }
         } else if (sym == XKB_KEY_f || sym == XKB_KEY_F || sym == XKB_KEY_Delete) {
@@ -1269,9 +1601,34 @@ static void wf_handle_keysym(xkb_keysym_t sym, const char *utf8) {
     }
 
     if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
-        int nf = (g_wf.view == WF_VIEW_ENTERPRISE) ? (g_wf.adv_open ? 5 : 2)
-               : (g_wf.view == WF_VIEW_HIDDEN) ? (!strcasecmp(g_wf.f_sec, "802.1X") ? 3 : 2)
-               : (g_wf.view == WF_VIEW_DETAILS) ? 4 : 1;
+        if (g_wf.view == WF_VIEW_DETAILS) {
+            /* Cycle only across currently rendered text inputs (avoid dead focus slots). */
+            int slots[4], ns = 0;
+            if (!strcmp(g_wf.last_err, "wrong_key")) slots[ns++] = 99;
+            if (!strcmp(g_wf.f_ip_mode, "static")) {
+                slots[ns++] = 1;
+                slots[ns++] = 2;
+            }
+            slots[ns++] = 3;
+            int cur_val = g_wf.err_focus ? 99 : g_wf.focus_field;
+            int pos = -1;
+            for (int i = 0; i < ns; i++) {
+                if (slots[i] == cur_val) { pos = i; break; }
+            }
+            int next_pos = (pos < 0) ? 0 : ((pos + (shift ? ns - 1 : 1)) % ns);
+            if (slots[next_pos] == 99) {
+                g_wf.err_focus = true;
+            } else {
+                g_wf.err_focus = false;
+                g_wf.focus_field = slots[next_pos];
+            }
+            g_dirty = true;
+            return;
+        }
+        int nf = (g_wf.view == WF_VIEW_ENTERPRISE) ? (g_wf.adv_open ? 4 : 2)
+               : (g_wf.view == WF_VIEW_HIDDEN)
+                 ? (!strcasecmp(g_wf.f_sec, "802.1X") ? 3 : (!strcasecmp(g_wf.f_sec, "Open") ? 1 : 2))
+               : 1;
         g_wf.err_focus = false;
         g_wf.focus_field = (g_wf.focus_field + (shift ? nf - 1 : 1)) % nf;
         g_dirty = true;
@@ -1283,10 +1640,9 @@ static void wf_handle_keysym(xkb_keysym_t sym, const char *utf8) {
             wf_submit_connect();
         else if (g_wf.view == WF_VIEW_DETAILS) {
             if (g_wf.err_focus && !strcmp(g_wf.last_err, "wrong_key")) {
-                snprintf(g_wf.f_ssid, sizeof(g_wf.f_ssid), "%s", g_wf.err_ssid);
+                wf_prepare_saved_connect(g_wf.err_ssid, g_wf.f_sec[0] ? g_wf.f_sec : "WPA2", -1);
                 snprintf(g_wf.f_psk, sizeof(g_wf.f_psk), "%s", g_wf.err_pw);
-                snprintf(g_wf.f_sec, sizeof(g_wf.f_sec), "WPA2");
-                g_wf.f_saved_id = -1;
+                g_wf.f_autoconnect = true;
                 wf_submit_connect();
             } else {
                 wf_save_details();
@@ -1829,6 +2185,11 @@ static void wf_draw_details_view(cairo_t *cr, double lx, double lw, double rx, d
                            : !strcmp(g_wf.last_err, "eap_fail") ? "Auth failed"
                            : !strcmp(g_wf.last_err, "assoc_reject") ? "Rejected by AP"
                            : !strcmp(g_wf.last_err, "not_found") ? "Not in range"
+                           : !strcmp(g_wf.last_err, "dhcp_timeout") ? "DHCP timeout"
+                           : !strcmp(g_wf.last_err, "timeout") ? "Timed out"
+                           : !strcmp(g_wf.last_err, "wpa_err") ? "Wi-Fi daemon error"
+                           : !strcmp(g_wf.last_err, "select_failed") ? "Select failed"
+                           : !strcmp(g_wf.last_err, "connect_err") ? "Connection failed"
                            : "No internet";
         draw_ln_text_l(cr, g_wf.err_ssid[0] ? g_wf.err_ssid : g_wf.ssid,
                        g_cfg.font_main, PANGO_WEIGHT_BOLD, PANGO_STYLE_NORMAL,
@@ -2038,6 +2399,8 @@ static bool wf_handle_click(HitBox *h) {
             }
             return true;
         case HIT_WF_REFRESH:
+            g_wf.probe_fail_count = 0;
+            g_wf.next_probe_ts = 0.0;
             g_wf.scanning = true;
             wf_spawn(1, 5, "scan", NULL, NULL);
             wf_refresh_all();
@@ -2058,9 +2421,7 @@ static bool wf_handle_click(HitBox *h) {
                     wf_load_details_for(s->ssid);
                     wf_set_view(WF_VIEW_DETAILS, 1);
                 } else {
-                    snprintf(g_wf.f_ssid, sizeof(g_wf.f_ssid), "%s", s->ssid);
-                    snprintf(g_wf.f_sec, sizeof(g_wf.f_sec), "%s", s->sec);
-                    g_wf.f_saved_id = s->id;
+                    wf_prepare_saved_connect(s->ssid, s->sec, s->id);
                     wf_submit_connect();
                 }
             }
@@ -2069,6 +2430,8 @@ static bool wf_handle_click(HitBox *h) {
             wf_open_portal_browser();
             return true;
         case HIT_WF_PORTAL_CHECK:
+            g_wf.probe_fail_count = 0;
+            g_wf.next_probe_ts = 0.0;
             wf_spawn(1, 4, "probe", NULL, NULL);
             return true;
         case HIT_WF_FIELD:
@@ -2113,10 +2476,9 @@ static bool wf_handle_click(HitBox *h) {
             return true;
         case HIT_WF_ERR_ACT:
             if (h->arg == 0) {
-                snprintf(g_wf.f_ssid, sizeof(g_wf.f_ssid), "%s", g_wf.err_ssid);
+                wf_prepare_saved_connect(g_wf.err_ssid, g_wf.f_sec[0] ? g_wf.f_sec : "WPA2", -1);
                 snprintf(g_wf.f_psk, sizeof(g_wf.f_psk), "%s", g_wf.err_pw);
-                snprintf(g_wf.f_sec, sizeof(g_wf.f_sec), "WPA2");
-                g_wf.f_saved_id = -1;
+                g_wf.f_autoconnect = true;
                 wf_submit_connect();
             } else if (h->arg == 1) {
                 char kv[320];

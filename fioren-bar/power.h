@@ -44,12 +44,18 @@ static void pwr_exec(int idx) {
         break;
     case 2:
         spawn_cmd(
-            "if command -v fioren-lock >/dev/null 2>&1 && ! pgrep -x fioren-lock >/dev/null 2>&1; then "
-            "setsid fioren-lock </dev/null >/dev/null 2>&1 & sleep 0.5; fi; "
+            "if command -v fioren-lock >/dev/null 2>&1; then "
+            "if ! pgrep -x fioren-lock >/dev/null 2>&1; then "
+            "setsid fioren-lock </dev/null >/dev/null 2>&1 & "
+            "i=0; while [ \"$i\" -lt 15 ]; do pgrep -x fioren-lock >/dev/null 2>&1 && break; sleep 0.05; i=$((i+1)); done; "
+            "sleep 0.25; "
+            "fi; "
+            "pkill -USR1 -x fioren-lock 2>/dev/null || true; "
+            "fi; "
             "if command -v doas >/dev/null 2>&1 && doas -n /usr/local/sbin/fioren-suspend 2>/dev/null; then :; "
             "elif [ -w /sys/power/state ]; then "
             "chg=\"$(head -n 1 /etc/fioren-charge-limit 2>/dev/null | tr -d ' \\r\\n' || true)\"; "
-            "case \"$chg\" in [0-9]|[1-9][0-9]|100) ;; *) chg=80 ;; esac; "
+            "case \"$chg\" in [2-9][0-9]|100) ;; *) chg=80 ;; esac; "
             "for th in /sys/class/power_supply/*/charge_control_end_threshold; do [ -w \"$th\" ] && printf '%s\\n' \"$chg\" > \"$th\" 2>/dev/null || true; done; "
             "kl=''; kv=''; "
             "for f in /sys/class/leds/*kbd_backlight/brightness; do [ -r \"$f\" ] && kl=\"$f\" && kv=\"$(cat \"$f\" 2>/dev/null)\" && break; done; "
@@ -57,9 +63,10 @@ static void pwr_exec(int idx) {
             "sleep 2.0; "
             "for th in /sys/class/power_supply/*/charge_control_end_threshold; do [ -w \"$th\" ] && printf '%s\\n' \"$chg\" > \"$th\" 2>/dev/null || true; done; "
             "if [ -n \"$kl\" ] && [ -n \"$kv\" ] && [ -w \"$kl\" ]; then "
-            "if [ \"$kv\" != \"0\" ]; then printf '0\\n' > \"$kl\" 2>/dev/null || true; sleep 0.4; fi; "
+            "if [ \"$kv\" != \"0\" ]; then printf '0\\n' > \"$kl\" 2>/dev/null || true; sleep 0.5; fi; "
             "printf '%s\\n' \"$kv\" > \"$kl\" 2>/dev/null || true; "
             "elif [ -x /usr/local/bin/fioren-hwctl ]; then /usr/local/bin/fioren-hwctl -q kbd restore || true; fi; "
+            "pkill -HUP -x fioren-numpad 2>/dev/null || true; "
             "else exec underterm -e su -c 'sync && echo mem > /sys/power/state'; fi"
         );
         break;

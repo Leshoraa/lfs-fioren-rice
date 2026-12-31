@@ -1,11 +1,16 @@
 /*
- * fioren-portal — Ultra-lightweight on-demand XDG Desktop Portal FileChooser.
- * D-Bus activated for org.freedesktop.portal.Desktop, delegates dialogs to
- * fioren-fm picker mode, and auto-exits after 60s idle (0 RAM when unused).
+ * fioren-portal — Ultra-lightweight on-demand XDG Desktop Portal
+ * (FileChooser + OpenURI).
+ * D-Bus activated for org.freedesktop.portal.Desktop, delegates file dialogs
+ * to fioren-fm picker mode, opens HTTP/HTTPS URLs and custom OAuth schemes
+ * cleanly under Wayland, and auto-exits after 60s idle (0 RAM when unused).
  */
 #define _GNU_SOURCE
 #include <gio/gio.h>
+#include <gio/gunixfdlist.h>
+#include <glib-unix.h>
 #include <glib.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -17,6 +22,7 @@
 #define PORTAL_BUS_NAME   "org.freedesktop.portal.Desktop"
 #define PORTAL_OBJ_PATH   "/org/freedesktop/portal/desktop"
 #define PORTAL_FC_IFACE   "org.freedesktop.portal.FileChooser"
+#define PORTAL_URI_IFACE  "org.freedesktop.portal.OpenURI"
 #define PORTAL_REQ_IFACE  "org.freedesktop.portal.Request"
 #define IDLE_EXIT_SEC     60
 
@@ -43,6 +49,32 @@ static const char *PORTAL_XML =
     "    </method>"
     "    <property type='u' name='version' access='read'/>"
     "  </interface>"
+    "  <interface name='org.freedesktop.portal.OpenURI'>"
+    "    <method name='OpenURI'>"
+    "      <arg type='s' name='parent_window' direction='in'/>"
+    "      <arg type='s' name='uri' direction='in'/>"
+    "      <arg type='a{sv}' name='options' direction='in'/>"
+    "      <arg type='o' name='handle' direction='out'/>"
+    "    </method>"
+    "    <method name='OpenFile'>"
+    "      <arg type='s' name='parent_window' direction='in'/>"
+    "      <arg type='h' name='fd' direction='in'/>"
+    "      <arg type='a{sv}' name='options' direction='in'/>"
+    "      <arg type='o' name='handle' direction='out'/>"
+    "    </method>"
+    "    <method name='OpenDirectory'>"
+    "      <arg type='s' name='parent_window' direction='in'/>"
+    "      <arg type='h' name='fd' direction='in'/>"
+    "      <arg type='a{sv}' name='options' direction='in'/>"
+    "      <arg type='o' name='handle' direction='out'/>"
+    "    </method>"
+    "    <method name='SchemeSupported'>"
+    "      <arg type='s' name='scheme' direction='in'/>"
+    "      <arg type='a{sv}' name='options' direction='in'/>"
+    "      <arg type='b' name='supported' direction='out'/>"
+    "    </method>"
+    "    <property type='u' name='version' access='read'/>"
+    "  </interface>"
     "</node>";
 
 static const char *REQ_XML =
@@ -61,6 +93,9 @@ typedef struct {
     char *sender;
     char *out_file;
     guint reg_id;
+    guint watch_id;
+    guint idle_id;
+    guint32 idle_code;
     GPid pid;
     bool finished;
     bool closed;
@@ -70,11 +105,15 @@ static GMainLoop *g_loop = NULL;
 static GDBusConnection *g_conn = NULL;
 static GDBusNodeInfo *g_portal_node = NULL;
 static GDBusNodeInfo *g_req_node = NULL;
-static guint g_portal_reg = 0;
+static guint g_fc_reg = 0;
+static guint g_uri_reg = 0;
 static guint g_owner_id = 0;
 static guint g_active_reqs = 0;
 static guint g_idle_timer = 0;
+static guint g_sig_int = 0;
+static guint g_sig_term = 0;
 static guint64 g_seq = 1;
+static GList *g_reqs = NULL;
 
 static gboolean on_idle_exit(gpointer data) {
     (void)data;
@@ -110,6 +149,17 @@ static char *sanitize_token(const char *s) {
     }
     if (gs->len == 0) g_string_append(gs, "req");
     return g_string_free(gs, FALSE);
+}
+
+/* Strip any directory traversal from caller-provided save file names. */
+static char *sanitize_save_name(const char *raw) {
+    if (!raw || !raw[0]) return NULL;
+    char *base = g_path_get_basename(raw);
+    if (!base || !base[0] || !strcmp(base, ".") || !strcmp(base, "..") || !strcmp(base, "/")) {
+        g_free(base);
+        return NULL;
+    }
+    return base;
 }
 
 static char *make_handle_path(const char *sender, GVariant *opts) {
@@ -149,10 +199,24 @@ static char *variant_bytestring_dup(GVariant *opts, const char *key) {
 
 static void req_free(PortalReq *r) {
     if (!r) return;
-    if (r->reg_id && g_conn) {
-        g_dbus_connection_unregister_object(g_conn, r->reg_id);
-        r->reg_id = 0;
+    g_reqs = g_list_remove(g_reqs, r);
+    if (r->idle_id) {
+        g_source_remove(r->idle_id);
+        r->idle_id = 0;
     }
+    if (r->watch_id) {
+        g_source_remove(r->watch_id);
+        r->watch_id = 0;
+    }
+    if (r->pid > 0) {
+        kill(r->pid, SIGTERM);
+        g_spawn_close_pid(r->pid);
+        r->pid = 0;
+    }
+    if (r->reg_id && g_conn && !g_dbus_connection_is_closed(g_conn)) {
+        g_dbus_connection_unregister_object(g_conn, r->reg_id);
+    }
+    r->reg_id = 0;
     if (r->out_file) {
         unlink(r->out_file);
         g_free(r->out_file);
@@ -163,7 +227,7 @@ static void req_free(PortalReq *r) {
 }
 
 static void emit_response(PortalReq *r, guint32 code, char **uris, gsize nuris) {
-    if (!g_conn || r->closed) return;
+    if (!g_conn || g_dbus_connection_is_closed(g_conn) || r->closed) return;
     GVariantBuilder res;
     g_variant_builder_init(&res, G_VARIANT_TYPE_VARDICT);
     if (code == 0 && uris && nuris > 0) {
@@ -188,9 +252,15 @@ static void emit_response(PortalReq *r, guint32 code, char **uris, gsize nuris) 
 static void on_req_method(GDBusConnection *conn, const char *sender, const char *path,
                           const char *iface, const char *method, GVariant *params,
                           GDBusMethodInvocation *inv, gpointer user_data) {
-    (void)conn; (void)sender; (void)path; (void)iface; (void)params;
+    (void)conn; (void)path; (void)iface; (void)params;
     PortalReq *r = user_data;
     if (!strcmp(method, "Close")) {
+        /* Only the bus client that opened this request may close/cancel it. */
+        if (!sender || !r->sender || strcmp(sender, r->sender) != 0) {
+            g_dbus_method_invocation_return_error(
+                inv, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED, "Not request owner");
+            return;
+        }
         r->closed = true;
         if (!r->finished && r->pid > 0)
             kill(r->pid, SIGTERM);
@@ -206,6 +276,7 @@ static const GDBusInterfaceVTable g_req_vtable = {
 
 static void on_child_exit(GPid pid, gint status, gpointer user_data) {
     PortalReq *r = user_data;
+    r->watch_id = 0;
     g_spawn_close_pid(pid);
     r->pid = 0;
     r->finished = true;
@@ -235,13 +306,384 @@ static void on_child_exit(GPid pid, gint status, gpointer user_data) {
     schedule_idle_exit();
 }
 
-static char *find_fioren_fm(void) {
-    const char *cands[] = { "/usr/bin/fioren-fm", "/usr/local/bin/fioren-fm", NULL };
-    for (int i = 0; cands[i]; i++) {
-        if (access(cands[i], X_OK) == 0) return g_strdup(cands[i]);
+static gboolean emit_deferred_response_idle(gpointer user_data) {
+    PortalReq *r = user_data;
+    r->idle_id = 0;
+    r->finished = true;
+    emit_response(r, r->idle_code, NULL, 0);
+    req_free(r);
+    if (g_active_reqs > 0) g_active_reqs--;
+    schedule_idle_exit();
+    return G_SOURCE_REMOVE;
+}
+
+static char *find_binary_with_fallbacks(const char *name, const char *const *extra) {
+    if (extra) {
+        for (int i = 0; extra[i]; i++) {
+            if (access(extra[i], X_OK) == 0) return g_strdup(extra[i]);
+        }
     }
-    char *p = g_find_program_in_path("fioren-fm");
+    const char *home = g_get_home_dir();
+    if (home && home[0]) {
+        char *local = g_build_filename(home, ".local", "bin", name, NULL);
+        if (access(local, X_OK) == 0) return local;
+        g_free(local);
+    }
+    char *p = g_find_program_in_path(name);
+    if (p) return p;
+    if (home && home[0]) {
+        char *nixp = g_build_filename(home, ".nix-profile", "bin", name, NULL);
+        if (access(nixp, X_OK) == 0) return nixp;
+        g_free(nixp);
+    }
+    return NULL;
+}
+
+static char *find_fioren_fm(void) {
+    static const char *const cands[] = { "/usr/bin/fioren-fm", "/usr/local/bin/fioren-fm", NULL };
+    char *p = find_binary_with_fallbacks("fioren-fm", cands);
     return p ? p : g_strdup("fioren-fm");
+}
+
+static char *find_fioren_view(void) {
+    static const char *const cands[] = { "/usr/bin/fioren-view", "/usr/local/bin/fioren-view", NULL };
+    return find_binary_with_fallbacks("fioren-view", cands);
+}
+
+static char *find_xdg_open(void) {
+    static const char *const cands[] = { "/usr/local/bin/xdg-open", "/usr/bin/xdg-open", NULL };
+    return find_binary_with_fallbacks("xdg-open", cands);
+}
+
+static void detach_child_setup(gpointer user_data) {
+    (void)user_data;
+    setsid();
+}
+
+static bool spawn_detached_argv(char **argv) {
+    if (!argv || !argv[0]) return false;
+    GError *err = NULL;
+    gboolean ok = g_spawn_async(
+        NULL, argv, NULL,
+        G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+        detach_child_setup, NULL, NULL, &err);
+    g_clear_error(&err);
+    return ok == TRUE;
+}
+
+/* Resolve a Wayland-ready browser, prioritizing ~/.local/bin/firefox over raw Nix binaries. */
+static char *find_wayland_browser(void) {
+    const char *home = g_get_home_dir();
+    const char *env_b = g_getenv("BROWSER");
+    if (env_b && env_b[0]) {
+        char **parts = g_strsplit(env_b, ":", -1);
+        for (int i = 0; parts && parts[i]; i++) {
+            const char *cand = parts[i];
+            if (!cand[0] || !strcmp(cand, "xdg-open")) continue;
+            if (cand[0] == '/') {
+                if (access(cand, X_OK) == 0) {
+                    char *res = g_strdup(cand);
+                    g_strfreev(parts);
+                    return res;
+                }
+                continue;
+            }
+            char *found = find_binary_with_fallbacks(cand, NULL);
+            if (found) {
+                g_strfreev(parts);
+                return found;
+            }
+        }
+        g_strfreev(parts);
+    }
+    if (home && home[0]) {
+        char *ff_wrap = g_build_filename(home, ".local", "bin", "firefox", NULL);
+        if (access(ff_wrap, X_OK) == 0) return ff_wrap;
+        g_free(ff_wrap);
+    }
+    static const char *const browsers[] = {
+        "firefox", "chromium", "google-chrome", "brave", "librewolf", NULL
+    };
+    for (int i = 0; browsers[i]; i++) {
+        char *found = find_binary_with_fallbacks(browsers[i], NULL);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+static bool has_media_ext(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot || !dot[1]) return false;
+    static const char *const exts[] = {
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "svg", "ico",
+        "mp4", "mkv", "webm", "mov", "avi", "m4v", NULL
+    };
+    for (int i = 0; exts[i]; i++) {
+        if (g_ascii_strcasecmp(dot + 1, exts[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool has_html_ext(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot || !dot[1]) return false;
+    return g_ascii_strcasecmp(dot + 1, "html") == 0 ||
+           g_ascii_strcasecmp(dot + 1, "htm") == 0 ||
+           g_ascii_strcasecmp(dot + 1, "xhtml") == 0;
+}
+
+/* Scan all desktop entries for x-scheme-handler/<scheme> so custom OAuth callbacks
+ * work even on minimal LFS systems without update-desktop-database / mimeinfo.cache. */
+static GAppInfo *find_app_for_scheme(const char *scheme) {
+    if (!scheme || !scheme[0]) return NULL;
+    GAppInfo *def = g_app_info_get_default_for_uri_scheme(scheme);
+    if (def) return def;
+
+    char *mime = g_strdup_printf("x-scheme-handler/%s", scheme);
+    GList *all = g_app_info_get_all();
+    GAppInfo *match = NULL;
+    for (GList *l = all; l && !match; l = l->next) {
+        GAppInfo *app = G_APP_INFO(l->data);
+        const char *const *types = g_app_info_get_supported_types(app);
+        for (int i = 0; types && types[i]; i++) {
+            if (g_ascii_strcasecmp(types[i], mime) == 0) {
+                match = g_object_ref(app);
+                break;
+            }
+        }
+    }
+    g_list_free_full(all, g_object_unref);
+    g_free(mime);
+    return match;
+}
+
+static bool open_local_path(const char *path, bool force_dir) {
+    if (!path || path[0] != '/') return false;
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+
+    if (force_dir) {
+        char *dir = S_ISDIR(st.st_mode) ? g_strdup(path) : g_path_get_dirname(path);
+        char *fm = find_fioren_fm();
+        char *argv[] = { fm, dir, NULL };
+        bool ok = spawn_detached_argv(argv);
+        g_free(fm);
+        g_free(dir);
+        return ok;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        char *fm = find_fioren_fm();
+        char *argv[] = { fm, (char *)path, NULL };
+        bool ok = spawn_detached_argv(argv);
+        g_free(fm);
+        return ok;
+    }
+    if (has_media_ext(path)) {
+        char *viewer = find_fioren_view();
+        if (viewer) {
+            char *argv[] = { viewer, (char *)path, NULL };
+            bool ok = spawn_detached_argv(argv);
+            g_free(viewer);
+            if (ok) return true;
+        }
+    }
+    if (has_html_ext(path)) {
+        char *browser = find_wayland_browser();
+        if (browser) {
+            char *uri = g_filename_to_uri(path, NULL, NULL);
+            char *argv[] = { browser, uri ? uri : (char *)path, NULL };
+            bool ok = spawn_detached_argv(argv);
+            g_free(uri);
+            g_free(browser);
+            if (ok) return true;
+        }
+    }
+    char *uri = g_filename_to_uri(path, NULL, NULL);
+    if (uri) {
+        GError *err = NULL;
+        gboolean ok = g_app_info_launch_default_for_uri(uri, NULL, &err);
+        g_clear_error(&err);
+        g_free(uri);
+        if (ok) return true;
+    }
+    char *xo = find_xdg_open();
+    if (xo) {
+        char *argv[] = { xo, (char *)path, NULL };
+        bool ok = spawn_detached_argv(argv);
+        g_free(xo);
+        return ok;
+    }
+    return false;
+}
+
+static bool extract_valid_scheme(const char *uri, char *scheme_out, size_t cap) {
+    if (!uri || !uri[0]) return false;
+    size_t len = strlen(uri);
+    if (len == 0 || len > 8192) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)uri[i];
+        if (c < 0x20 || c == 0x7f) return false;
+    }
+    const char *colon = strchr(uri, ':');
+    if (!colon || colon == uri) return false;
+    size_t slen = (size_t)(colon - uri);
+    if (slen >= cap || !g_ascii_isalpha(uri[0])) return false;
+    for (size_t i = 0; i < slen; i++) {
+        char c = uri[i];
+        if (!(g_ascii_isalnum(c) || c == '+' || c == '-' || c == '.'))
+            return false;
+        scheme_out[i] = g_ascii_tolower(c);
+    }
+    scheme_out[slen] = 0;
+    return true;
+}
+
+static bool open_uri_target(const char *uri) {
+    char scheme[64];
+    if (!extract_valid_scheme(uri, scheme, sizeof(scheme)))
+        return false;
+
+    if (!strcmp(scheme, "http") || !strcmp(scheme, "https")) {
+        char *browser = find_wayland_browser();
+        if (browser) {
+            char *argv[] = { browser, (char *)uri, NULL };
+            bool ok = spawn_detached_argv(argv);
+            g_free(browser);
+            if (ok) return true;
+        }
+        char *xo = find_xdg_open();
+        if (xo) {
+            char *argv[] = { xo, (char *)uri, NULL };
+            bool ok = spawn_detached_argv(argv);
+            g_free(xo);
+            return ok;
+        }
+        return false;
+    }
+
+    if (!strcmp(scheme, "file")) {
+        char *path = g_filename_from_uri(uri, NULL, NULL);
+        if (!path) return false;
+        bool ok = open_local_path(path, false);
+        g_free(path);
+        return ok;
+    }
+
+    GAppInfo *app = find_app_for_scheme(scheme);
+    if (app) {
+        GList uris = { .data = (gpointer)uri, .next = NULL, .prev = NULL };
+        GError *err = NULL;
+        gboolean ok = g_app_info_launch_uris(app, &uris, NULL, &err);
+        g_clear_error(&err);
+        g_object_unref(app);
+        if (ok) return true;
+    }
+
+    char *xo = find_xdg_open();
+    if (xo) {
+        char *argv[] = { xo, (char *)uri, NULL };
+        bool ok = spawn_detached_argv(argv);
+        g_free(xo);
+        return ok;
+    }
+    return false;
+}
+
+static bool finish_uri_request(GDBusConnection *conn, const char *sender,
+                               GVariant *opts, GDBusMethodInvocation *inv,
+                               bool launched) {
+    PortalReq *r = g_new0(PortalReq, 1);
+    r->handle_path = make_handle_path(sender, opts);
+    r->sender = g_strdup(sender);
+    r->idle_code = launched ? 0 : 2;
+
+    GError *err = NULL;
+    r->reg_id = g_dbus_connection_register_object(
+        conn, r->handle_path, g_req_node->interfaces[0], &g_req_vtable, r, NULL, &err);
+    if (err || r->reg_id == 0) {
+        g_clear_error(&err);
+        req_free(r);
+        g_dbus_method_invocation_return_error(inv, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "register handle failed");
+        return false;
+    }
+
+    g_reqs = g_list_prepend(g_reqs, r);
+    cancel_idle_exit();
+    g_active_reqs++;
+    g_dbus_method_invocation_return_value(inv, g_variant_new("(o)", r->handle_path));
+    r->idle_id = g_idle_add(emit_deferred_response_idle, r);
+    return true;
+}
+
+static void on_open_uri_method(GDBusConnection *conn, const char *sender, const char *path,
+                               const char *iface, const char *method, GVariant *params,
+                               GDBusMethodInvocation *inv, gpointer user_data) {
+    (void)path; (void)iface; (void)user_data;
+
+    if (!strcmp(method, "SchemeSupported")) {
+        const char *scheme_raw = NULL;
+        GVariant *opts = NULL;
+        g_variant_get(params, "(&s@a{sv})", &scheme_raw, &opts);
+        if (opts) g_variant_unref(opts);
+
+        gboolean supported = FALSE;
+        if (scheme_raw && scheme_raw[0]) {
+            char *lc = g_ascii_strdown(scheme_raw, -1);
+            if (!strcmp(lc, "http") || !strcmp(lc, "https") || !strcmp(lc, "file")) {
+                supported = TRUE;
+            } else {
+                GAppInfo *app = find_app_for_scheme(lc);
+                if (app) {
+                    supported = TRUE;
+                    g_object_unref(app);
+                }
+            }
+            g_free(lc);
+        }
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(b)", supported));
+        return;
+    }
+
+    if (!strcmp(method, "OpenURI")) {
+        const char *parent = NULL, *uri = NULL;
+        GVariant *opts = NULL;
+        g_variant_get(params, "(&s&s@a{sv})", &parent, &uri, &opts);
+        (void)parent;
+        bool ok = open_uri_target(uri);
+        finish_uri_request(conn, sender, opts, inv, ok);
+        if (opts) g_variant_unref(opts);
+        return;
+    }
+
+    if (!strcmp(method, "OpenFile") || !strcmp(method, "OpenDirectory")) {
+        const char *parent = NULL;
+        gint32 fd_idx = -1;
+        GVariant *opts = NULL;
+        g_variant_get(params, "(&sh@a{sv})", &parent, &fd_idx, &opts);
+        (void)parent;
+
+        bool ok = false;
+        GDBusMessage *msg = g_dbus_method_invocation_get_message(inv);
+        GUnixFDList *fd_list = msg ? g_dbus_message_get_unix_fd_list(msg) : NULL;
+        if (fd_list && fd_idx >= 0) {
+            int fd = g_unix_fd_list_get(fd_list, fd_idx, NULL);
+            if (fd >= 0) {
+                char proc_link[64], target[PATH_MAX];
+                snprintf(proc_link, sizeof(proc_link), "/proc/self/fd/%d", fd);
+                ssize_t n = readlink(proc_link, target, sizeof(target) - 1);
+                close(fd);
+                if (n > 0) {
+                    target[n] = 0;
+                    ok = open_local_path(target, !strcmp(method, "OpenDirectory"));
+                }
+            }
+        }
+        finish_uri_request(conn, sender, opts, inv, ok);
+        if (opts) g_variant_unref(opts);
+        return;
+    }
+
+    g_dbus_method_invocation_return_error(inv, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD, "Unknown method");
 }
 
 static void on_portal_method(GDBusConnection *conn, const char *sender, const char *path,
@@ -270,7 +712,7 @@ static void on_portal_method(GDBusConnection *conn, const char *sender, const ch
         if (opts) {
             GVariant *vn = g_variant_lookup_value(opts, "current_name", G_VARIANT_TYPE_STRING);
             if (vn) {
-                save_name = g_strdup(g_variant_get_string(vn, NULL));
+                save_name = sanitize_save_name(g_variant_get_string(vn, NULL));
                 g_variant_unref(vn);
             }
         }
@@ -282,7 +724,7 @@ static void on_portal_method(GDBusConnection *conn, const char *sender, const ch
                 else g_free(dir);
             }
             if (!save_name) {
-                save_name = g_path_get_basename(cur_file);
+                save_name = sanitize_save_name(cur_file);
             }
             g_free(cur_file);
         }
@@ -294,18 +736,29 @@ static void on_portal_method(GDBusConnection *conn, const char *sender, const ch
     if (opts) g_variant_unref(opts);
 
     int tmp_fd = g_file_open_tmp("fioren-portal-XXXXXX", &r->out_file, NULL);
-    if (tmp_fd >= 0) close(tmp_fd);
+    if (tmp_fd < 0 || !r->out_file) {
+        g_free(start_dir);
+        g_free(save_name);
+        req_free(r);
+        g_dbus_method_invocation_return_error(
+            inv, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "failed to create picker temp file");
+        return;
+    }
+    close(tmp_fd);
 
     GError *err = NULL;
     r->reg_id = g_dbus_connection_register_object(
         conn, r->handle_path, g_req_node->interfaces[0], &g_req_vtable, r, NULL, &err);
-    if (err) {
+    if (err || r->reg_id == 0) {
         g_clear_error(&err);
+        g_free(start_dir);
+        g_free(save_name);
         req_free(r);
         g_dbus_method_invocation_return_error(inv, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "register handle failed");
         return;
     }
 
+    g_reqs = g_list_prepend(g_reqs, r);
     cancel_idle_exit();
     g_active_reqs++;
     g_dbus_method_invocation_return_value(inv, g_variant_new("(o)", r->handle_path));
@@ -329,10 +782,8 @@ static void on_portal_method(GDBusConnection *conn, const char *sender, const ch
         g_ptr_array_add(argv, g_strdup("--save-name"));
         g_ptr_array_add(argv, g_strdup(save_name));
     }
-    if (r->out_file) {
-        g_ptr_array_add(argv, g_strdup("--out"));
-        g_ptr_array_add(argv, g_strdup(r->out_file));
-    }
+    g_ptr_array_add(argv, g_strdup("--out"));
+    g_ptr_array_add(argv, g_strdup(r->out_file));
     g_ptr_array_add(argv, NULL);
     g_free(start_dir);
     g_free(save_name);
@@ -349,49 +800,99 @@ static void on_portal_method(GDBusConnection *conn, const char *sender, const ch
         return;
     }
     g_ptr_array_free(argv, TRUE);
-    g_child_watch_add(r->pid, on_child_exit, r);
+    r->watch_id = g_child_watch_add(r->pid, on_child_exit, r);
 }
 
 static GVariant *on_portal_get_prop(GDBusConnection *conn, const char *sender,
                                     const char *path, const char *iface,
                                     const char *prop, GError **err, gpointer user_data) {
-    (void)conn; (void)sender; (void)path; (void)iface; (void)err; (void)user_data;
-    if (!strcmp(prop, "version")) return g_variant_new_uint32(3);
+    (void)conn; (void)sender; (void)path; (void)err; (void)user_data;
+    if (!strcmp(prop, "version")) {
+        if (iface && !strcmp(iface, PORTAL_URI_IFACE))
+            return g_variant_new_uint32(4);
+        return g_variant_new_uint32(3);
+    }
     return NULL;
 }
 
-static const GDBusInterfaceVTable g_portal_vtable = {
+static const GDBusInterfaceVTable g_fc_vtable = {
     .method_call = on_portal_method,
+    .get_property = on_portal_get_prop,
+};
+
+static const GDBusInterfaceVTable g_uri_vtable = {
+    .method_call = on_open_uri_method,
     .get_property = on_portal_get_prop,
 };
 
 static void on_bus_acquired(GDBusConnection *conn, const char *name, gpointer user_data) {
     (void)name; (void)user_data;
-    g_conn = conn;
-    g_portal_reg = g_dbus_connection_register_object(
-        conn, PORTAL_OBJ_PATH, g_portal_node->interfaces[0], &g_portal_vtable, NULL, NULL, NULL);
+    g_clear_object(&g_conn);
+    g_conn = g_object_ref(conn);
+    g_fc_reg = g_dbus_connection_register_object(
+        conn, PORTAL_OBJ_PATH, g_portal_node->interfaces[0], &g_fc_vtable, NULL, NULL, NULL);
+    g_uri_reg = g_dbus_connection_register_object(
+        conn, PORTAL_OBJ_PATH, g_portal_node->interfaces[1], &g_uri_vtable, NULL, NULL, NULL);
 }
 
 static void on_name_lost(GDBusConnection *conn, const char *name, gpointer user_data) {
-    (void)conn; (void)name; (void)user_data;
+    (void)name; (void)user_data;
+    if (!conn) {
+        /* Bus disconnected; clear borrowed/owned ref safely to prevent UAF on teardown. */
+        g_fc_reg = 0;
+        g_uri_reg = 0;
+        g_clear_object(&g_conn);
+    }
     if (g_loop) g_main_loop_quit(g_loop);
 }
 
+static gboolean on_unix_signal(gpointer user_data) {
+    guint *slot = user_data;
+    if (slot) *slot = 0;
+    if (g_loop) g_main_loop_quit(g_loop);
+    return G_SOURCE_REMOVE;
+}
+
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);
     g_portal_node = g_dbus_node_info_new_for_xml(PORTAL_XML, NULL);
     g_req_node = g_dbus_node_info_new_for_xml(REQ_XML, NULL);
-    if (!g_portal_node || !g_req_node) return 1;
+    if (!g_portal_node || !g_req_node ||
+        !g_portal_node->interfaces || !g_portal_node->interfaces[0] || !g_portal_node->interfaces[1])
+        return 1;
 
     g_loop = g_main_loop_new(NULL, FALSE);
+    g_sig_int = g_unix_signal_add(SIGINT, on_unix_signal, &g_sig_int);
+    g_sig_term = g_unix_signal_add(SIGTERM, on_unix_signal, &g_sig_term);
     g_owner_id = g_bus_own_name(
         G_BUS_TYPE_SESSION, PORTAL_BUS_NAME, G_BUS_NAME_OWNER_FLAGS_NONE,
         on_bus_acquired, NULL, on_name_lost, NULL, NULL);
     schedule_idle_exit();
     g_main_loop_run(g_loop);
 
-    if (g_idle_timer) g_source_remove(g_idle_timer);
-    if (g_portal_reg && g_conn) g_dbus_connection_unregister_object(g_conn, g_portal_reg);
+    if (g_sig_int) { g_source_remove(g_sig_int); g_sig_int = 0; }
+    if (g_sig_term) { g_source_remove(g_sig_term); g_sig_term = 0; }
+    if (g_idle_timer) {
+        g_source_remove(g_idle_timer);
+        g_idle_timer = 0;
+    }
+    /* Clean up any in-flight dialogs and temp output files on shutdown. */
+    while (g_reqs) {
+        PortalReq *r = g_reqs->data;
+        req_free(r);
+    }
+    if (g_conn && !g_dbus_connection_is_closed(g_conn)) {
+        if (g_fc_reg) {
+            g_dbus_connection_unregister_object(g_conn, g_fc_reg);
+            g_fc_reg = 0;
+        }
+        if (g_uri_reg) {
+            g_dbus_connection_unregister_object(g_conn, g_uri_reg);
+            g_uri_reg = 0;
+        }
+    }
     if (g_owner_id) g_bus_unown_name(g_owner_id);
+    g_clear_object(&g_conn);
     if (g_loop) g_main_loop_unref(g_loop);
     g_dbus_node_info_unref(g_portal_node);
     g_dbus_node_info_unref(g_req_node);

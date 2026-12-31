@@ -42,11 +42,24 @@ static int g_wp_count = 0;
 static int g_wp_sel = 0;
 static AnimScalar g_wp_scroll = {0};
 static pthread_mutex_t g_wp_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_t g_wp_thread;
-static bool g_wp_thread_running = false;
-static volatile sig_atomic_t g_wp_cancel = 0;
+static _Atomic uint64_t g_wp_gen = 0;
+static _Atomic int g_wp_active_threads = 0;
+static bool g_wp_need_free = false;
 static char g_wp_pending_pal_path[512] = "";
 static bool g_wp_pending_pal_ready = false;
+
+typedef struct {
+    char path[512];
+    int64_t fsize;
+    int64_t fmtime;
+} WpTaskItem;
+
+typedef struct {
+    uint64_t gen;
+    int start_idx;
+    int count;
+    WpTaskItem items[];
+} WpLoaderTask;
 
 static uint64_t wp_fnv1a(const char *s) {
     uint64_t h = 14695981039346656037ull;
@@ -85,15 +98,19 @@ static int wp_cmp_item(const void *a, const void *b) {
 }
 
 static void wp_cache_path(const char *img_path, char *out, size_t cap) {
-    snprintf(out, cap, "/tmp/fioren-wall-thumbs/%016llx.raw",
+    char dir[256];
+    bar_thumb_cache_dir(dir, sizeof(dir));
+    snprintf(out, cap, "%s/%016llx.raw", dir,
              (unsigned long long)wp_fnv1a(img_path));
 }
 
 static uint32_t *wp_load_thumb_cache(const char *img_path, int64_t fsize, int64_t fmtime) {
-    char cp[256];
+    char cp[320];
     wp_cache_path(img_path, cp, sizeof(cp));
-    FILE *f = fopen(cp, "rb");
-    if (!f) return NULL;
+    int fd = open(cp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return NULL; }
     WpCacheHdr hdr;
     size_t npx = (size_t)WP_THUMB_W * (size_t)WP_THUMB_H;
     uint32_t *px = NULL;
@@ -112,21 +129,26 @@ static uint32_t *wp_load_thumb_cache(const char *img_path, int64_t fsize, int64_
 }
 
 static void wp_save_thumb_cache(const char *img_path, int64_t fsize, int64_t fmtime, const uint32_t *px) {
-    mkdir("/tmp/fioren-wall-thumbs", 0755);
-    char cp[256], tmp[288];
+    static _Atomic uint64_t seq = 0;
+    char dir[256], cp[320], tmp[368];
+    bar_thumb_cache_dir(dir, sizeof(dir));
+    mkdir(dir, 0700);
     wp_cache_path(img_path, cp, sizeof(cp));
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cp, (long)getpid());
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return;
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%llu", cp, (long)getpid(),
+             (unsigned long long)atomic_fetch_add(&seq, 1));
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); unlink(tmp); return; }
     WpCacheHdr hdr = { WP_CACHE_MAGIC, WP_THUMB_W, WP_THUMB_H, fsize, fmtime };
     size_t npx = (size_t)WP_THUMB_W * (size_t)WP_THUMB_H;
-    if (fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
-        fwrite(px, sizeof(uint32_t), npx, f) == npx &&
-        fflush(f) == 0) {
-        fclose(f);
+    bool ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+               fwrite(px, sizeof(uint32_t), npx, f) == npx &&
+               fflush(f) == 0 && !ferror(f));
+    if (fclose(f) != 0) ok = false;
+    if (ok) {
         if (rename(tmp, cp) != 0) unlink(tmp);
     } else {
-        fclose(f);
         unlink(tmp);
     }
 }
@@ -181,63 +203,62 @@ static uint32_t *wp_decode_thumb(const char *path) {
 }
 
 static void *wp_loader_main(void *arg) {
-    int start_idx = *(int *)arg;
-    free(arg);
-    int n = g_wp_count;
+    WpLoaderTask *task = (WpLoaderTask *)arg;
+    int n = task->count;
+    int start_idx = task->start_idx;
+    uint64_t gen = task->gen;
     /* Load outward from the initially selected card so visible thumbnails appear first. */
-    for (int step = 0; step < n && !g_wp_cancel; step++) {
+    for (int step = 0; step < n && atomic_load(&g_wp_gen) == gen; step++) {
         int idxs[2] = { start_idx + step, start_idx - step };
         int kmax = (step == 0) ? 1 : 2;
-        for (int k = 0; k < kmax && !g_wp_cancel; k++) {
+        for (int k = 0; k < kmax && atomic_load(&g_wp_gen) == gen; k++) {
             int i = idxs[k];
             if (i < 0 || i >= n) continue;
-            pthread_mutex_lock(&g_wp_lock);
-            int st = g_wp_items[i].state;
-            char path[512];
-            int64_t fsize = g_wp_items[i].fsize;
-            int64_t fmtime = g_wp_items[i].fmtime;
-            snprintf(path, sizeof(path), "%s", g_wp_items[i].path);
-            pthread_mutex_unlock(&g_wp_lock);
-            if (st != WP_EMPTY) continue;
+            const WpTaskItem *ti = &task->items[i];
 
-            uint32_t *px = wp_load_thumb_cache(path, fsize, fmtime);
-            if (!px) {
-                px = wp_decode_thumb(path);
-                if (px) wp_save_thumb_cache(path, fsize, fmtime, px);
+            uint32_t *px = wp_load_thumb_cache(ti->path, ti->fsize, ti->fmtime);
+            if (!px && atomic_load(&g_wp_gen) == gen) {
+                px = wp_decode_thumb(ti->path);
+                if (px) wp_save_thumb_cache(ti->path, ti->fsize, ti->fmtime, px);
             }
             pthread_mutex_lock(&g_wp_lock);
-            if (g_wp_cancel) {
+            if (atomic_load(&g_wp_gen) != gen || i >= g_wp_count ||
+                strcmp(g_wp_items[i].path, ti->path) != 0) {
                 pthread_mutex_unlock(&g_wp_lock);
                 free(px);
-                return NULL;
+                goto done;
             }
-            if (px) {
-                g_wp_items[i].px = px;
-                g_wp_items[i].state = WP_READY;
-                if (g_wp_pending_pal_path[0] && !strcmp(path, g_wp_pending_pal_path))
-                    g_wp_pending_pal_ready = true;
-            } else {
-                g_wp_items[i].state = WP_FAILED;
+            if (g_wp_items[i].state == WP_EMPTY) {
+                if (px) {
+                    g_wp_items[i].px = px;
+                    g_wp_items[i].state = WP_READY;
+                    if (g_wp_pending_pal_path[0] && !strcmp(ti->path, g_wp_pending_pal_path))
+                        g_wp_pending_pal_ready = true;
+                } else {
+                    g_wp_items[i].state = WP_FAILED;
+                }
+                px = NULL;
             }
             pthread_mutex_unlock(&g_wp_lock);
+            free(px);
             g_dirty = true;
             nt_wake_main();
         }
     }
+done:
+    free(task);
+    atomic_fetch_sub(&g_wp_active_threads, 1);
     return NULL;
 }
 
-static void wp_stop_loader(void) {
-    if (g_wp_thread_running) {
-        g_wp_cancel = 1;
-        pthread_join(g_wp_thread, NULL);
-        g_wp_thread_running = false;
-    }
-    g_wp_cancel = 0;
+static void wp_request_cancel(void) {
+    atomic_fetch_add(&g_wp_gen, 1);
 }
 
 static void wp_free_all(void) {
-    wp_stop_loader();
+    /* Non-blocking generation bump: any in-flight 4K/8K decode discards its result
+     * asynchronously so closing or switching panels never stalls the Wayland thread. */
+    atomic_fetch_add(&g_wp_gen, 1);
     pthread_mutex_lock(&g_wp_lock);
     g_wp_pending_pal_path[0] = 0;
     g_wp_pending_pal_ready = false;
@@ -307,14 +328,26 @@ static void wp_scan_and_start(void) {
     g_wp_scroll.anim = false;
 
     if (g_wp_count > 0) {
-        int *start = malloc(sizeof(int));
-        if (start) {
-            *start = g_wp_sel;
-            g_wp_cancel = 0;
-            if (pthread_create(&g_wp_thread, NULL, wp_loader_main, start) == 0)
-                g_wp_thread_running = true;
-            else
-                free(start);
+        WpLoaderTask *task = malloc(sizeof(WpLoaderTask) + (size_t)g_wp_count * sizeof(WpTaskItem));
+        if (task) {
+            task->gen = atomic_fetch_add(&g_wp_gen, 1) + 1;
+            task->start_idx = g_wp_sel;
+            task->count = g_wp_count;
+            for (int i = 0; i < g_wp_count; i++) {
+                snprintf(task->items[i].path, sizeof(task->items[i].path), "%s", g_wp_items[i].path);
+                task->items[i].fsize = g_wp_items[i].fsize;
+                task->items[i].fmtime = g_wp_items[i].fmtime;
+            }
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_t th;
+            atomic_fetch_add(&g_wp_active_threads, 1);
+            if (pthread_create(&th, &attr, wp_loader_main, task) != 0) {
+                atomic_fetch_sub(&g_wp_active_threads, 1);
+                free(task);
+            }
+            pthread_attr_destroy(&attr);
         }
     }
 }
@@ -345,15 +378,26 @@ static void wp_move_sel(int delta) {
     wp_set_sel(g_wp_sel + delta);
 }
 
+static void wp_sel_last(void) {
+    if (g_wp_count > 0)
+        wp_set_sel(g_wp_count - 1);
+}
+
 static void wp_save_state(const char *path) {
     char buf[520];
     int len = snprintf(buf, sizeof(buf), "%s\n", path);
     if (len <= 0 || len >= (int)sizeof(buf)) return;
-    int fd = open(WP_STATE_FILE, O_WRONLY | O_CREAT, 0664);
+    int fd = open(WP_STATE_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0664);
     if (fd >= 0) {
-        ssize_t w = write(fd, buf, (size_t)len);
-        if (w == len && ftruncate(fd, (off_t)len) != 0) {
-            fprintf(stderr, "fioren-bar: cannot truncate %s: %s\n", WP_STATE_FILE, strerror(errno));
+        size_t off = 0;
+        while (off < (size_t)len) {
+            ssize_t w = write(fd, buf + off, (size_t)len - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                fprintf(stderr, "fioren-bar: cannot write %s: %s\n", WP_STATE_FILE, strerror(errno));
+                break;
+            }
+            off += (size_t)w;
         }
         close(fd);
     } else {
@@ -394,31 +438,44 @@ static void wp_apply_selected(void) {
     int sel = g_wp_sel;
     char path[512];
     snprintf(path, sizeof(path), "%s", g_wp_items[sel].path);
+    /* Reject newlines/CR so a crafted wallpaper filename cannot inject extra PIPC commands. */
+    if (strpbrk(path, "\r\n") != NULL) return;
     snprintf(g_ipc_wp_path, sizeof(g_ipc_wp_path), "%.383s", path);
     wp_save_state(path);
     ln_free_wp();
 
-    /* Send palette/IPC colors before rootimage; never decode full image on the UI thread. */
-    bool used_thumb = false;
+    /* Send palette/IPC colors before rootimage; never decode full image on the UI thread.
+     * Copy pixels out under lock so palette computation never holds g_wp_lock and cannot
+     * race with wp_loader_main finishing in between lock acquisitions. */
+    uint32_t *px_copy = NULL;
+    size_t npx = (size_t)WP_THUMB_W * (size_t)WP_THUMB_H;
     pthread_mutex_lock(&g_wp_lock);
     if (g_wp_items[sel].state == WP_READY && g_wp_items[sel].px) {
+        px_copy = malloc(npx * sizeof(uint32_t));
+        if (px_copy) memcpy(px_copy, g_wp_items[sel].px, npx * sizeof(uint32_t));
         g_wp_pending_pal_path[0] = 0;
         g_wp_pending_pal_ready = false;
-        pal_refresh_from_argb(path, g_wp_items[sel].px, WP_THUMB_W, WP_THUMB_H);
-        used_thumb = true;
     }
     pthread_mutex_unlock(&g_wp_lock);
-    if (!used_thumb) {
+
+    if (px_copy) {
+        pal_refresh_from_argb(path, px_copy, WP_THUMB_W, WP_THUMB_H);
+        free(px_copy);
+    } else {
         int tw = 0, th = 0;
         uint32_t *tpx = pal_try_load_wp_thumb(path, &tw, &th);
         if (tpx) {
             pal_refresh_from_argb(path, tpx, tw, th);
             free(tpx);
-            used_thumb = true;
         } else {
+            /* Recheck under lock so if wp_loader_main finished while we probed disk,
+             * we still mark pending_pal_ready instead of losing the notification. */
             pthread_mutex_lock(&g_wp_lock);
             snprintf(g_wp_pending_pal_path, sizeof(g_wp_pending_pal_path), "%s", path);
-            g_wp_pending_pal_ready = false;
+            g_wp_pending_pal_ready = (sel < g_wp_count &&
+                                      !strcmp(g_wp_items[sel].path, path) &&
+                                      g_wp_items[sel].state == WP_READY &&
+                                      g_wp_items[sel].px != NULL);
             pthread_mutex_unlock(&g_wp_lock);
         }
     }
@@ -431,6 +488,10 @@ static void wp_apply_selected(void) {
 
 static cairo_surface_t *wp_item_surface(int i) {
     pthread_mutex_lock(&g_wp_lock);
+    if (i < 0 || i >= g_wp_count) {
+        pthread_mutex_unlock(&g_wp_lock);
+        return NULL;
+    }
     if (g_wp_items[i].surf) {
         cairo_surface_t *s = g_wp_items[i].surf;
         pthread_mutex_unlock(&g_wp_lock);
@@ -441,6 +502,11 @@ static cairo_surface_t *wp_item_surface(int i) {
         cairo_surface_t *s = cairo_image_surface_create_for_data(
             (unsigned char *)px, CAIRO_FORMAT_ARGB32, WP_THUMB_W, WP_THUMB_H,
             WP_THUMB_W * 4);
+        if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS) {
+            cairo_surface_destroy(s);
+            pthread_mutex_unlock(&g_wp_lock);
+            return NULL;
+        }
         g_wp_items[i].surf = s;
         pthread_mutex_unlock(&g_wp_lock);
         return s;

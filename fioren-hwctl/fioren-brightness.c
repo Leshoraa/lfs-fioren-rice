@@ -101,8 +101,11 @@ static void signal_fioren_bar(void) {
         if (fd < 0) continue;
         ssize_t n = read(fd, comm, sizeof(comm) - 1);
         close(fd);
-        if (n >= 10 && strncmp(comm, "fioren-bar", 10) == 0 && pid_catches_sig(pid, sig))
-            kill(pid, sig);
+        if ((n == 10 && memcmp(comm, "fioren-bar", 10) == 0) ||
+            (n == 11 && memcmp(comm, "fioren-bar\n", 11) == 0)) {
+            if (pid_catches_sig(pid, sig))
+                kill(pid, sig);
+        }
     }
     closedir(d);
 }
@@ -137,10 +140,12 @@ int main(int argc, char **argv) {
         printf("%d%%\n", cur_pct);
         return 0;
     }
+    if (delta < 0 && cur <= 0)
+        return 0;
     int tgt = cur_pct + delta;
     if (tgt < 1) tgt = 1;
     if (tgt > 100) tgt = 100;
-    if (tgt == cur_pct) return 0;
+    if (tgt == cur_pct && cur > 0) return 0;
     long nv = (long)lround((double)tgt * (double)mx / 100.0);
     if (nv < 1) nv = 1;
     if (nv > mx) nv = mx;

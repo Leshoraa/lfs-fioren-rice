@@ -3,14 +3,19 @@
  *
  * Security model:
  *   - Accepts zero arguments; verifies ONLY the calling real UID (getuid()).
- *   - Reads one password line (max 255 bytes) from stdin.
- *   - Compares crypt(pass, shadow_hash) in constant time.
- *   - Wipes plaintext password memory before exit; sleeps 400ms on failure.
+ *   - Disables core dumps (PR_SET_DUMPABLE=0).
+ *   - Serializes per-UID verification with flock() in /run so parallel spawns
+ *     cannot bypass the failure delay or act as a fast brute-force oracle.
+ *   - Enforces /etc/shadow account and password expiration fields.
+ *   - Compares crypt_r(pass, shadow_hash) in constant time and logs failures
+ *     to LOG_AUTHPRIV.
+ *   - Wipes plaintext password and crypt_data memory before exit.
  *   - Exits 0 on match, 1 on mismatch or error.
  */
 #define _GNU_SOURCE
 #include <crypt.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pwd.h>
 #include <shadow.h>
 #include <stdbool.h>
@@ -18,6 +23,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <syslog.h>
+#include <time.h>
 #include <unistd.h>
 
 static void wipe(void *p, size_t n) {
@@ -35,9 +45,47 @@ static bool ct_eq(const char *a, const char *b) {
     return diff == 0;
 }
 
+static bool shadow_account_valid(const struct spwd *sp) {
+    if (!sp) return true;
+    time_t now = time(NULL);
+    if (now < 0) return false;
+    long today = (long)(now / 86400);
+    if (sp->sp_expire > 0 && today >= sp->sp_expire)
+        return false;
+    if (sp->sp_lstchg == 0)
+        return false;
+    if (sp->sp_lstchg > 0 && sp->sp_max > 0 && sp->sp_inact >= 0) {
+        if (today > sp->sp_lstchg + sp->sp_max + sp->sp_inact)
+            return false;
+    }
+    return true;
+}
+
+/* Acquire a per-UID exclusive lock in root-owned /run to prevent parallel brute force. */
+static int acquire_uid_lock(uid_t uid) {
+    char lock_path[96];
+    snprintf(lock_path, sizeof(lock_path), "/run/fioren-lock-auth.%lu.lock", (unsigned long)uid);
+    int fd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return -1;
+    }
+    while (flock(fd, LOCK_EX) < 0) {
+        if (errno != EINTR) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
 int main(int argc, char **argv) {
     (void)argv;
     if (argc != 1) return 1;
+
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 
     uid_t uid = getuid();
     struct passwd *pw = getpwuid(uid);
@@ -59,9 +107,22 @@ int main(int argc, char **argv) {
         pass[len++] = (char)ch;
     }
     pass[len] = '\0';
+
+    int lock_fd = acquire_uid_lock(uid);
+    if (lock_fd < 0) {
+        /* Fail closed: never allow unserialized auth verification if /run lock fails. */
+        wipe(pass, sizeof(pass));
+        openlog("fioren-lock-auth", LOG_PID, LOG_AUTHPRIV);
+        syslog(LOG_ERR, "failed to acquire auth lock for uid=%lu", (unsigned long)uid);
+        closelog();
+        usleep(400000);
+        return 1;
+    }
+
     if (len == 0) {
         wipe(pass, sizeof(pass));
         usleep(400000);
+        if (lock_fd >= 0) close(lock_fd);
         return 1;
     }
 
@@ -71,7 +132,8 @@ int main(int argc, char **argv) {
         hash = sp->sp_pwdp;
 
     bool ok = false;
-    if (hash && hash[0] != '\0' && hash[0] != '!' && hash[0] != '*') {
+    if (shadow_account_valid(sp) &&
+        hash && hash[0] != '\0' && hash[0] != '!' && hash[0] != '*') {
         struct crypt_data cd;
         memset(&cd, 0, sizeof(cd));
         const char *calc = crypt_r(pass, hash, &cd);
@@ -81,8 +143,14 @@ int main(int argc, char **argv) {
 
     wipe(pass, sizeof(pass));
     if (!ok) {
+        openlog("fioren-lock-auth", LOG_PID, LOG_AUTHPRIV);
+        syslog(LOG_WARNING, "authentication failed for uid=%lu user=%s",
+               (unsigned long)uid, pw->pw_name);
+        closelog();
         usleep(400000);
+        if (lock_fd >= 0) close(lock_fd);
         return 1;
     }
+    if (lock_fd >= 0) close(lock_fd);
     return 0;
 }

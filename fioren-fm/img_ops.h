@@ -3,12 +3,14 @@
 
 #include <math.h>
 #include <png.h>
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #if FIOREN_HAVE_JPEG
 #include <jpeglib.h>
@@ -29,6 +31,10 @@ enum {
 };
 
 static unsigned char *img_box_resize(const unsigned char *src, int w, int h, int ch, int nw, int nh) {
+    if (!src || w <= 0 || h <= 0 || nw <= 0 || nh <= 0 || ch <= 0 || ch > 4)
+        return NULL;
+    if ((uint64_t)nw * (uint64_t)nh > (uint64_t)32767 * 32767)
+        return NULL;
     unsigned char *dst = malloc((size_t)nw * (size_t)nh * (size_t)ch);
     int *xs0 = malloc((size_t)nw * sizeof(int));
     int *xs1 = malloc((size_t)nw * sizeof(int));
@@ -72,7 +78,8 @@ static unsigned char *img_box_resize(const unsigned char *src, int w, int h, int
 }
 
 static bool img_write_png(const char *path, const unsigned char *px, int w, int h, int ch) {
-    FILE *fp = fopen(path, "wb");
+    if (!path || !px || w <= 0 || h <= 0 || (ch != 3 && ch != 4)) return false;
+    FILE *fp = fopen(path, "wbe");
     if (!fp) return false;
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
     if (!png) { fclose(fp); return false; }
@@ -93,17 +100,37 @@ static bool img_write_png(const char *path, const unsigned char *px, int w, int 
         png_write_row(png, (png_const_bytep)(px + (size_t)y * (size_t)w * (size_t)ch));
     png_write_end(png, NULL);
     png_destroy_write_struct(&png, &info);
-    fclose(fp);
-    return true;
+    bool ok = (fflush(fp) == 0 && !ferror(fp));
+    if (fclose(fp) != 0) ok = false;
+    return ok;
 }
 
 #if FIOREN_HAVE_JPEG
+typedef struct {
+    struct jpeg_error_mgr pub;
+    jmp_buf jb;
+} ImgJpgErr;
+
+static void img_jpg_error_exit(j_common_ptr cinfo) {
+    ImgJpgErr *err = (ImgJpgErr *)cinfo->err;
+    longjmp(err->jb, 1);
+}
+
 static bool img_write_jpeg(const char *path, const unsigned char *rgb, int w, int h, int quality) {
-    FILE *fp = fopen(path, "wb");
+    if (!path || !rgb || w <= 0 || h <= 0) return false;
+    FILE *fp = fopen(path, "wbe");
     if (!fp) return false;
     struct jpeg_compress_struct cinfo;
-    struct jpeg_error_mgr jerr;
-    cinfo.err = jpeg_std_error(&jerr);
+    ImgJpgErr jerr;
+    memset(&cinfo, 0, sizeof(cinfo));
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = img_jpg_error_exit;
+    /* Catch libjpeg fatal errors via setjmp so encoding failures never exit(1) the process. */
+    if (setjmp(jerr.jb)) {
+        jpeg_destroy_compress(&cinfo);
+        fclose(fp);
+        return false;
+    }
     jpeg_create_compress(&cinfo);
     jpeg_stdio_dest(&cinfo, fp);
     cinfo.image_width = (JDIMENSION)w;
@@ -120,8 +147,9 @@ static bool img_write_jpeg(const char *path, const unsigned char *rgb, int w, in
     }
     jpeg_finish_compress(&cinfo);
     jpeg_destroy_compress(&cinfo);
-    fclose(fp);
-    return true;
+    bool ok = (fflush(fp) == 0 && !ferror(fp));
+    if (fclose(fp) != 0) ok = false;
+    return ok;
 }
 #endif
 
@@ -147,7 +175,7 @@ static bool img_compress_file(const char *src_path, const char *dst_path,
     }
 #endif
     unsigned char *src = stbi_load(src_path, &w, &h, &comp, ch);
-    if (!src || w <= 0 || h <= 0) {
+    if (!src || w <= 0 || h <= 0 || w > 32767 || h > 32767) {
         if (src) stbi_image_free(src);
         if (err) snprintf(err, errlen, "failed to decode image");
         return false;

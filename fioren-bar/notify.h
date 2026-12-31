@@ -234,6 +234,7 @@ static double g_toast_ptr_x = -1, g_toast_ptr_y = -1;
 /* Thread-safe GDBus -> poll() queue */
 static int g_nt_pipe[2] = { -1, -1 };
 static pthread_mutex_t g_nt_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_nt_cond = PTHREAD_COND_INITIALIZER;
 static PendingToast g_nt_queue[16];
 static int g_nt_qhead = 0, g_nt_qtail = 0, g_nt_qcount = 0;
 static uint32_t g_nt_close_q[16];
@@ -243,16 +244,22 @@ static guint g_nt_owner_id = 0;
 static guint g_nt_reg_id = 0;
 static GDBusConnection *g_nt_conn = NULL;
 static GMainLoop *g_nt_loop = NULL;
+static GMainContext *g_nt_ctx = NULL;
+static bool g_nt_loop_ready = false;
+static bool g_nt_stop_req = false;
 static pthread_t g_nt_thread;
 static bool g_nt_started = false;
 static bool g_osd_armed = false;
 
 static void nt_wake_main(void) {
-    if (g_nt_pipe[1] >= 0) {
+    pthread_mutex_lock(&g_nt_lock);
+    int fd = g_nt_pipe[1];
+    if (fd >= 0) {
         char b = 1;
-        ssize_t ignored = write(g_nt_pipe[1], &b, 1);
+        ssize_t ignored = write(fd, &b, 1);
         (void)ignored;
     }
+    pthread_mutex_unlock(&g_nt_lock);
 }
 
 static void nt_osd_destroy_surface(void) {
@@ -420,11 +427,15 @@ static void osd_show_profile(const char *prof) {
 static void nt_render_osd(void) {
     if (!g_osd.surface || !g_osd.configured || !g_shm) return;
     g_osd.dirty = false;
-    bool use_frac = (g_cfg.force_scale <= 0.25 && g_frac_scale > 0.0 && g_osd.viewport != NULL);
-    double sc = g_cfg.force_scale > 0.25 ? g_cfg.force_scale
-              : (use_frac ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
+    double ui_sc = bar_ui_scale();
+    bool use_frac = (g_frac_scale > 0.0 && g_osd.viewport != NULL);
+    int out_sc = g_output_scale > 0 ? g_output_scale : 1;
+    double dev_sc = use_frac ? g_frac_scale : (double)out_sc;
+    double sc = ui_sc * dev_sc;
     int bw = g_cfg.osd_w, bh = g_cfg.osd_h;
-    int buf_w = (int)lround(bw * sc), buf_h = (int)lround(bh * sc);
+    int surf_w = (int)ceil(bw * ui_sc), surf_h = (int)ceil(bh * ui_sc);
+    int buf_w = use_frac ? (int)ceil(surf_w * dev_sc) : surf_w * out_sc;
+    int buf_h = use_frac ? (int)ceil(surf_h * dev_sc) : surf_h * out_sc;
     ShmBuf *sb = create_shm_buf(buf_w, buf_h);
     if (!sb) return;
 
@@ -490,16 +501,16 @@ static void nt_render_osd(void) {
     cairo_surface_flush(surf);
     cairo_surface_destroy(surf);
 
-    if (bw != g_osd.cur_w || bh != g_osd.cur_h) {
-        g_osd.cur_w = bw;
-        g_osd.cur_h = bh;
-        zwlr_layer_surface_v1_set_size(g_osd.layer, (uint32_t)bw, (uint32_t)bh);
+    if (surf_w != g_osd.cur_w || surf_h != g_osd.cur_h) {
+        g_osd.cur_w = surf_w;
+        g_osd.cur_h = surf_h;
+        zwlr_layer_surface_v1_set_size(g_osd.layer, (uint32_t)surf_w, (uint32_t)surf_h);
     }
     if (use_frac) {
         wl_surface_set_buffer_scale(g_osd.surface, 1);
-        wp_viewport_set_destination(g_osd.viewport, bw, bh);
+        wp_viewport_set_destination(g_osd.viewport, surf_w, surf_h);
     } else {
-        wl_surface_set_buffer_scale(g_osd.surface, g_output_scale > 0 ? g_output_scale : 1);
+        wl_surface_set_buffer_scale(g_osd.surface, out_sc);
     }
     wl_surface_attach(g_osd.surface, sb->buf, 0, 0);
     wl_surface_damage_buffer(g_osd.surface, 0, 0, sb->w, sb->h);
@@ -566,10 +577,15 @@ static void nt_render_toasts(void) {
     int th = (int)ceil(total_h);
     if (th < 1) th = 1;
 
-    bool use_frac = (g_cfg.force_scale <= 0.25 && g_frac_scale > 0.0 && g_toast_viewport != NULL);
-    double sc = g_cfg.force_scale > 0.25 ? g_cfg.force_scale
-              : (use_frac ? g_frac_scale : (double)(g_output_scale > 0 ? g_output_scale : 1));
-    ShmBuf *sb = create_shm_buf((int)lround(tw * sc), (int)lround(th * sc));
+    double ui_sc = bar_ui_scale();
+    bool use_frac = (g_frac_scale > 0.0 && g_toast_viewport != NULL);
+    int out_sc = g_output_scale > 0 ? g_output_scale : 1;
+    double dev_sc = use_frac ? g_frac_scale : (double)out_sc;
+    double sc = ui_sc * dev_sc;
+    int surf_w = (int)ceil(tw * ui_sc), surf_h = (int)ceil(th * ui_sc);
+    int buf_w = use_frac ? (int)ceil(surf_w * dev_sc) : surf_w * out_sc;
+    int buf_h = use_frac ? (int)ceil(surf_h * dev_sc) : surf_h * out_sc;
+    ShmBuf *sb = create_shm_buf(buf_w, buf_h);
     if (!sb) return;
 
     cairo_surface_t *surf = cairo_image_surface_create_for_data(
@@ -630,16 +646,16 @@ static void nt_render_toasts(void) {
     cairo_surface_flush(surf);
     cairo_surface_destroy(surf);
 
-    if (tw != g_toast_cur_w || th != g_toast_cur_h) {
-        g_toast_cur_w = tw;
-        g_toast_cur_h = th;
-        zwlr_layer_surface_v1_set_size(g_toast_layer, (uint32_t)tw, (uint32_t)th);
+    if (surf_w != g_toast_cur_w || surf_h != g_toast_cur_h) {
+        g_toast_cur_w = surf_w;
+        g_toast_cur_h = surf_h;
+        zwlr_layer_surface_v1_set_size(g_toast_layer, (uint32_t)surf_w, (uint32_t)surf_h);
     }
     if (use_frac) {
         wl_surface_set_buffer_scale(g_toast_surface, 1);
-        wp_viewport_set_destination(g_toast_viewport, tw, th);
+        wp_viewport_set_destination(g_toast_viewport, surf_w, surf_h);
     } else {
-        wl_surface_set_buffer_scale(g_toast_surface, g_output_scale > 0 ? g_output_scale : 1);
+        wl_surface_set_buffer_scale(g_toast_surface, out_sc);
     }
     wl_surface_attach(g_toast_surface, sb->buf, 0, 0);
     wl_surface_damage_buffer(g_toast_surface, 0, 0, sb->w, sb->h);
@@ -1275,11 +1291,28 @@ static int nt_poll_ms(void) {
         if (g_dock_h_spr.active || g_dock_w_spr.active ||
             g_dock_a_spr.active || g_dock_ghost_a.active)
             return 8;
-        if (g_osd.active && (fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05 || now >= g_osd.hide_at))
-            return 8;
+        if (g_osd.active) {
+            if (fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05 || now >= g_osd.hide_at)
+                return 8;
+            int ms = (int)ceil((g_osd.hide_at - now) * 1000.0);
+            if (ms < 8) ms = 8;
+            if (ms > 500) ms = 500;
+            return ms;
+        }
         if (nt_dock_has_drain())
             return 16;
-        return g_cfg.fast_poll_ms;
+        if (g_ntoasts > 0) {
+            int best = 500;
+            for (int i = 0; i < g_ntoasts; i++) {
+                double rem = g_toasts[i].expire_at - now;
+                if (rem <= 0.0) return 8;
+                int ms = (int)ceil(rem * 1000.0);
+                if (ms < 8) ms = 8;
+                if (ms < best) best = ms;
+            }
+            return best;
+        }
+        return 1000;
     }
     if (g_osd.surface != NULL) {
         if (g_osd.dirty || fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05 || now >= g_osd.hide_at)
@@ -1287,17 +1320,23 @@ static int nt_poll_ms(void) {
         double wait_s = g_osd.hide_at - now;
         int ms = (int)ceil(wait_s * 1000.0);
         if (ms < 8) ms = 8;
-        if (ms > g_cfg.fast_poll_ms) ms = g_cfg.fast_poll_ms;
+        if (ms > 500) ms = 500;
         return ms;
     }
     if (g_ntoasts > 0) {
+        int best = 500;
         for (int i = 0; i < g_ntoasts; i++) {
-            if (now - g_toasts[i].born_at < 0.16 || g_toasts[i].expire_at - now < 0.18)
+            if (now - g_toasts[i].born_at < 0.22 || g_toasts[i].expire_at - now < 0.22)
                 return 8;
+            double until_fade = (g_toasts[i].expire_at - 0.22) - now;
+            if (until_fade <= 0.0) return 8;
+            int ms = (int)ceil(until_fade * 1000.0);
+            if (ms < 8) ms = 8;
+            if (ms < best) best = ms;
         }
-        return g_cfg.fast_poll_ms;
+        return best;
     }
-    return g_cfg.fast_poll_ms;
+    return 1000;
 }
 
 static void nt_tick_and_render(void) {
@@ -1383,7 +1422,7 @@ static void nt_tick_and_render(void) {
         if (g_ntoasts > 0) {
             bool anim_t = g_toast_dirty;
             for (int i = 0; i < g_ntoasts && !anim_t; i++) {
-                if (now - g_toasts[i].born_at < 0.16 || g_toasts[i].expire_at - now < 0.18)
+                if (now - g_toasts[i].born_at < 0.22 || g_toasts[i].expire_at - now < 0.22)
                     anim_t = true;
             }
             if (anim_t) nt_render_toasts();
@@ -1520,17 +1559,31 @@ static const GDBusInterfaceVTable g_nt_vtable = {
 
 static void nt_bus_acquired(GDBusConnection *conn, const gchar *name, gpointer user_data) {
     (void)name; (void)user_data;
+    GDBusConnection *old_conn = NULL;
+    guint old_reg = 0;
     pthread_mutex_lock(&g_nt_lock);
-    g_nt_conn = conn;
+    old_conn = g_nt_conn;
+    old_reg = g_nt_reg_id;
+    g_nt_conn = conn ? g_object_ref(conn) : NULL;
+    g_nt_reg_id = 0;
     pthread_mutex_unlock(&g_nt_lock);
+    if (old_conn) {
+        if (old_reg) g_dbus_connection_unregister_object(old_conn, old_reg);
+        g_object_unref(old_conn);
+    }
+    if (!conn) return;
     GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(g_nt_xml, NULL);
     if (info) {
         GError *err = NULL;
-        g_nt_reg_id = g_dbus_connection_register_object(conn,
+        guint reg_id = g_dbus_connection_register_object(conn,
             "/org/freedesktop/Notifications", info->interfaces[0], &g_nt_vtable, NULL, NULL, &err);
         if (err) {
             fprintf(stderr, "fioren-bar: notify register failed: %s\n", err->message);
             g_error_free(err);
+        } else {
+            pthread_mutex_lock(&g_nt_lock);
+            g_nt_reg_id = reg_id;
+            pthread_mutex_unlock(&g_nt_lock);
         }
         g_dbus_node_info_unref(info);
     }
@@ -1539,6 +1592,25 @@ static void nt_bus_acquired(GDBusConnection *conn, const gchar *name, gpointer u
 static void nt_name_lost(GDBusConnection *conn, const gchar *name, gpointer user_data) {
     (void)user_data;
     fprintf(stderr, "fioren-bar: lost dbus name %s (conn=%p)\n", name ? name : "", (void *)conn);
+    if (!conn) {
+        GDBusConnection *old_conn = NULL;
+        guint old_reg = 0;
+        pthread_mutex_lock(&g_nt_lock);
+        old_conn = g_nt_conn;
+        old_reg = g_nt_reg_id;
+        g_nt_conn = NULL;
+        g_nt_reg_id = 0;
+        pthread_mutex_unlock(&g_nt_lock);
+        if (old_conn) {
+            if (old_reg) g_dbus_connection_unregister_object(old_conn, old_reg);
+            g_object_unref(old_conn);
+        }
+    }
+}
+
+static gboolean nt_quit_loop_cb(gpointer data) {
+    g_main_loop_quit((GMainLoop *)data);
+    return G_SOURCE_REMOVE;
 }
 
 static void *nt_thread_main(void *arg) {
@@ -1547,17 +1619,39 @@ static void *nt_thread_main(void *arg) {
     g_main_context_push_thread_default(ctx);
     GMainLoop *loop = g_main_loop_new(ctx, FALSE);
     pthread_mutex_lock(&g_nt_lock);
-    g_nt_loop = loop;
+    bool stop_already = g_nt_stop_req;
+    if (!stop_already) {
+        g_nt_loop = loop;
+        g_nt_ctx = ctx;
+    }
+    g_nt_loop_ready = true;
+    pthread_cond_broadcast(&g_nt_cond);
     pthread_mutex_unlock(&g_nt_lock);
-    g_nt_owner_id = g_bus_own_name(G_BUS_TYPE_SESSION,
-        "org.freedesktop.Notifications", G_BUS_NAME_OWNER_FLAGS_NONE,
-        nt_bus_acquired, NULL, nt_name_lost, NULL, NULL);
-    g_main_loop_run(loop);
-    if (g_nt_owner_id) g_bus_unown_name(g_nt_owner_id);
+
+    if (!stop_already) {
+        g_nt_owner_id = g_bus_own_name(G_BUS_TYPE_SESSION,
+            "org.freedesktop.Notifications", G_BUS_NAME_OWNER_FLAGS_NONE,
+            nt_bus_acquired, NULL, nt_name_lost, NULL, NULL);
+        g_main_loop_run(loop);
+    }
+    if (g_nt_owner_id) {
+        g_bus_unown_name(g_nt_owner_id);
+        g_nt_owner_id = 0;
+    }
+    GDBusConnection *old_conn = NULL;
+    guint old_reg = 0;
     pthread_mutex_lock(&g_nt_lock);
+    old_conn = g_nt_conn;
+    old_reg = g_nt_reg_id;
     g_nt_conn = NULL;
+    g_nt_reg_id = 0;
     g_nt_loop = NULL;
+    g_nt_ctx = NULL;
     pthread_mutex_unlock(&g_nt_lock);
+    if (old_conn) {
+        if (old_reg) g_dbus_connection_unregister_object(old_conn, old_reg);
+        g_object_unref(old_conn);
+    }
     g_main_loop_unref(loop);
     g_main_context_pop_thread_default(ctx);
     g_main_context_unref(ctx);
@@ -1592,6 +1686,10 @@ static void nt_start(void) {
         return;
     }
     if (!getenv("DBUS_SESSION_BUS_ADDRESS")) return;
+    pthread_mutex_lock(&g_nt_lock);
+    g_nt_loop_ready = false;
+    g_nt_stop_req = false;
+    pthread_mutex_unlock(&g_nt_lock);
     if (pthread_create(&g_nt_thread, NULL, nt_thread_main, NULL) == 0)
         g_nt_started = true;
 }
@@ -1601,14 +1699,28 @@ static void nt_stop(void) {
     nt_toast_destroy_surface();
     if (g_nt_started) {
         pthread_mutex_lock(&g_nt_lock);
-        if (g_nt_loop) g_main_loop_quit(g_nt_loop);
+        g_nt_stop_req = true;
+        while (!g_nt_loop_ready)
+            pthread_cond_wait(&g_nt_cond, &g_nt_lock);
+        if (g_nt_ctx && g_nt_loop) {
+            /* Attach an idle source directly instead of g_main_context_invoke(), which
+             * would execute synchronously on the caller thread if nt_thread_main() had
+             * not entered g_main_loop_run() yet, deadlocking pthread_join(). */
+            GSource *src = g_idle_source_new();
+            g_source_set_callback(src, nt_quit_loop_cb, g_main_loop_ref(g_nt_loop),
+                                  (GDestroyNotify)g_main_loop_unref);
+            g_source_attach(src, g_nt_ctx);
+            g_source_unref(src);
+        }
         pthread_mutex_unlock(&g_nt_lock);
         pthread_join(g_nt_thread, NULL);
         g_nt_started = false;
     }
+    pthread_mutex_lock(&g_nt_lock);
     if (g_nt_pipe[0] >= 0) close(g_nt_pipe[0]);
     if (g_nt_pipe[1] >= 0) close(g_nt_pipe[1]);
     g_nt_pipe[0] = g_nt_pipe[1] = -1;
+    pthread_mutex_unlock(&g_nt_lock);
 }
 
 #endif

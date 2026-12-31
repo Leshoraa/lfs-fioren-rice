@@ -462,9 +462,11 @@ static void ln_refilter(void) {
 }
 
 static void wp_scan_and_start(void);
+static void wp_request_cancel(void);
 static void wp_free_all(void);
 static void wp_move_sel(int delta);
 static void wp_set_sel(int idx);
+static void wp_sel_last(void);
 static void wp_apply_selected(void);
 
 static void clip_on_open(void);
@@ -492,7 +494,6 @@ static void cc_toggle_mode_3d(void);
 static void nt_toggle_dnd(void);
 static void toggle_sound_mute(void);
 static char g_cc_expanded_app[48];
-static int g_cc_scroll;
 static int g_cc_drag_slider;
 static int g_cc_ngroups;
 
@@ -592,14 +593,20 @@ static uint64_t ln_wp_fnv1a(const char *s) {
     return h;
 }
 
+static _Atomic int g_ln_wp_active_threads = 0;
+static _Atomic uint64_t g_ln_wp_tmp_seq = 0;
+
 static uint32_t *ln_wp_load_cache(const char *path, int dw, int dh) {
     struct stat st;
     if (stat(path, &st) != 0) return NULL;
-    char cp[256];
-    snprintf(cp, sizeof(cp), "/tmp/fioren-wall-thumbs/ln_%016llx_%dx%d.raw",
+    char dir[256], cp[320];
+    bar_thumb_cache_dir(dir, sizeof(dir));
+    snprintf(cp, sizeof(cp), "%s/ln_%016llx_%dx%d.raw", dir,
              (unsigned long long)ln_wp_fnv1a(path), dw, dh);
-    FILE *f = fopen(cp, "rb");
-    if (!f) return NULL;
+    int fd = open(cp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return NULL; }
     struct { uint32_t magic, w, h; int64_t fsize, fmtime; } hdr;
     size_t npx = (size_t)dw * (size_t)dh;
     uint32_t *px = NULL;
@@ -620,22 +627,28 @@ static uint32_t *ln_wp_load_cache(const char *path, int dw, int dh) {
 static void ln_wp_save_cache(const char *path, int dw, int dh, const uint32_t *px) {
     struct stat st;
     if (stat(path, &st) != 0) return;
-    mkdir("/tmp/fioren-wall-thumbs", 0755);
-    char cp[256], tmp[288];
-    snprintf(cp, sizeof(cp), "/tmp/fioren-wall-thumbs/ln_%016llx_%dx%d.raw",
+    char dir[256], cp[320], tmp[368];
+    bar_thumb_cache_dir(dir, sizeof(dir));
+    mkdir(dir, 0700);
+    snprintf(cp, sizeof(cp), "%s/ln_%016llx_%dx%d.raw", dir,
              (unsigned long long)ln_wp_fnv1a(path), dw, dh);
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cp, (long)getpid());
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return;
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%llu", cp, (long)getpid(),
+             (unsigned long long)atomic_fetch_add(&g_ln_wp_tmp_seq, 1));
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); unlink(tmp); return; }
     struct { uint32_t magic, w, h; int64_t fsize, fmtime; } hdr = {
         0x46575431u, (uint32_t)dw, (uint32_t)dh, (int64_t)st.st_size, (int64_t)st.st_mtime
     };
     size_t npx = (size_t)dw * (size_t)dh;
-    if (fwrite(&hdr, sizeof(hdr), 1, f) == 1 && fwrite(px, sizeof(uint32_t), npx, f) == npx) {
-        fclose(f);
+    bool ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+               fwrite(px, sizeof(uint32_t), npx, f) == npx &&
+               fflush(f) == 0 && !ferror(f));
+    if (fclose(f) != 0) ok = false;
+    if (ok) {
         if (rename(tmp, cp) != 0) unlink(tmp);
     } else {
-        fclose(f);
         unlink(tmp);
     }
 }
@@ -714,16 +727,29 @@ static void *ln_wp_loader_main(void *arg) {
     }
     pthread_mutex_unlock(&g_ln_wp_lock);
     free(job);
+    if (out) {
+        g_dirty = true;
+        nt_wake_main();
+    }
+    atomic_fetch_sub(&g_ln_wp_active_threads, 1);
     return NULL;
 }
 
 static void ln_wp_upload_px(const uint32_t *src, int dw, int dh, double sc, const char *path) {
     ln_drop_wp_surf();
     cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
+    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surf);
+        return;
+    }
     unsigned char *dst = cairo_image_surface_get_data(surf);
     int stride = cairo_image_surface_get_stride(surf);
+    if (!dst || stride <= 0) {
+        cairo_surface_destroy(surf);
+        return;
+    }
     for (int y = 0; y < dh; y++)
-        memcpy(dst + y * stride, src + (size_t)y * (size_t)dw, (size_t)dw * sizeof(uint32_t));
+        memcpy(dst + (size_t)y * (size_t)stride, src + (size_t)y * (size_t)dw, (size_t)dw * sizeof(uint32_t));
     cairo_surface_mark_dirty(surf);
     g_ln_wp_surf = surf;
     g_ln_wp_scale = sc;
@@ -830,7 +856,9 @@ static void ln_ensure_wp(double sc) {
             pthread_attr_t attr;
             pthread_attr_init(&attr);
             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            atomic_fetch_add(&g_ln_wp_active_threads, 1);
             if (pthread_create(&th, &attr, ln_wp_loader_main, job) != 0) {
+                atomic_fetch_sub(&g_ln_wp_active_threads, 1);
                 g_ln_wp_loading = false;
                 g_ln_wp_loading_path[0] = 0;
                 free(job);
@@ -932,6 +960,7 @@ static void ln_close(void) {
     g_ln_open_from_dock = false;
     g_kbd_rep_key = 0;
     g_ln_sel_anim = false;
+    wp_request_cancel();
     g_ln_anim_from = g_ln_prog;
     g_ln_anim_to = 0.0;
     g_ln_anim_dur = g_cfg.ln_anim_close > 0.22 ? g_cfg.ln_anim_close : 0.22;
@@ -1007,7 +1036,8 @@ static void ln_tick_anim(void) {
                     g_ln_prog = 0.0;
                     g_ln_open_from_dock = false;
                     nt_dock_reset_all();
-                    ln_free_entries();
+                    /* Keep cached launcher app/run entries alive across opens so
+                     * re-opening does not re-scan all of $PATH every time. */
                     wp_free_all();
                     clip_free_surfaces();
                 }
@@ -1197,9 +1227,7 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
             return;
         }
         if (g_ln_mode == 4 && g_cc_expanded_app[0]) {
-            g_cc_expanded_app[0] = 0;
-            g_cc_scroll = 0;
-            g_dirty = true;
+            cc_collapse_group();
             return;
         }
         if (g_ln_mode == 3 && g_clip_preview) {
@@ -1312,7 +1340,7 @@ static void ln_handle_keysym(xkb_keysym_t sym, const char *utf8) {
         } else if (sym == XKB_KEY_Home) {
             wp_set_sel(0);
         } else if (sym == XKB_KEY_End) {
-            wp_set_sel(999);
+            wp_sel_last();
         } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
             wp_apply_selected();
         }
@@ -1471,9 +1499,11 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
 
     /* Editorial serif italic label */
     time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
-    char meta[32];
-    strftime(meta, sizeof(meta), g_clock_alt ? "%H:%M  \u00b7  LFS" : "%I:%M  \u00b7  LFS", tm);
+    struct tm tm_buf;
+    struct tm *tm = localtime_r(&now, &tm_buf);
+    char meta[32] = "";
+    if (tm)
+        strftime(meta, sizeof(meta), g_clock_alt ? "%H:%M  \u00b7  LFS" : "%I:%M  \u00b7  LFS", tm);
     draw_ln_text_l(cr, g_ln_mode == 0 ? "Launcher" : "Command", g_cfg.font_serif,
                    PANGO_WEIGHT_SEMIBOLD, PANGO_STYLE_ITALIC, 17.5, lx + 12.0, ly + lh - 34.0, with_alpha(g_pal.fg, a));
     draw_ln_text_l(cr, meta, g_cfg.font_main, PANGO_WEIGHT_MEDIUM, PANGO_STYLE_NORMAL,
@@ -1531,7 +1561,7 @@ static void draw_launcher_body(cairo_t *cr, double x, double y, double w, double
             double ry = ry0 + r * 31.0;
             double dist = fabs((double)r - g_ln_sel_slot);
             double ov = dist < 1.0 ? (1.0 - dist) : 0.0;
-            if (g_nhits < 64)
+            if (g_nhits < MAX_HITS)
                 g_hits[g_nhits++] = (HitBox){ rx, ry, rw, 29.0, HIT_LN_ROW, fi };
             Color tc = lerp_color(with_alpha(g_pal.fg, 0.88 * a), with_alpha(g_pal.color0, a), ov);
             Color sc = lerp_color(with_alpha(g_pal.fg, 0.42 * a), with_alpha(g_pal.color0, 0.70 * a), ov);

@@ -2,6 +2,7 @@
 #define FIOREN_VIEW_RENDER_H
 
 #include <cairo/cairo.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pango/pangocairo.h>
 #include <stdbool.h>
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define VIEW_THEME_COLORS "/tmp/fioren-theme/colors"
 #define VIEW_MAX_HITS 64
@@ -164,6 +166,23 @@ static inline bool v_stamp_eq(VStamp a, VStamp b) {
            a.mtime_nsec == b.mtime_nsec && a.size == b.size;
 }
 
+static inline void v_resolve_theme_colors(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    const char *env = getenv("UNDERTERM_COLORS");
+    if (env && env[0]) { snprintf(out, cap, "%s", env); return; }
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0]) {
+        snprintf(out, cap, "%s/fioren-theme/colors", rt);
+        if (access(out, R_OK) == 0) return;
+    }
+    if (access(VIEW_THEME_COLORS, R_OK) == 0) {
+        snprintf(out, cap, "%s", VIEW_THEME_COLORS);
+        return;
+    }
+    if (rt && rt[0]) snprintf(out, cap, "%s/fioren-theme/colors", rt);
+    else snprintf(out, cap, "%s", VIEW_THEME_COLORS);
+}
+
 static inline VPal v_load_pal(VStamp *out_stamp) {
     VPal p;
     p.bg      = v_hex("#0b0b0c", 1.0);
@@ -173,9 +192,20 @@ static inline VPal v_load_pal(VStamp *out_stamp) {
     p.muted   = v_hex("#8f9092", 1.0);
     p.accent  = v_hex("#959798", 1.0);
     p.border  = v_with_a(p.fg, 0.15);
-    if (out_stamp) *out_stamp = v_stat_stamp(VIEW_THEME_COLORS);
-    FILE *f = fopen(VIEW_THEME_COLORS, "r");
-    if (!f) return p;
+    char path[512];
+    v_resolve_theme_colors(path, sizeof(path));
+    if (out_stamp) *out_stamp = v_stat_stamp(path);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return p;
+    struct stat sb;
+    uid_t me = geteuid();
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) ||
+        (sb.st_uid != me && sb.st_uid != 0)) {
+        close(fd);
+        return p;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return p; }
     char line[256];
     while (fgets(line, sizeof(line), f)) {
         char k[64], v[64];
@@ -711,7 +741,7 @@ static inline void v_render(cairo_t *cr, VRenderState *st, const VPal *p) {
             v_ic_fullscreen(cr, rx, ry, 16.0, v_with_a(p->fg, 0.86 * a));
             v_hit_push(st, rx - 16.0, ry - 16.0, 32.0, 32.0, VHIT_FULLSCREEN); rx -= 38.0;
 
-            v_ic_loop(cr, rx, ry, 17.0, v_with_a(st->loop ? p->fg : p->fg, (st->loop ? 1.0 : 0.45) * a));
+            v_ic_loop(cr, rx, ry, 17.0, v_with_a(st->loop ? p->accent : p->fg, (st->loop ? 1.0 : 0.45) * a));
             v_hit_push(st, rx - 16.0, ry - 16.0, 32.0, 32.0, VHIT_LOOP); rx -= 46.0;
 
             /* Plain text speed control (no bg, no outline) */
