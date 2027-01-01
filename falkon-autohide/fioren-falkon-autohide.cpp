@@ -6,9 +6,11 @@
 // Only links Qt6Core/Qt6Gui/Qt6Widgets — survives Falkon updates cleanly.
 // Set FIOREN_FALKON_AUTOHIDE=0 to disable, FIOREN_AUTOHIDE_DEBUG=1 to log.
 
+#include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QEasingCurve>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QHoverEvent>
 #include <QKeyEvent>
@@ -21,6 +23,7 @@
 #include <QTabBar>
 #include <QTimer>
 #include <QVariantAnimation>
+#include <QWheelEvent>
 #include <QWidget>
 #include <QWindow>
 
@@ -43,6 +46,18 @@ constexpr int kInitialHideMs = 900;   // brief glimpse when a window first opens
 constexpr int kShowAnimMs = 260;      // smooth OutCubic reveal duration
 constexpr int kHideAnimMs = 240;      // smooth InOutCubic tuck duration
 constexpr int kShortcutGraceMs = 1800;
+constexpr int kSwipeThresholdPx = 220; // deliberate 2-finger horizontal swipe
+constexpr int kSwipeGapResetMs = 260;
+constexpr int kSwipeWindowMs = 450;
+constexpr int kSwipeCooldownMs = 550;
+
+bool swipeInvertEnabled() {
+    static const bool inv = [] {
+        const char *v = std::getenv("FIOREN_FALKON_SWIPE_INVERT");
+        return v && v[0] && std::strcmp(v, "0") != 0;
+    }();
+    return inv;
+}
 
 bool debugEnabled() {
     static const bool on = [] {
@@ -113,10 +128,17 @@ struct WindowState {
     QPointer<QWidget> header;     // NavigationContainer when found
     QPointer<QWidget> tabWidget;  // fallback if container not shared
     QPointer<QWidget> navBar;
+    QPointer<QWidget> webArea;    // cached tabwidget for 2-finger swipe scoping
     QPointer<QTimer> revealTimer;
     QPointer<QTimer> hideTimer;
     QPointer<QVariantAnimation> anim;
     std::vector<SavedChild> savedChildren;
+    QElapsedTimer swipeClock;
+    qint64 swipeStartMs = 0;
+    qint64 swipeLastMs = 0;
+    qint64 swipeCooldownUntilMs = 0;
+    int swipeAccumX = 0;
+    bool swipeFired = false;
     int capturedHeaderW = 0;
     int lastHeaderHeight = 87;
     int animEndHeight = 87;
@@ -390,6 +412,7 @@ protected:
             t != QEvent::Enter && t != QEvent::Leave &&
             t != QEvent::FocusIn && t != QEvent::FocusOut &&
             t != QEvent::KeyPress && t != QEvent::ShortcutOverride &&
+            t != QEvent::Wheel &&
             t != QEvent::Show && t != QEvent::WindowActivate) {
             return false;
         }
@@ -523,6 +546,10 @@ protected:
             break;
         }
 
+        case QEvent::Wheel:
+            handleWheelSwipe(st, w, static_cast<QWheelEvent *>(ev));
+            break;
+
         default:
             break;
         }
@@ -531,6 +558,92 @@ protected:
 
 private:
     std::unordered_map<QWidget *, WindowState> states_;
+
+    static void triggerHistoryNav(WindowState *st, bool goBack) {
+        if (!st || !st->win)
+            return;
+        const char *btnName = goBack ? "navigation-button-back" : "navigation-button-next";
+        if (auto *btn = st->win->findChild<QAbstractButton *>(QLatin1String(btnName))) {
+            if (btn->isEnabled()) {
+                btn->click();
+                if (debugEnabled()) {
+                    std::fprintf(stderr, "[fioren-autohide] swipe -> %s\n", goBack ? "back" : "forward");
+                }
+            }
+        }
+    }
+
+    static void handleWheelSwipe(WindowState *st, QWidget *w, QWheelEvent *we) {
+        if (!st || !st->win || !st->webArea)
+            return;
+        if (we->modifiers() != Qt::NoModifier || QApplication::activePopupWidget() != nullptr)
+            return;
+        if (w != st->webArea && !st->webArea->isAncestorOf(w))
+            return;
+
+        if (!st->swipeClock.isValid())
+            st->swipeClock.start();
+        const qint64 now = st->swipeClock.elapsed();
+        const Qt::ScrollPhase phase = we->phase();
+
+        if (phase == Qt::ScrollBegin) {
+            st->swipeAccumX = 0;
+            st->swipeFired = false;
+            st->swipeStartMs = now;
+            st->swipeLastMs = now;
+        } else if (phase == Qt::ScrollEnd || phase == Qt::ScrollMomentum) {
+            st->swipeAccumX = 0;
+            st->swipeFired = false;
+            return;
+        }
+        if (now < st->swipeCooldownUntilMs)
+            return;
+
+        const QPoint p = we->pixelDelta();
+        const QPoint a = we->angleDelta();
+        const int dx = !p.isNull() ? p.x() : (a.x() / 2);
+        const int dy = !p.isNull() ? p.y() : (a.y() / 2);
+        if (dx == 0 && dy == 0)
+            return;
+
+        // Require clear horizontal dominance so vertical/diagonal scrolling never triggers navigation.
+        if (std::abs(dy) > std::abs(dx) * 0.45) {
+            st->swipeAccumX = 0;
+            return;
+        }
+
+        if (now - st->swipeLastMs > kSwipeGapResetMs ||
+            (st->swipeAccumX > 0 && dx < 0) ||
+            (st->swipeAccumX < 0 && dx > 0)) {
+            st->swipeAccumX = 0;
+            st->swipeFired = false;
+            st->swipeStartMs = now;
+        }
+        st->swipeLastMs = now;
+        if (st->swipeFired)
+            return;
+
+        if (now - st->swipeStartMs > kSwipeWindowMs) {
+            st->swipeAccumX = 0;
+            st->swipeStartMs = now;
+        }
+        st->swipeAccumX += dx;
+
+        if (std::abs(st->swipeAccumX) >= kSwipeThresholdPx) {
+            // With natural_scrolling=False: fingers left -> wl_pointer delta < 0 -> Qt dx > 0 (Back).
+            bool goBack = (st->swipeAccumX > 0);
+            if (swipeInvertEnabled())
+                goBack = !goBack;
+            if (debugEnabled()) {
+                std::fprintf(stderr, "[fioren-autohide] swipe dx=%d dy=%d accum=%d phase=%d back=%d\n",
+                             dx, dy, st->swipeAccumX, static_cast<int>(phase), goBack ? 1 : 0);
+            }
+            st->swipeFired = true;
+            st->swipeAccumX = 0;
+            st->swipeCooldownUntilMs = now + kSwipeCooldownMs;
+            triggerHistoryNav(st, goBack);
+        }
+    }
 
     WindowState *lookup(QWidget *win) {
         auto it = states_.find(win);
@@ -651,8 +764,10 @@ private:
 
         // Enable hover delivery on the window and its webview area so top-edge hover works on Wayland.
         win->setAttribute(Qt::WA_Hover, true);
-        if (auto *web = win->findChild<QWidget *>(QStringLiteral("tabwidget")))
+        if (auto *web = win->findChild<QWidget *>(QStringLiteral("tabwidget"))) {
+            ptr->webArea = web;
             web->setAttribute(Qt::WA_Hover, true);
+        }
 
         // Align both the tab bar and navigation bar on a crisp 8px Fioren margin grid
         // so favicons (e.g. YouTube) never sit flush against the left window border.
