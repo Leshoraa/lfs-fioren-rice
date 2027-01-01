@@ -13,6 +13,7 @@
 #include <QHoverEvent>
 #include <QKeyEvent>
 #include <QLayout>
+#include <QLineEdit>
 #include <QMouseEvent>
 #include <QPalette>
 #include <QPointer>
@@ -321,6 +322,27 @@ struct WindowState {
         return false;
     }
 
+    void focusLocationBar() {
+        if (!navBar)
+            return;
+        QLineEdit *fallback = nullptr;
+        for (QLineEdit *le : navBar->findChildren<QLineEdit *>(QStringLiteral("locationbar"))) {
+            if (!le)
+                continue;
+            if (!fallback)
+                fallback = le;
+            if (le->isVisibleTo(navBar)) {
+                le->setFocus(Qt::ShortcutFocusReason);
+                le->selectAll();
+                return;
+            }
+        }
+        if (fallback) {
+            fallback->setFocus(Qt::ShortcutFocusReason);
+            fallback->selectAll();
+        }
+    }
+
     void reveal(int graceMs = 0) {
         if (revealTimer)
             revealTimer->stop();
@@ -367,8 +389,8 @@ protected:
         if (t != QEvent::MouseMove && t != QEvent::HoverMove &&
             t != QEvent::Enter && t != QEvent::Leave &&
             t != QEvent::FocusIn && t != QEvent::FocusOut &&
-            t != QEvent::KeyPress && t != QEvent::Show &&
-            t != QEvent::WindowActivate) {
+            t != QEvent::KeyPress && t != QEvent::ShortcutOverride &&
+            t != QEvent::Show && t != QEvent::WindowActivate) {
             return false;
         }
 
@@ -456,12 +478,39 @@ protected:
                 st->scheduleHide(kHideDelayMs);
             break;
 
+        case QEvent::ShortcutOverride: {
+            auto *ke = static_cast<QKeyEvent *>(ev);
+            const auto mods = ke->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier | Qt::MetaModifier);
+            const int key = ke->key();
+            // Replace Falkon's built-in Ctrl+L URL bar shortcut with Ctrl+Alt+D.
+            if (mods == (Qt::ControlModifier | Qt::AltModifier) && key == Qt::Key_D) {
+                ke->accept();
+                return true;
+            }
+            if (mods == Qt::ControlModifier && key == Qt::Key_L) {
+                ke->accept();
+                return true;
+            }
+            break;
+        }
+
         case QEvent::KeyPress: {
             auto *ke = static_cast<QKeyEvent *>(ev);
             const auto mods = ke->modifiers();
+            const auto cleanMods = mods & (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier | Qt::MetaModifier);
             const int key = ke->key();
+            if (cleanMods == (Qt::ControlModifier | Qt::AltModifier) && key == Qt::Key_D) {
+                if (!ke->isAutoRepeat()) {
+                    st->reveal(kShortcutGraceMs);
+                    st->focusLocationBar();
+                }
+                return true;
+            }
+            if (cleanMods == Qt::ControlModifier && key == Qt::Key_L) {
+                return true;
+            }
             if ((mods & Qt::ControlModifier) &&
-                (key == Qt::Key_T || key == Qt::Key_L || key == Qt::Key_K ||
+                (key == Qt::Key_T || key == Qt::Key_K ||
                  key == Qt::Key_W || key == Qt::Key_Tab || key == Qt::Key_Backtab ||
                  (key >= Qt::Key_1 && key <= Qt::Key_9))) {
                 st->reveal(kShortcutGraceMs);
