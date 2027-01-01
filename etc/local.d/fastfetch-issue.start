@@ -1,0 +1,25 @@
+#!/bin/sh
+# Generate /etc/issue with a TTY-safe fastfetch banner before agetty starts.
+# OpenRC agetty declares `after local`, so tty1 shows this right above `lfs login:`.
+
+FASTFETCH=/usr/bin/fastfetch
+CFG=/etc/fastfetch/issue.jsonc
+TMP=/etc/issue.tmp
+
+[ -x "$FASTFETCH" ] || exit 0
+[ -r "$CFG" ] || exit 0
+
+{
+    printf '\n'
+    # Escape literal backslashes so agetty never treats them as \X issue escapes.
+    TERM=linux "$FASTFETCH" --config "$CFG" --pipe false 2>/dev/null | sed 's/\\/\\\\/g'
+    printf '\n'
+} > "$TMP" || { rm -f "$TMP"; exit 0; }
+
+if [ -s "$TMP" ]; then
+    chmod 644 "$TMP"
+    mv -f "$TMP" /etc/issue
+else
+    rm -f "$TMP"
+fi
+exit 0

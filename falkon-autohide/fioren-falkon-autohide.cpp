@@ -1,16 +1,19 @@
-// Lightweight, Falkon-ABI-independent auto-hide header helper for Qt6 Falkon.
+// Lightweight, Falkon-ABI-independent auto-hide bar helper for Qt6 Falkon.
 // Hooks QApplication::exec() via LD_PRELOAD, attaches an event-driven filter
-// (0% idle CPU, no polling), and slides the tab bar + URL bar as an opaque
-// overlay so QWebEngineView never resizes or drops GPU tiles during animation.
+// (0% idle CPU, no polling), places the URL bar above the tab bar at the
+// bottom edge (or top with FIOREN_FALKON_HEADER_POS=top), and slides them as
+// an opaque overlay so QWebEngineView never resizes or drops GPU tiles.
 // Also ensures QtWebEngine's compositor backdrop matches the live dark palette
 // so page transitions, new tabs, and 2-finger swipes never flash pure white.
 //
 // Only links Qt6Core/Qt6Gui/Qt6Widgets — survives Falkon updates cleanly.
-// Set FIOREN_FALKON_AUTOHIDE=0 to disable, FIOREN_AUTOHIDE_DEBUG=1 to log.
+// Set FIOREN_FALKON_AUTOHIDE=0 to disable, FIOREN_FALKON_HEADER_POS=top for top,
+// FIOREN_AUTOHIDE_DEBUG=1 to log.
 
 #include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QBoxLayout>
 #include <QColor>
 #include <QEasingCurve>
 #include <QElapsedTimer>
@@ -42,13 +45,13 @@
 
 namespace {
 
-constexpr int kRevealTopPx = 8;       // tight top-edge strip while hidden
-constexpr int kKeepBufferPx = 24;     // comfortable hysteresis below header while shown
-constexpr int kRevealDelayMs = 150;   // intentional hover dwell before sliding in
+constexpr int kRevealEdgePx = 14;     // comfortable edge strip while hidden (bottom/top)
+constexpr int kKeepBufferPx = 24;     // comfortable hysteresis around bar while shown
+constexpr int kRevealDelayMs = 0;     // instant reveal on edge hover (no sluggish dwell)
 constexpr int kHideDelayMs = 600;     // calm pointer-leave debounce before sliding out
 constexpr int kInitialHideMs = 900;   // brief glimpse when a window first opens
-constexpr int kShowAnimMs = 260;      // smooth OutCubic reveal duration
-constexpr int kHideAnimMs = 240;      // smooth InOutCubic tuck duration
+constexpr int kShowAnimMs = 200;      // crisp OutCubic reveal duration
+constexpr int kHideAnimMs = 220;      // smooth InOutCubic tuck duration
 constexpr int kShortcutGraceMs = 1800;
 constexpr int kSwipeThresholdPx = 220; // deliberate 2-finger horizontal swipe
 constexpr int kSwipeGapResetMs = 260;
@@ -74,6 +77,59 @@ bool debugEnabled() {
 bool autohideEnabled() {
     const char *v = std::getenv("FIOREN_FALKON_AUTOHIDE");
     return !(v && v[0] && std::strcmp(v, "0") == 0);
+}
+
+bool bottomBarEnabled() {
+    static const bool on = [] {
+        const char *pos = std::getenv("FIOREN_FALKON_HEADER_POS");
+        if (pos && pos[0])
+            return std::strcmp(pos, "top") != 0;
+        const char *v = std::getenv("FIOREN_FALKON_BOTTOM");
+        return !(v && v[0] && std::strcmp(v, "0") == 0);
+    }();
+    return on;
+}
+
+QWidget *directChildHolding(QWidget *container, QWidget *desc) {
+    if (!container || !desc)
+        return nullptr;
+    for (QWidget *w = desc; w && w != container; w = w->parentWidget()) {
+        if (w->parentWidget() == container)
+            return w;
+    }
+    return nullptr;
+}
+
+// Arrange URL bar directly above the tab bar (tab bar at the very bottom) when
+// bottom mode is active, and apply balanced Fioren 8px grid margins.
+void applyHeaderOrderAndMargins(QWidget *container, QWidget *tabWidget, QWidget *navBar) {
+    const bool bottom = bottomBarEnabled();
+    if (container && container->layout()) {
+        if (bottom) {
+            if (auto *box = qobject_cast<QBoxLayout *>(container->layout())) {
+                QWidget *tabSlot = directChildHolding(container, tabWidget);
+                QWidget *navSlot = directChildHolding(container, navBar);
+                if (tabSlot && navSlot && tabSlot != navSlot) {
+                    const int tabIdx = box->indexOf(tabSlot);
+                    const int navIdx = box->indexOf(navSlot);
+                    if (tabIdx >= 0 && navIdx >= 0 && tabIdx < navIdx) {
+                        box->removeWidget(tabSlot);
+                        box->addWidget(tabSlot);
+                    }
+                }
+            }
+            container->layout()->setContentsMargins(8, 6, 8, 6);
+        } else {
+            container->layout()->setContentsMargins(8, 6, 8, 0);
+        }
+        container->layout()->setSpacing(0);
+    }
+    if (navBar && navBar->layout()) {
+        if (bottom)
+            navBar->layout()->setContentsMargins(0, 2, 0, 6);
+        else
+            navBar->layout()->setContentsMargins(0, 6, 0, 8);
+    }
 }
 
 using WebPageFn = void *(*)(const void *);
@@ -285,6 +341,22 @@ struct WindowState {
         }
     }
 
+    // Anchor Y in parent coordinates: flush to bottom edge in bottom mode, else top.
+    int overlayAnchorY() const {
+        if (!header)
+            return 0;
+        if (bottomBarEnabled()) {
+            QWidget *parent = header->parentWidget();
+            if (parent && parent->height() > 0)
+                return std::max(0, parent->height() - lastHeaderHeight);
+        }
+        return overlayBaseY;
+    }
+
+    int hiddenOffset() const {
+        return bottomBarEnabled() ? lastHeaderHeight : -lastHeaderHeight;
+    }
+
     // Detach NavigationContainer from its parent QVBoxLayout once so show/hide
     // animates purely via header->setGeometry(). The sibling web area stays at
     // full window height throughout — zero Chromium resize, zero tile drops.
@@ -300,6 +372,12 @@ struct WindowState {
         const int ph = parent->height();
         if (pw <= 0 || ph <= header->height())
             return false;
+
+        applyHeaderOrderAndMargins(header, tabWidget, navBar);
+        if (QLayout *hLay = header->layout()) {
+            hLay->setEnabled(true);
+            hLay->activate();
+        }
 
         overlayBaseY = std::max(0, header->geometry().top());
         lastHeaderHeight = std::max(header->height(), header->sizeHint().height());
@@ -321,17 +399,19 @@ struct WindowState {
             hLay->setEnabled(true);
             hLay->activate();
         }
-        header->setGeometry(0, overlayBaseY, pw, lastHeaderHeight);
+        const int anchorY = overlayAnchorY();
+        header->setGeometry(0, anchorY, pw, lastHeaderHeight);
         header->raise();
         overlayDetached = true;
 
         if (debugEnabled()) {
             std::fprintf(stderr,
-                         "[fioren-autohide] detached overlay win=%p parent=%p(%s) baseY=%d h=%d parent=%dx%d\n",
+                         "[fioren-autohide] detached overlay win=%p pos=%s parent=%p(%s) anchorY=%d h=%d parent=%dx%d\n",
                          static_cast<void *>(win.data()),
+                         bottomBarEnabled() ? "bottom" : "top",
                          static_cast<void *>(parent),
                          parent->metaObject() ? parent->metaObject()->className() : "?",
-                         overlayBaseY, lastHeaderHeight, pw, ph);
+                         anchorY, lastHeaderHeight, pw, ph);
         }
         return true;
     }
@@ -342,7 +422,7 @@ struct WindowState {
         QWidget *parent = header->parentWidget();
         if (!parent || parent->width() <= 0)
             return;
-        const int y = overlayBaseY + overlayOffsetY;
+        const int y = overlayAnchorY() + overlayOffsetY;
         header->setGeometry(0, y, parent->width(), lastHeaderHeight);
         if (header->isVisible())
             header->raise();
@@ -366,7 +446,11 @@ struct WindowState {
         if (!header)
             return;
         if (overlayDetached) {
-            overlayOffsetY = std::clamp(val, -std::max(1, lastHeaderHeight), 0);
+            const int span = std::max(1, lastHeaderHeight);
+            if (bottomBarEnabled())
+                overlayOffsetY = std::clamp(val, 0, span);
+            else
+                overlayOffsetY = std::clamp(val, -span, 0);
             syncOverlayGeometry();
             return;
         }
@@ -391,7 +475,7 @@ struct WindowState {
             return;
         animating = false;
         if (header && overlayDetached) {
-            overlayOffsetY = targetShown ? 0 : -lastHeaderHeight;
+            overlayOffsetY = targetShown ? 0 : hiddenOffset();
             syncOverlayGeometry();
             header->setVisible(targetShown);
             if (targetShown)
@@ -448,10 +532,13 @@ struct WindowState {
             detachOverlayIfReady();
 
         if (overlayDetached) {
-            const int endY = visible ? 0 : -lastHeaderHeight;
+            const int offHidden = hiddenOffset();
+            const int endY = visible ? 0 : offHidden;
             if (targetShown == visible && (!animating || animEndValue == endY))
                 return;
 
+            const int lo = std::min(0, offHidden);
+            const int hi = std::max(0, offHidden);
             int startY = overlayOffsetY;
             if (animating && anim && anim->state() == QAbstractAnimation::Running) {
                 startY = anim->currentValue().toInt();
@@ -459,7 +546,7 @@ struct WindowState {
                 anim->stop();
                 reversing = false;
             } else {
-                startY = header->isVisible() ? std::clamp(overlayOffsetY, -lastHeaderHeight, 0) : -lastHeaderHeight;
+                startY = header->isVisible() ? std::clamp(overlayOffsetY, lo, hi) : offHidden;
             }
 
             targetShown = visible;
@@ -564,11 +651,29 @@ struct WindowState {
         anim->start();
     }
 
+    int targetHeaderTop() const {
+        if (header) {
+            if (overlayDetached) {
+                QWidget *parent = header->parentWidget();
+                return parent ? parent->mapTo(win, QPoint(0, overlayAnchorY())).y() : overlayAnchorY();
+            }
+            if (header->isVisible())
+                return header->mapTo(win, QPoint(0, 0)).y();
+            return win ? std::max(0, win->height() - lastHeaderHeight) : 0;
+        }
+        int top = win ? win->height() : 0;
+        if (tabWidget && tabWidget->isVisible())
+            top = std::min(top, tabWidget->mapTo(win, QPoint(0, 0)).y());
+        if (navBar && navBar->isVisible())
+            top = std::min(top, navBar->mapTo(win, QPoint(0, 0)).y());
+        return top;
+    }
+
     int targetHeaderBottom() const {
         if (header) {
             if (overlayDetached) {
                 QWidget *parent = header->parentWidget();
-                const int top = parent ? parent->mapTo(win, QPoint(0, overlayBaseY)).y() : overlayBaseY;
+                const int top = parent ? parent->mapTo(win, QPoint(0, overlayAnchorY())).y() : overlayAnchorY();
                 return top + lastHeaderHeight;
             }
             if (header->isVisible()) {
@@ -670,7 +775,7 @@ protected:
             t != QEvent::Enter && t != QEvent::Leave &&
             t != QEvent::FocusIn && t != QEvent::FocusOut &&
             t != QEvent::KeyPress && t != QEvent::ShortcutOverride &&
-            t != QEvent::Wheel && t != QEvent::Resize &&
+            t != QEvent::Wheel && t != QEvent::Resize && t != QEvent::Move &&
             t != QEvent::Show && t != QEvent::WindowActivate &&
             t != QEvent::ApplicationPaletteChange) {
             return false;
@@ -701,18 +806,22 @@ protected:
             return false;
         }
 
-        if (t == QEvent::Show) {
-            if (w->inherits("LocationCompleterView")) {
-                applyCompleterPalette(w);
+        if (t == QEvent::Show || (bottomBarEnabled() && (t == QEvent::Resize || t == QEvent::Move))) {
+            QWidget *completer = nullptr;
+            if (w->inherits("LocationCompleterView"))
+                completer = w;
+            else if (QWidget *p = w->parentWidget(); p && p->inherits("LocationCompleterView"))
+                completer = p;
+            if (completer) {
+                if (t == QEvent::Show)
+                    applyCompleterPalette(completer);
+                if (bottomBarEnabled())
+                    repositionCompleterAboveUrlBar(completer);
                 return false;
             }
-            if (QWidget *p = w->parentWidget()) {
-                if (p->inherits("LocationCompleterView")) {
-                    applyCompleterPalette(p);
-                    return false;
-                }
-            }
         }
+        if (t == QEvent::Move)
+            return false;
 
         QWidget *win = w->window();
         if (!win || !win->isWindow())
@@ -850,6 +959,55 @@ protected:
 private:
     std::unordered_map<QWidget *, WindowState> states_;
 
+    // Keep the URL autocomplete popup above the URL bar when the bar sits at the bottom.
+    void repositionCompleterAboveUrlBar(QWidget *completer) {
+        if (!completer)
+            return;
+        if (completer->property("_fioren_repositioning").toBool())
+            return;
+        QWidget *focus = QApplication::focusWidget();
+        if (!focus)
+            return;
+        QWidget *win = focus->window();
+        if (!win)
+            return;
+        WindowState *st = lookup(win);
+        if (!st || !st->navBar)
+            return;
+        const int navTopInWin = st->navBar->mapTo(win, QPoint(0, 0)).y();
+        const int navLeftInWin = st->navBar->mapTo(win, QPoint(0, 0)).x();
+        const int ch = completer->height();
+        if (ch <= 0)
+            return;
+        const int targetYInWin = std::max(0, navTopInWin - ch - 4);
+        const int targetH = std::max(0, navTopInWin - 4 - targetYInWin);
+        QPoint desiredPos;
+        if (completer->isWindow()) {
+            const QPoint origin = win->mapToGlobal(QPoint(0, targetYInWin));
+            desiredPos = QPoint(completer->x(), origin.y());
+            // Clamp X inside window if popup was placed relative to locationbar.
+            if (desiredPos.x() == 0)
+                desiredPos.setX(win->mapToGlobal(QPoint(navLeftInWin, 0)).x());
+        } else if (QWidget *parent = completer->parentWidget()) {
+            const QPoint inParent = parent->mapFrom(win, QPoint(0, targetYInWin));
+            desiredPos = QPoint(completer->x(), std::max(0, inParent.y()));
+        } else {
+            return;
+        }
+        completer->setProperty("_fioren_repositioning", true);
+        if (targetH > 0 && ch > targetH)
+            completer->resize(completer->width(), targetH);
+        if (completer->pos() != desiredPos)
+            completer->move(desiredPos);
+        completer->setProperty("_fioren_repositioning", false);
+        if (debugEnabled()) {
+            std::fprintf(stderr,
+                         "[fioren-autohide] completer pos=%d,%d size=%dx%d isWin=%d navTopInWin=%d\n",
+                         completer->x(), completer->y(), completer->width(), completer->height(),
+                         completer->isWindow() ? 1 : 0, navTopInWin);
+        }
+    }
+
     static void triggerHistoryNav(WindowState *st, bool goBack) {
         if (!st || !st->win)
             return;
@@ -944,10 +1102,37 @@ private:
     void handlePointerY(WindowState *st, int y) {
         if (!autohideEnabled() || y < 0)
             return;
+        if (bottomBarEnabled()) {
+            const int winH = st->win ? st->win->height() : 0;
+            if (winH <= 0)
+                return;
+            if (!st->targetShown) {
+                if (y >= winH - kRevealEdgePx) {
+                    if (st->animating || kRevealDelayMs <= 0) {
+                        st->reveal(0);
+                    } else if (st->revealTimer && !st->revealTimer->isActive()) {
+                        st->revealTimer->start(kRevealDelayMs);
+                    }
+                } else if (st->revealTimer) {
+                    st->revealTimer->stop();
+                }
+            } else {
+                if (st->revealTimer)
+                    st->revealTimer->stop();
+                const int top = st->targetHeaderTop();
+                if (y >= top - kKeepBufferPx) {
+                    st->shortcutPinned = false;
+                    if (st->hideTimer)
+                        st->hideTimer->stop();
+                } else {
+                    st->scheduleHide(kHideDelayMs);
+                }
+            }
+            return;
+        }
         if (!st->targetShown) {
-            if (y <= kRevealTopPx) {
-                if (st->animating) {
-                    // Pointer returned while closing: reverse smoothly without dwell delay.
+            if (y <= kRevealEdgePx) {
+                if (st->animating || kRevealDelayMs <= 0) {
                     st->reveal(0);
                 } else if (st->revealTimer && !st->revealTimer->isActive()) {
                     st->revealTimer->start(kRevealDelayMs);
@@ -1053,21 +1238,23 @@ private:
             s->finishAnimation();
         });
 
-        // Enable hover delivery on the window and its webview area so top-edge hover works on Wayland.
+        // Enable hover delivery on the window and its webview area so edge hover works on Wayland.
         win->setAttribute(Qt::WA_Hover, true);
         if (auto *web = win->findChild<QWidget *>(QStringLiteral("tabwidget"))) {
             ptr->webArea = web;
             web->setAttribute(Qt::WA_Hover, true);
         }
 
-        // Align both the tab bar and navigation bar on a crisp 8px Fioren margin grid
-        // so favicons (e.g. YouTube) never sit flush against the left window border.
-        if (container && container->layout()) {
-            container->layout()->setContentsMargins(8, 6, 8, 0);
-            container->layout()->setSpacing(0);
-        }
-        if (QLayout *nLay = navBar->layout()) {
-            nLay->setContentsMargins(0, 6, 0, 8);
+        // Put URL bar directly above the tab bar at the bottom edge (or top when opted out)
+        // with balanced 8px Fioren grid margins.
+        applyHeaderOrderAndMargins(container, tabWidget, navBar);
+        if (!autohideEnabled() && bottomBarEnabled() && container && container->parentWidget()) {
+            if (auto *pBox = qobject_cast<QBoxLayout *>(container->parentWidget()->layout())) {
+                if (pBox->indexOf(container) >= 0) {
+                    pBox->removeWidget(container);
+                    pBox->addWidget(container);
+                }
+            }
         }
         // Disable Fusion's stray tab bar baseline rule underneath the add-tab button.
         if (auto *tb = qobject_cast<QTabBar *>(tabBar))
@@ -1134,8 +1321,9 @@ extern "C" int _ZN12QApplication4execEv() {
             auto *filter = new AutoHideFilter(qApp);
             qApp->installEventFilter(filter);
             if (debugEnabled())
-                std::fprintf(stderr, "[fioren-autohide] installed on %s (autohide=%d)\n",
-                             qPrintable(appName), autohideEnabled() ? 1 : 0);
+                std::fprintf(stderr, "[fioren-autohide] installed on %s (autohide=%d pos=%s)\n",
+                             qPrintable(appName), autohideEnabled() ? 1 : 0,
+                             bottomBarEnabled() ? "bottom" : "top");
         }
     }
     return realExec();

@@ -274,7 +274,7 @@ echo "[2/8] Installing /etc configs & /usr/local helpers"
 install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d" "$TARGET/etc/modprobe.d" \
     "$TARGET/etc/udev/rules.d" "$TARGET/etc/fioren-bar" "$TARGET/etc/progressive" \
     "$TARGET/etc/underterm" "$TARGET/etc/gtk-3.0" "$TARGET/etc/gtk-4.0" \
-    "$TARGET/etc/fonts" "$TARGET/etc/fioren-templates" "$TARGET/etc/fioren-templates/fastfetch" \
+    "$TARGET/etc/fonts" "$TARGET/etc/fastfetch" "$TARGET/etc/fioren-templates" "$TARGET/etc/fioren-templates/fastfetch" \
     "$TARGET/etc/fioren-templates/qt6ct/colors" "$TARGET/etc/fioren-templates/qt6ct/qss" \
     "$TARGET/etc/fioren-templates/pcmanfm-qt/default" "$TARGET/etc/fioren-templates/falkon/themes/fioren/images" \
     "$TARGET/etc/fioren-templates/falkon/profiles/default" "$TARGET/etc/sysctl.d" \
@@ -301,6 +301,7 @@ install -m 644 "$REPO/etc/wireplumber/wireplumber.conf.d/50-minimal.conf" "$TARG
 install -m 644 "$REPO/etc/pipewire/pipewire.conf.d/50-minimal.conf"       "$TARGET/etc/pipewire/pipewire.conf.d/50-minimal.conf"
 install -m 644 "$REPO/etc/pipewire/client.conf.d/50-minimal.conf"         "$TARGET/etc/pipewire/client.conf.d/50-minimal.conf"
 install -m 644 "$REPO/etc/fioren-templates/btop.conf"             "$TARGET/etc/fioren-templates/btop.conf"
+install -m 644 "$REPO/etc/fastfetch/issue.jsonc"            "$TARGET/etc/fastfetch/issue.jsonc"
 install -m 644 "$REPO/etc/fioren-templates/fastfetch/config.jsonc" "$TARGET/etc/fioren-templates/fastfetch/config.jsonc"
 install -m 644 "$REPO/etc/fioren-templates/zshrc"                 "$TARGET/etc/fioren-templates/zshrc"
 install -m 644 "$REPO/etc/fioren-templates/vscodium-settings.json" "$TARGET/etc/fioren-templates/vscodium-settings.json"
@@ -317,6 +318,7 @@ install -m 644 "$REPO/falkon-autohide/fioren-falkon-autohide.cpp" "$TARGET/usr/s
 install -m 644 "$REPO/falkon-autohide/Makefile" "$TARGET/usr/src/fioren-falkon-autohide/Makefile"
 install -m 644 "$REPO/etc/nix/nix.conf"                 "$TARGET/etc/nix/nix.conf"
 install -m 755 "$REPO/etc/local.d/vivobook-sysfs.start" "$TARGET/etc/local.d/vivobook-sysfs.start"
+install -m 755 "$REPO/etc/local.d/fastfetch-issue.start" "$TARGET/etc/local.d/fastfetch-issue.start"
 install -m 644 "$REPO/etc/modprobe.d/asus-wmi.conf"     "$TARGET/etc/modprobe.d/asus-wmi.conf"
 install -m 644 "$REPO/etc/modprobe.d/iwlwifi.conf"      "$TARGET/etc/modprobe.d/iwlwifi.conf"
 install -m 644 "$REPO/etc/udev/rules.d/50-amd-epp.rules"   "$TARGET/etc/udev/rules.d/50-amd-epp.rules"
