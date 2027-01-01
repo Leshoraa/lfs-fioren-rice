@@ -1,7 +1,12 @@
 /* Fioren flat borderless theme for Falkon (Qt6 + QtWebEngine).
  * Uses palette(...) roles exclusively so wallpaper accent changes exported
  * by fioren-bar -> qt6ct/colors/fioren.conf automatically recolor the chrome.
- * Corner convention: 4px outer panels/bars, 2px inner buttons/tabs/pills.
+ *
+ * Design rhythm (matches fioren-bar & pcmanfm-qt):
+ *   - Outer surfaces / bars / popups / menus / address bar: radius 4px, NO border
+ *   - Inner controls / tabs / buttons / rows / scrollbars:  radius 2px, NO border
+ *   - Spacing grid: 8px outer bar margin, 6px control gap, 4px tight inset
+ *   - Active/selected pills: palette(base) fill + palette(highlight) accent text
  */
 
 *[html-link-look="true"] {
@@ -9,20 +14,47 @@
     text-decoration: underline;
 }
 
-/* Main window & chrome */
-#mainwindow {
+/* --- Main window, menus, bars (override qt6ct 1px borders) --- */
+#mainwindow,
+QMainWindow,
+QDialog {
     background-color: palette(window);
     color: palette(window-text);
-}
-
-#mainwindow-menubar {
-    background-color: palette(window);
     border: none;
 }
 
-#mainwindow-statusbar {
+#mainwindow-menubar,
+QMenuBar {
     background-color: palette(window);
     color: palette(window-text);
+    border: none;
+    padding: 4px 8px;
+    spacing: 4px;
+}
+
+QMenuBar::item {
+    background: transparent;
+    border: none;
+    border-radius: 2px;
+    padding: 4px 10px;
+}
+
+QMenuBar::item:selected,
+QMenuBar::item:pressed {
+    background-color: palette(base);
+    color: palette(highlight);
+}
+
+#mainwindow-statusbar,
+QStatusBar {
+    background-color: palette(window);
+    color: palette(window-text);
+    border: none;
+    padding: 2px 8px;
+    min-height: 22px;
+}
+
+QStatusBar::item {
     border: none;
 }
 
@@ -30,29 +62,134 @@
     padding-right: 6px;
 }
 
-/* Navigation bar */
+/* --- Tab bar: balanced 8px horizontal & 6px top breathing room --- */
+#tabbarwidget {
+    background-color: palette(window);
+    border: none;
+    padding: 6px 8px 0px 8px;
+}
+
+#tabbar {
+    background-color: palette(window);
+    border: none;
+    qproperty-tabPadding: -1;
+    qproperty-baseColor: 0;
+}
+
+#tabbar::tab {
+    background-color: palette(window);
+    color: palette(window-text);
+    border: none;
+    border-radius: 2px;
+    padding: 6px 12px;
+    margin: 0px 4px 0px 0px;
+    min-height: 20px;
+}
+
+#tabbar::tab:hover:!selected {
+    background-color: palette(alternate-base);
+    border: none;
+}
+
+#tabbar::tab:selected {
+    background-color: palette(base);
+    color: palette(highlight);
+    border: none;
+}
+
+#tabbar::close-button,
+QTabBar::close-button {
+    image: url(images/close.svg);
+    subcontrol-position: right;
+    border: none;
+    border-radius: 2px;
+    padding: 3px;
+    margin: 0px 0px 0px 4px;
+}
+
+#tabbar::close-button:hover,
+QTabBar::close-button:hover {
+    image: url(images/close-hover.svg);
+    background-color: palette(alternate-base);
+}
+
+#tabbar-button-left,
+#tabbar-button-right,
+#tabwidget-button-opentabs,
+#tabwidget-button-closedtabs,
+#tabwidget-button-addtab {
+    background: transparent;
+    border: none;
+    border-radius: 2px;
+    padding: 3px;
+    margin: 0px 2px;
+}
+
+#tabbar-button-left:hover,
+#tabbar-button-right:hover,
+#tabwidget-button-opentabs:hover,
+#tabwidget-button-closedtabs:hover,
+#tabwidget-button-addtab:hover {
+    background-color: palette(alternate-base);
+}
+
+#tabbar-button-right {
+    qproperty-themeIcon: "arrow-right";
+    qproperty-fixedsize: 20px 24px;
+}
+
+#tabbar-button-left {
+    qproperty-themeIcon: "arrow-left";
+    qproperty-fixedsize: 20px 24px;
+}
+
+#tabwidget-button-opentabs {
+    qproperty-themeIcon: "arrow-down";
+    qproperty-fixedsize: 22px 24px;
+}
+
+#tabwidget-button-closedtabs {
+    qproperty-themeIcon: "user-trash-full";
+    qproperty-fixedsize: 24px 24px;
+}
+
+#tabwidget-button-addtab {
+    qproperty-themeIcon: "list-add";
+    qproperty-fixedsize: 24px 24px;
+}
+
+/* --- Navigation bar: single uniform 8px outer margin, 6px gap --- */
 #navigationbar {
     background-color: palette(window);
     border: none;
-    padding: 4px 6px 5px 6px;
-    qproperty-layoutMargin: 4;
-    qproperty-layoutSpacing: 4;
+    padding: 0px;
+    qproperty-layoutMargin: 8;
+    qproperty-layoutSpacing: 6;
 }
 
-#navigationbar QToolButton {
+#navigationbar QToolButton,
+NavigationBarToolButton,
+StatusBarButton {
     background: transparent;
     border: none;
     border-radius: 2px;
     padding: 5px;
+    min-width: 24px;
+    min-height: 24px;
+    margin: 0px;
 }
 
-#navigationbar QToolButton:hover {
+#navigationbar QToolButton:hover,
+NavigationBarToolButton:hover,
+StatusBarButton:hover {
     background-color: palette(alternate-base);
     border: none;
 }
 
 #navigationbar QToolButton:pressed,
-#navigationbar QToolButton:checked {
+#navigationbar QToolButton:checked,
+NavigationBarToolButton:pressed,
+NavigationBarToolButton:checked {
     background-color: palette(base);
     color: palette(highlight);
     border: none;
@@ -97,6 +234,7 @@
 #navigation-toolbutton-badge {
     background: palette(base);
     color: palette(highlight);
+    border: none;
     border-radius: 2px;
     margin: 0px 1px;
     padding: 0px 3px;
@@ -106,89 +244,28 @@ ToolButton[button-id="button-downloads"] {
     qproperty-themeIcon: "edit-download";
 }
 
-/* Tab bar (flat borderless, active pill = base bg + accent text) */
-#tabbar {
-    background-color: palette(window);
-    border: none;
-    qproperty-tabPadding: -1;
-    qproperty-baseColor: 0;
-}
-
-#tabbar::tab {
-    background-color: palette(window);
-    color: palette(window-text);
-    border: none;
-    border-radius: 2px;
-    padding: 5px 12px;
-    margin: 2px 2px 0px 0px;
-}
-
-#tabbar::tab:hover:!selected {
-    background-color: palette(alternate-base);
-    border: none;
-}
-
-#tabbar::tab:selected {
-    background-color: palette(base);
-    color: palette(highlight);
-    border: none;
-}
-
-#tabbar::close-button,
-QTabBar::close-button {
-    image: url(images/close.svg);
-    subcontrol-position: right;
-    border: none;
-    border-radius: 2px;
-    padding: 2px;
-    margin: 0px 2px;
-}
-
-#tabbar::close-button:hover,
-QTabBar::close-button:hover {
-    image: url(images/close-hover.svg);
-    background-color: palette(alternate-base);
-}
-
-#tabbar-button-right {
-    qproperty-themeIcon: "arrow-right";
-    qproperty-fixedsize: 16px 24px;
-}
-
-#tabbar-button-left {
-    qproperty-themeIcon: "arrow-left";
-    qproperty-fixedsize: 16px 24px;
-}
-
-#tabwidget-button-opentabs {
-    qproperty-themeIcon: "arrow-down";
-    qproperty-fixedsize: 20px 24px;
-}
-
-#tabwidget-button-closedtabs {
-    qproperty-themeIcon: "user-trash-full";
-    qproperty-fixedsize: 22px 24px;
-}
-
-#tabwidget-button-addtab {
-    qproperty-themeIcon: "list-add";
-    qproperty-fixedsize: 22px 24px;
-}
-
-/* Location bar & search bar (borderless surface elevation) */
-#locationbar {
+/* --- Unified address bar & optional search bar: flat 4px surface pill --- */
+#locationbar,
+#websearchbar {
     background-color: palette(base);
     color: palette(text);
     border: none;
     border-radius: 4px;
-    padding: 4px 8px;
-    min-height: 22px;
-    qproperty-leftMargin: 24;
+    padding: 5px 10px;
+    min-height: 24px;
+    qproperty-leftMargin: 26;
     selection-background-color: palette(highlight);
     selection-color: palette(highlighted-text);
 }
 
-#locationbar:focus {
+#locationbar:hover,
+#websearchbar:hover {
+    background-color: palette(alternate-base);
+    border: none;
+}
+
+#locationbar:focus,
+#websearchbar:focus {
     background-color: palette(alternate-base);
     border: none;
 }
@@ -206,7 +283,7 @@ QTabBar::close-button:hover {
 #locationbar-siteicon {
     border: none;
     background: transparent;
-    padding-left: 5px;
+    padding-left: 6px;
     qproperty-fixedsize: 22px 16px;
 }
 
@@ -225,23 +302,6 @@ QTabBar::close-button:hover {
     qproperty-fixedsize: 16px 16px;
 }
 
-#websearchbar {
-    background-color: palette(base);
-    color: palette(text);
-    border: none;
-    border-radius: 4px;
-    padding: 4px 8px;
-    min-height: 22px;
-    qproperty-leftMargin: 24;
-    selection-background-color: palette(highlight);
-    selection-color: palette(highlighted-text);
-}
-
-#websearchbar:focus {
-    background-color: palette(alternate-base);
-    border: none;
-}
-
 #websearchbar-searchbutton {
     qproperty-fixedsize: 20px 16px;
     qproperty-themeIcon: "edit-find";
@@ -254,11 +314,38 @@ QTabBar::close-button:hover {
     qproperty-fixedsize: 22px 16px;
 }
 
-/* Bookmarks bar & sidebar */
+/* --- Address bar completion popup (no outer outline) --- */
+LocationBarPopup,
+LocationCompleterView {
+    background-color: palette(base);
+    color: palette(text);
+    border: none;
+    border-radius: 4px;
+    outline: 0;
+    padding: 4px;
+}
+
+LocationCompleterView::item {
+    border: none;
+    border-radius: 2px;
+    padding: 6px 10px;
+    margin: 1px 0px;
+}
+
+LocationCompleterView::item:hover {
+    background-color: palette(alternate-base);
+}
+
+LocationCompleterView::item:selected {
+    background-color: palette(button);
+    color: palette(highlight);
+}
+
+/* --- Bookmarks bar & sidebar --- */
 #bookmarksbar {
     background-color: palette(window);
     border: none;
-    padding: 2px 6px;
+    padding: 0px 8px 6px 8px;
 }
 
 #bookmarksbar QToolButton,
@@ -266,7 +353,8 @@ QTabBar::close-button:hover {
     background: transparent;
     border: none;
     border-radius: 2px;
-    padding: 3px 6px;
+    padding: 4px 8px;
+    margin-right: 4px;
 }
 
 #bookmarksbar QToolButton:hover,
@@ -275,29 +363,310 @@ QTabBar::close-button:hover {
 }
 
 #sidebar {
-    background: palette(window);
+    background-color: palette(window);
     border: none;
+    padding: 6px 0px 6px 8px;
 }
 
-/* In-page find bar */
+/* --- In-page find bar --- */
 SearchToolBar {
     background-color: palette(window);
     border: none;
-    padding: 3px 6px;
+    padding: 6px 8px;
+}
+
+SearchToolBar QToolButton {
+    background: transparent;
+    border: none;
+    border-radius: 2px;
+    padding: 4px 6px;
+}
+
+SearchToolBar QToolButton:hover {
+    background-color: palette(alternate-base);
+}
+
+SearchToolBar #lineEdit {
+    background-color: palette(base);
+    border: none;
+    border-radius: 4px;
+    padding: 5px 10px;
 }
 
 SearchToolBar #lineEdit[notfound="true"] {
-    background-color: #4a2a2a;
+    background-color: #3a2323;
     color: palette(text);
 }
 
-/* About dialog */
+/* --- Override qt6ct borders across Falkon menus, tooltips, inputs & dialogs --- */
+QMenu {
+    background-color: palette(base);
+    color: palette(text);
+    border: none;
+    border-radius: 4px;
+    padding: 6px;
+}
+
+QMenu::item {
+    border: none;
+    border-radius: 2px;
+    padding: 6px 14px;
+    margin: 1px 0px;
+}
+
+QMenu::item:selected {
+    background-color: palette(alternate-base);
+    color: palette(highlight);
+}
+
+QMenu::separator {
+    height: 1px;
+    background-color: palette(mid);
+    margin: 4px 8px;
+}
+
+QToolTip {
+    background-color: palette(base);
+    color: palette(text);
+    border: none;
+    border-radius: 4px;
+    padding: 6px 10px;
+}
+
+QLineEdit,
+QPlainTextEdit,
+QTextEdit,
+QSpinBox,
+QDoubleSpinBox {
+    background-color: palette(base);
+    color: palette(text);
+    border: none;
+    border-radius: 2px;
+    padding: 5px 10px;
+    selection-background-color: palette(highlight);
+    selection-color: palette(highlighted-text);
+}
+
+QLineEdit:focus,
+QPlainTextEdit:focus,
+QTextEdit:focus,
+QSpinBox:focus,
+QDoubleSpinBox:focus {
+    background-color: palette(alternate-base);
+    border: none;
+}
+
+QComboBox {
+    background-color: palette(base);
+    color: palette(text);
+    border: none;
+    border-radius: 2px;
+    padding: 5px 10px;
+    min-height: 22px;
+}
+
+QComboBox:hover,
+QComboBox:on {
+    background-color: palette(alternate-base);
+    border: none;
+}
+
+QComboBox::drop-down {
+    border: none;
+    width: 20px;
+}
+
+QComboBox QAbstractItemView {
+    background-color: palette(base);
+    color: palette(text);
+    border: none;
+    border-radius: 4px;
+    padding: 4px;
+    outline: 0;
+}
+
+QComboBox QAbstractItemView::item {
+    border: none;
+    border-radius: 2px;
+    padding: 5px 10px;
+}
+
+QComboBox QAbstractItemView::item:selected {
+    background-color: palette(alternate-base);
+    color: palette(highlight);
+}
+
+QPushButton {
+    background-color: palette(button);
+    color: palette(button-text);
+    border: none;
+    border-radius: 2px;
+    padding: 6px 14px;
+    min-height: 20px;
+}
+
+QPushButton:hover {
+    background-color: palette(alternate-base);
+    border: none;
+}
+
+QPushButton:pressed,
+QPushButton:checked {
+    background-color: palette(base);
+    color: palette(highlight);
+    border: none;
+}
+
+QAbstractItemView,
+QTreeView,
+QListView {
+    background-color: palette(base);
+    color: palette(text);
+    border: none;
+    border-radius: 4px;
+    outline: 0;
+    padding: 4px;
+}
+
+QTreeView::item,
+QListView::item {
+    border: none;
+    border-radius: 2px;
+    padding: 5px 8px;
+    margin: 1px 0px;
+}
+
+QTreeView::item:hover,
+QListView::item:hover {
+    background-color: palette(alternate-base);
+}
+
+QTreeView::item:selected,
+QListView::item:selected {
+    background-color: palette(button);
+    color: palette(highlight);
+    border: none;
+}
+
+QHeaderView::section {
+    background-color: palette(alternate-base);
+    color: palette(text);
+    border: none;
+    padding: 6px 10px;
+}
+
+QTabWidget::pane {
+    background-color: palette(window);
+    border: none;
+}
+
+QGroupBox {
+    background-color: palette(base);
+    border: none;
+    border-radius: 4px;
+    margin-top: 14px;
+    padding: 14px 10px 10px 10px;
+}
+
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 10px;
+    padding: 0px 6px;
+    color: palette(highlight);
+    background-color: palette(window);
+    border-radius: 2px;
+}
+
+QCheckBox::indicator,
+QRadioButton::indicator {
+    width: 14px;
+    height: 14px;
+    border: none;
+    background-color: palette(button);
+}
+
+QCheckBox::indicator {
+    border-radius: 2px;
+}
+
+QRadioButton::indicator {
+    border-radius: 7px;
+}
+
+QCheckBox::indicator:checked,
+QRadioButton::indicator:checked {
+    background-color: palette(highlight);
+}
+
+QFrame[frameShape="4"],
+QFrame[frameShape="5"] {
+    background: transparent;
+    border: none;
+    max-width: 0px;
+    max-height: 0px;
+}
+
+/* --- Slim flat scrollbars --- */
+QScrollBar:vertical {
+    background: transparent;
+    width: 6px;
+    margin: 4px 2px;
+}
+
+QScrollBar::handle:vertical {
+    background-color: palette(midlight);
+    border: none;
+    border-radius: 2px;
+    min-height: 28px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background-color: palette(highlight);
+}
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 6px;
+    margin: 2px 4px;
+}
+
+QScrollBar::handle:horizontal {
+    background-color: palette(midlight);
+    border: none;
+    border-radius: 2px;
+    min-width: 28px;
+}
+
+QScrollBar::handle:horizontal:hover {
+    background-color: palette(highlight);
+}
+
+QScrollBar::add-line:vertical,
+QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {
+    background: transparent;
+    border: none;
+    height: 0px;
+}
+
+QScrollBar::add-line:horizontal,
+QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal,
+QScrollBar::sub-page:horizontal {
+    background: transparent;
+    border: none;
+    width: 0px;
+}
+
+/* --- About, notifications, library & JS dialogs --- */
 AboutDialog #label,
 AboutDialog #textLabel {
     background: palette(window);
+    border: none;
 }
 
-/* In-app notifications */
 DesktopNotification {
     background-color: palette(base);
     border: none;
@@ -308,7 +677,7 @@ DesktopNotification #frame {
     background-color: palette(base);
     border: none;
     border-radius: 4px;
-    padding: 10px;
+    padding: 12px;
 }
 
 DesktopNotification #heading {
@@ -320,10 +689,10 @@ DesktopNotification #text {
     color: palette(text);
 }
 
-/* Browsing library & JS dialogs */
 BrowsingLibrary #tabs,
 BrowsingLibrary #frame {
     background-color: palette(window);
+    border: none;
 }
 
 #jsFrame {
