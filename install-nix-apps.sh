@@ -89,6 +89,15 @@ if [ -f "$TPL/falkon/profiles/default/settings.ini" ] && [ ! -e "$HOME/.config/f
     sed "s|@HOME@|$HOME|g" "$TPL/falkon/profiles/default/settings.ini" > "$HOME/.config/falkon/profiles/default/settings.ini"
     chmod 600 "$HOME/.config/falkon/profiles/default/settings.ini" 2>/dev/null || true
 fi
+# Ensure YouTube timedtext/session endpoints stay unblocked (stops qoe retry storm & missing CC).
+_fk_custom="$HOME/.config/falkon/profiles/default/adblock/customlist.txt"
+if [ ! -f "$_fk_custom" ]; then
+    printf 'Title: Custom Rules\nUrl: \n[Adblock Plus 1.1.1]\n' > "$_fk_custom"
+fi
+for _rule in '@@||youtube.com/api/timedtext^' '@@||youtube.com/api/stats/qoe^' '@@||youtube.com/ptracking^'; do
+    grep -Fqx "$_rule" "$_fk_custom" 2>/dev/null || printf '%s\n' "$_rule" >> "$_fk_custom"
+done
+unset _fk_custom _rule
 # Bootstrap extra EasyList-family AdBlock subscriptions (non-fatal if offline).
 if command -v curl >/dev/null 2>&1; then
     _fk_ab="$HOME/.config/falkon/profiles/default/adblock"
@@ -186,7 +195,7 @@ if [ -d "$NIX_P/share" ]; then
     esac
 fi
 if [ -z "${QTWEBENGINE_CHROMIUM_FLAGS:-}" ]; then
-    export QTWEBENGINE_CHROMIUM_FLAGS="--lang=en-US --disable-blink-features=AutomationControlled --renderer-process-limit=3 --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --enable-gpu-rasterization --ignore-gpu-blocklist --enable-zero-copy"
+    export QTWEBENGINE_CHROMIUM_FLAGS="--lang=en-US --disable-blink-features=AutomationControlled --renderer-process-limit=3 --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --enable-gpu-rasterization --ignore-gpu-blocklist"
 fi
 # Avoid Chromium reporting en-POSIX (triggers Google anti-bot CAPTCHAs) when system LANG=C.UTF-8.
 case "${LANG:-}" in
