@@ -286,7 +286,7 @@ static double ease_in_out_quad(double t) {
     return (t < 0.5) ? (2.0 * t * t) : (1.0 - 2.0 * (1.0 - t) * (1.0 - t));
 }
 
-static bool anim_tick(AnimScalar *a) {
+static bool anim_tick_ease(AnimScalar *a, bool in_out_close) {
     if (!a->anim) return false;
     double dur = a->dur > 0.001 ? a->dur : 0.22;
     double p = (anim_now_sec() - a->t0) / dur;
@@ -296,9 +296,13 @@ static bool anim_tick(AnimScalar *a) {
         return true;
     }
     if (p < 0.0) p = 0.0;
-    /* Ease per transition so both open and close decelerate cleanly to zero velocity. */
-    a->cur = a->from + (a->to - a->from) * ease_out_cubic(p);
+    double e = (in_out_close && a->to < a->from) ? ease_in_out_quad(p) : ease_out_cubic(p);
+    a->cur = a->from + (a->to - a->from) * e;
     return true;
+}
+
+static bool anim_tick(AnimScalar *a) {
+    return anim_tick_ease(a, false);
 }
 
 static Color lerp_color(Color a, Color b, double t) {
@@ -322,7 +326,7 @@ static bool ui_anims_tick(void) {
     ch |= anim_tick(&g_net_anim);
     ch |= anim_tick(&g_bat_anim);
     ch |= anim_tick(&g_rec_anim);
-    ch |= anim_tick(&g_media_card_anim);
+    ch |= anim_tick_ease(&g_media_card_anim, true);
     ch |= anim_tick(&g_media_seek_anim);
     for (int i = 0; i < MAX_TAGS; i++) {
         ch |= anim_tick(&g_ws_act[i]);
@@ -2571,7 +2575,9 @@ static void media_art_ensure(void) {
 }
 
 static void media_draw_art(cairo_t *cr, double x, double y, double sz, double r, double a) {
-    media_art_ensure();
+    /* Avoid spawning/statting album art while the card is already closing. */
+    if (g_media_card_want)
+        media_art_ensure();
     if (g_media_art_surf) {
         int sw = cairo_image_surface_get_width(g_media_art_surf);
         int sh = cairo_image_surface_get_height(g_media_art_surf);
@@ -2624,6 +2630,15 @@ static void media_seek_apply(double ptr_x, bool commit) {
     }
 }
 
+static int media_card_poll_ms(void) {
+    if (g_media_hover || !g_media_card_want || g_media_hover_leave_ts <= 0.0)
+        return 10000;
+    double rem = 0.18 - (anim_now_sec() - g_media_hover_leave_ts);
+    if (rem <= 0.0) return 1;
+    int ms = (int)ceil(rem * 1000.0);
+    return ms < 1 ? 1 : (ms > 1000 ? 1000 : ms);
+}
+
 static void media_card_tick(void) {
     double now = anim_now_sec();
     bool dock_busy = g_cfg.dock_mode && (nt_dock_has_active_content() || nt_dock_has_ghost());
@@ -2632,10 +2647,12 @@ static void media_card_tick(void) {
                  (g_media_hover_leave_ts > 0.0 && (now - g_media_hover_leave_ts) < 0.18));
     if (want != g_media_card_want) {
         g_media_card_want = want;
-        anim_set_target_dur(&g_media_card_anim, want ? 1.0 : 0.0, want ? 0.20 : 0.18);
+        anim_set_target_dur(&g_media_card_anim, want ? 1.0 : 0.0, want ? 0.22 : 0.24);
         g_dirty = true;
     }
-    if (!g_media_seek_dragging && g_media_card_anim.cur > 0.05 && g_media.active &&
+    /* Never block the UI thread on synchronous playerctl while opening/closing. */
+    if (want && !g_media_card_anim.anim && !g_media_seek_dragging &&
+        g_media_card_anim.cur > 0.95 && g_media.active &&
         g_media.length_us > 0 && (now - g_media_pos_ts) >= 1.0) {
         g_media_pos_ts = now;
         char buf[64];
@@ -3778,6 +3795,15 @@ static void render(void) {
         if (want_h > g_panel_canvas_h) g_panel_canvas_h = want_h;
         canvas_w = g_panel_canvas_w;
         canvas_h = g_panel_canvas_h;
+    } else if (g_media_card_anim.cur > 0.005 || g_media_card_anim.anim) {
+        /* Hold SHM & layer-shell canvas at full hover-card size throughout open/close
+         * so frames never thrash memfd_create/mmap or set_size round-trips. */
+        int want_w = (int)ceil(fmax(bar_w, MEDIA_CARD_W));
+        int want_h = (int)ceil(g_cfg.bar_height + MEDIA_CARD_H);
+        if (want_w > g_panel_canvas_w) g_panel_canvas_w = want_w;
+        if (want_h > g_panel_canvas_h) g_panel_canvas_h = want_h;
+        canvas_w = g_panel_canvas_w;
+        canvas_h = g_panel_canvas_h;
     } else {
         g_panel_canvas_w = 0;
         g_panel_canvas_h = 0;
@@ -4714,6 +4740,8 @@ int main(void) {
         if (np < poll_ms) poll_ms = np;
         int csp = cc_split_poll_ms();
         if (csp < poll_ms) poll_ms = csp;
+        int mp = media_card_poll_ms();
+        if (mp < poll_ms) poll_ms = mp;
         if (g_ln_open && ln_cursor_tick()) g_dirty = true;
         int pr = poll(fds, (nfds_t)nfds, poll_ms);
         if (pr < 0) {
