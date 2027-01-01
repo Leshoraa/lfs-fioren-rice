@@ -72,7 +72,8 @@ QStatusBar::item {
 #tabbar {
     background-color: palette(window);
     border: none;
-    margin: 6px 8px 0px 8px;
+    margin: 0px;
+    padding: 0px 8px 0px 8px;
     qproperty-tabPadding: 8;
     qproperty-baseColor: 0;
 }
@@ -164,7 +165,7 @@ QTabBar::close-button:hover {
     background-color: palette(window);
     border: none;
     padding: 0px;
-    qproperty-layoutMargin: 8;
+    qproperty-layoutMargin: 0;
     qproperty-layoutSpacing: 6;
 }
 

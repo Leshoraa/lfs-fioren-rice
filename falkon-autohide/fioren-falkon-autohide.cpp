@@ -10,6 +10,7 @@
 #include <QEvent>
 #include <QHoverEvent>
 #include <QKeyEvent>
+#include <QLayout>
 #include <QMouseEvent>
 #include <QPointer>
 #include <QTimer>
@@ -127,7 +128,7 @@ struct WindowState {
     }
 
     void scheduleHide(int delayMs = kHideDelayMs) {
-        if (!shown || !hideTimer)
+        if (!autohideEnabled() || !shown || !hideTimer)
             return;
         if (shouldKeepVisible()) {
             hideTimer->stop();
@@ -195,7 +196,8 @@ protected:
         case QEvent::Show:
             // On first show of a main browser window, keep visible momentarily
             // so initial layout height is measured accurately, then auto-hide.
-            if (st->shown && st->hideTimer && !st->hideTimer->isActive() && !st->shouldKeepVisible()) {
+            if (autohideEnabled() && st->shown && st->hideTimer && !st->hideTimer->isActive() &&
+                !st->shouldKeepVisible()) {
                 st->hideTimer->start(600);
             }
             break;
@@ -255,7 +257,7 @@ private:
     std::unordered_map<QWidget *, WindowState> states_;
 
     void handlePointerY(WindowState *st, int y) {
-        if (y < 0)
+        if (!autohideEnabled() || y < 0)
             return;
         if (!st->shown) {
             if (y <= kRevealTopPx)
@@ -332,6 +334,16 @@ private:
         if (auto *web = win->findChild<QWidget *>(QStringLiteral("tabwidget")))
             web->setAttribute(Qt::WA_Hover, true);
 
+        // Align both the tab bar and navigation bar on a crisp 8px Fioren margin grid
+        // so favicons (e.g. YouTube) never sit flush against the left window border.
+        if (container && container->layout()) {
+            container->layout()->setContentsMargins(8, 6, 8, 0);
+            container->layout()->setSpacing(0);
+        }
+        if (QLayout *nLay = navBar->layout()) {
+            nLay->setContentsMargins(0, 6, 0, 8);
+        }
+
         if (debugEnabled()) {
             std::fprintf(stderr,
                          "[fioren-autohide] attached win=%p header=%p(%s) tabW=%p(%s) nav=%p\n",
@@ -358,13 +370,14 @@ extern "C" int _ZN12QApplication4execEv() {
     // Prevent child processes (QtWebEngineProcess, xdg-open, etc.) from inheriting LD_PRELOAD.
     unsetenv("LD_PRELOAD");
 
-    if (autohideEnabled() && qApp) {
+    if (qApp) {
         const QString appName = qApp->applicationName().toLower();
         if (appName.contains(QStringLiteral("falkon"))) {
             auto *filter = new AutoHideFilter(qApp);
             qApp->installEventFilter(filter);
             if (debugEnabled())
-                std::fprintf(stderr, "[fioren-autohide] installed on %s\n", qPrintable(appName));
+                std::fprintf(stderr, "[fioren-autohide] installed on %s (autohide=%d)\n",
+                             qPrintable(appName), autohideEnabled() ? 1 : 0);
         }
     }
     return realExec();

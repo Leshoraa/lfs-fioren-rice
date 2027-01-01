@@ -164,10 +164,17 @@ if [ -d "$NIX_P/share" ]; then
     esac
 fi
 if [ -z "${QTWEBENGINE_CHROMIUM_FLAGS:-}" ]; then
-    export QTWEBENGINE_CHROMIUM_FLAGS="--renderer-process-limit=3 --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --enable-gpu-rasterization --ignore-gpu-blocklist --enable-zero-copy"
+    export QTWEBENGINE_CHROMIUM_FLAGS="--lang=en-US --disable-blink-features=AutomationControlled --renderer-process-limit=3 --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --enable-gpu-rasterization --ignore-gpu-blocklist --enable-zero-copy"
 fi
+# Avoid Chromium reporting en-POSIX (triggers Google anti-bot CAPTCHAs) when system LANG=C.UTF-8.
+case "${LANG:-}" in
+    ""|C|C.*|POSIX)
+        export LANG="en_US.UTF-8"
+        export LC_MESSAGES="en_US.UTF-8"
+        ;;
+esac
 AUTOHIDE_SO="$HOME/.local/lib/fioren/fioren-falkon-autohide.so"
-if [ -r "$AUTOHIDE_SO" ] && [ "${FIOREN_FALKON_AUTOHIDE:-1}" != "0" ]; then
+if [ -r "$AUTOHIDE_SO" ]; then
     LD_PRELOAD="$AUTOHIDE_SO${LD_PRELOAD:+:$LD_PRELOAD}" exec "$NIX_P/bin/falkon" "$@"
 fi
 exec "$NIX_P/bin/falkon" "$@"
