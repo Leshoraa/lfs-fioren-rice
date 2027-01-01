@@ -4322,12 +4322,20 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    borderspx = 3\n'
             '    borderepx = 2\n'
             '    borderspx_offset = 2\n'
-            '    borderepx_negative_offset = 0',
-            '    borderpx = 6\n'
-            '    borderspx = 2\n'
-            '    borderepx = 4\n'
-            '    borderspx_offset = 0\n'
-            '    borderepx_negative_offset = 0'
+            '    borderepx_negative_offset = 0\n'
+            '    border_color_type = "BrdStartEnd"     # BrdOriginal, BrdStart, BrdEnd, BrdStartEnd\n'
+            '    urgentcolor = "0xffffffff"\n'
+            '    bordercolor = "0xafa9a5ff"\n'
+            '    focuscolor = "0xafa9a5ff"',
+            '    borderpx = 8\n'
+            '    borderspx = 4\n'
+            '    borderepx = 2\n'
+            '    borderspx_offset = 4\n'
+            '    borderepx_negative_offset = 6\n'
+            '    border_color_type = "BrdStartEnd"     # BrdOriginal, BrdStart, BrdEnd, BrdStartEnd\n'
+            '    urgentcolor = "0xffffffff"\n'
+            '    bordercolor = "0x00000000"\n'
+            '    focuscolor = "0x00000000"'
         ),
         (
             '    cursor_size = 20',

@@ -69,15 +69,15 @@ class Blur:
 
 class Border_Details:
     # base border (borderpx), "start" ring (outer) and "end" ring (inner)
-    borderpx = 6
-    borderspx = 2
-    borderepx = 4
-    borderspx_offset = 0
-    borderepx_negative_offset = 0
+    borderpx = 8
+    borderspx = 4
+    borderepx = 2
+    borderspx_offset = 4
+    borderepx_negative_offset = 6
     border_color_type = "BrdStartEnd"     # BrdOriginal, BrdStart, BrdEnd, BrdStartEnd
     urgentcolor = "0xffffffff"
-    bordercolor = "0xafa9a5ff"
-    focuscolor = "0xafa9a5ff"
+    bordercolor = "0x00000000"
+    focuscolor = "0x00000000"
     borderscolor = "0x65727aff"
     borders_focuscolor = "0x8e9ea7ff"
     borders_urgentcolor = "0xe8e9e8ff"

@@ -935,11 +935,9 @@ static void pal_commit(PalRGB bg, PalRGB fg, PalRGB c1, PalRGB accent, PalRGB se
     g_pal_gen++;
     pal_export_files(bg, fg, accent, ansi);
     snprintf(g_pal_ipc_cmd, sizeof(g_pal_ipc_cmd),
-             "colors 0x%02x%02x%02xff 0x%02x%02x%02xff 0x%02x%02x%02x99 0x%02x%02x%02x80 "
+             "colors 0x%02x%02x%02xff 0x00000000 0x00000000 0x%02x%02x%02x80 "
              "0x%02x%02x%02xff 0x%02x%02x%02xff 0x%02x%02x%02xd8 0x%02x%02x%02xa0\n",
              accent.r, accent.g, accent.b,
-             accent.r, accent.g, accent.b,
-             c1.r, c1.g, c1.b,
              c1.r, c1.g, c1.b,
              accent.r, accent.g, accent.b,
              bg.r, bg.g, bg.b,
