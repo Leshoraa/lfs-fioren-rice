@@ -3251,6 +3251,7 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
                                                    (double)dw, (double)dh, start_a);
                         g_ln_prog = 0.0;
                         g_ln_animating = false;
+                        g_ln_anim_first_frame = false;
                         /* Never block rendering on pthread_join() or wipe the launcher cache here;
                          * signal cancellation and defer wp_free_all() to the main loop. */
                         wp_request_cancel();
@@ -3620,10 +3621,6 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
                         g_panel_cache_pal_gen = g_pal_gen;
                     }
                 }
-                if (g_ln_anim_first_frame) {
-                    g_ln_anim_first_frame = false;
-                    g_ln_anim_t0 = anim_now_sec();
-                }
                 if (g_panel_cache && ba > 0.01) {
                     double dpx = px, dpy = py;
                     cairo_user_to_device(cr, &dpx, &dpy);
@@ -3650,6 +3647,12 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
                 if (g_ln_mode == 4)
                     cc_transform_coords(px, PANEL_SCALE);
                 cairo_restore(cr);
+            }
+            /* Clear first-frame latch regardless of cache path; otherwise closing
+             * with an active query or selection animation deadlocks open. */
+            if (g_ln_anim_first_frame) {
+                g_ln_anim_first_frame = false;
+                g_ln_anim_t0 = anim_now_sec();
             }
             cairo_restore(cr);
         } else {
@@ -4046,7 +4049,7 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
             clip_free_preview();
             g_dirty = true;
         } else if (h->kind == HIT_CLIP_CARD) {
-            if (h->arg == g_clip_sel) clip_open_preview();
+            if (h->arg == g_clip_sel) clip_copy_selected();
             else { g_clip_sel = h->arg; g_dirty = true; }
         } else if (h->kind == HIT_CC_WIFI) {
             ln_switch_mode(6);

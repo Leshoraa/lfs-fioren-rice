@@ -1021,8 +1021,18 @@ static void ln_open_power(void) {
 static void ln_tick_anim(void) {
     if (g_ln_animating) {
         if (g_ln_anim_first_frame) {
-            g_ln_prog = g_ln_anim_from;
-            g_dirty = true;
+            if (!g_ln_open && g_ln_anim_from <= 0.001) {
+                g_ln_anim_first_frame = false;
+                g_ln_animating = false;
+                g_ln_prog = 0.0;
+                g_ln_open_from_dock = false;
+                nt_dock_reset_all();
+                wp_free_all();
+                clip_free_surfaces();
+            } else {
+                g_ln_prog = g_ln_anim_from;
+                g_dirty = true;
+            }
         } else {
             double elapsed = ln_now_sec() - g_ln_anim_t0;
             double p = elapsed / (g_ln_anim_dur > 0.001 ? g_ln_anim_dur : 0.12);

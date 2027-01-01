@@ -7,28 +7,38 @@
 // Set FIOREN_FALKON_AUTOHIDE=0 to disable, FIOREN_AUTOHIDE_DEBUG=1 to log.
 
 #include <QApplication>
+#include <QEasingCurve>
 #include <QEvent>
 #include <QHoverEvent>
 #include <QKeyEvent>
 #include <QLayout>
 #include <QMouseEvent>
 #include <QPointer>
+#include <QRect>
 #include <QTimer>
+#include <QVariantAnimation>
 #include <QWidget>
 #include <QWindow>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
-constexpr int kRevealTopPx = 10;      // hover strip at top edge while hidden
-constexpr int kKeepBufferPx = 16;     // hysteresis below header while shown
-constexpr int kHideDelayMs = 300;     // pointer-leave debounce
-constexpr int kShortcutGraceMs = 1500;
+constexpr int kRevealTopPx = 8;       // tight top-edge strip while hidden
+constexpr int kKeepBufferPx = 24;     // comfortable hysteresis below header while shown
+constexpr int kRevealDelayMs = 150;   // intentional hover dwell before sliding in
+constexpr int kHideDelayMs = 600;     // calm pointer-leave debounce before sliding out
+constexpr int kInitialHideMs = 900;   // brief glimpse when a window first opens
+constexpr int kShowAnimMs = 260;      // smooth OutCubic reveal duration
+constexpr int kHideAnimMs = 240;      // smooth InOutCubic tuck duration
+constexpr int kShortcutGraceMs = 1800;
 
 bool debugEnabled() {
     static const bool on = [] {
@@ -43,15 +53,28 @@ bool autohideEnabled() {
     return !(v && v[0] && std::strcmp(v, "0") == 0);
 }
 
+struct SavedChild {
+    QPointer<QWidget> w;
+    QRect geom;
+};
+
 struct WindowState {
     QPointer<QWidget> win;
     QPointer<QWidget> header;     // NavigationContainer when found
     QPointer<QWidget> tabWidget;  // fallback if container not shared
     QPointer<QWidget> navBar;
+    QPointer<QTimer> revealTimer;
     QPointer<QTimer> hideTimer;
-    bool shown = true;
+    QPointer<QVariantAnimation> anim;
+    std::vector<SavedChild> savedChildren;
+    int capturedHeaderW = 0;
+    int lastHeaderHeight = 87;
+    int animEndHeight = 87;
+    bool targetShown = true;
+    bool animating = false;
+    bool reversing = false;
     bool shortcutPinned = false;
-    int lastHeaderHeight = 80;
+    bool hasShownOnce = false;
 
     static bool isHeaderLineEdit(const QWidget *w, const QWidget *header, const QWidget *navBar) {
         if (!w)
@@ -65,30 +88,166 @@ struct WindowState {
         return false;
     }
 
-    void setPartsVisible(bool visible) {
-        if (shown == visible)
+    void captureNaturalState() {
+        if (!header || animating || !header->isVisible() || header->height() <= 20)
             return;
-        if (!visible && header && header->isVisible() && header->height() > 20)
-            lastHeaderHeight = header->height();
-        else if (!visible && tabWidget && navBar && tabWidget->isVisible() && navBar->isVisible())
-            lastHeaderHeight = tabWidget->height() + navBar->height();
-
-        shown = visible;
-        if (header) {
-            header->setVisible(visible);
-        } else {
-            if (tabWidget) tabWidget->setVisible(visible);
-            if (navBar) navBar->setVisible(visible);
-        }
-        if (debugEnabled()) {
-            std::fprintf(stderr, "[fioren-autohide] window=%p visible=%d lastH=%d\n",
-                         static_cast<void *>(win.data()), visible ? 1 : 0, lastHeaderHeight);
+        lastHeaderHeight = header->height();
+        capturedHeaderW = header->width();
+        savedChildren.clear();
+        const auto children = header->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly);
+        savedChildren.reserve(children.size());
+        for (QWidget *c : children) {
+            if (c && !c->isHidden())
+                savedChildren.push_back({c, c->geometry()});
         }
     }
 
-    int currentHeaderBottom() const {
-        if (header && header->isVisible() && header->height() > 0)
-            return header->mapTo(win, QPoint(0, header->height())).y();
+    void applyHeightFrame(int h) {
+        if (!header)
+            return;
+        const int clamped = std::clamp(h, 0, std::max(1, lastHeaderHeight));
+        const int offsetY = clamped - lastHeaderHeight;
+        const int curW = header->width();
+        const int deltaW = (capturedHeaderW > 0 && curW > 0) ? (curW - capturedHeaderW) : 0;
+        header->setFixedHeight(clamped);
+        for (const auto &sc : savedChildren) {
+            if (!sc.w)
+                continue;
+            QRect g = sc.geom;
+            g.moveTop(g.y() + offsetY);
+            if (deltaW != 0)
+                g.setWidth(std::max(0, g.width() + deltaW));
+            sc.w->setGeometry(g);
+        }
+    }
+
+    void finishAnimation() {
+        if (reversing)
+            return;
+        animating = false;
+        if (header) {
+            const int curW = header->width();
+            const int deltaW = (capturedHeaderW > 0 && curW > 0) ? (curW - capturedHeaderW) : 0;
+            for (const auto &sc : savedChildren) {
+                if (!sc.w)
+                    continue;
+                QRect g = sc.geom;
+                if (deltaW != 0)
+                    g.setWidth(std::max(0, g.width() + deltaW));
+                sc.w->setGeometry(g);
+            }
+            if (!targetShown)
+                header->setVisible(false);
+            header->setMinimumHeight(0);
+            header->setMaximumHeight(QWIDGETSIZE_MAX);
+            if (QLayout *lay = header->layout()) {
+                lay->setEnabled(true);
+                if (targetShown)
+                    lay->activate();
+            }
+            if (targetShown)
+                header->setVisible(true);
+            header->updateGeometry();
+        } else {
+            if (tabWidget) tabWidget->setVisible(targetShown);
+            if (navBar) navBar->setVisible(targetShown);
+        }
+        if (debugEnabled()) {
+            std::fprintf(stderr, "[fioren-autohide] settled win=%p visible=%d lastH=%d\n",
+                         static_cast<void *>(win.data()), targetShown ? 1 : 0, lastHeaderHeight);
+        }
+    }
+
+    void animateTo(bool visible) {
+        if (revealTimer)
+            revealTimer->stop();
+        if (!header) {
+            if (targetShown == visible)
+                return;
+            targetShown = visible;
+            if (!visible && tabWidget && navBar && tabWidget->isVisible() && navBar->isVisible())
+                lastHeaderHeight = tabWidget->height() + navBar->height();
+            if (tabWidget) tabWidget->setVisible(visible);
+            if (navBar) navBar->setVisible(visible);
+            return;
+        }
+        if (targetShown == visible && (!animating || animEndHeight == (visible ? lastHeaderHeight : 0)))
+            return;
+
+        int startH = 0;
+        if (animating && anim && anim->state() == QAbstractAnimation::Running) {
+            startH = anim->currentValue().toInt();
+            reversing = true;
+            anim->stop();
+            reversing = false;
+        } else if (!visible) {
+            captureNaturalState();
+            startH = header->isVisible() ? std::max(0, header->height()) : 0;
+            if (startH <= 0) {
+                targetShown = false;
+                return;
+            }
+        } else {
+            if (savedChildren.empty() && !header->isVisible()) {
+                // Fallback if header was somehow hidden before we captured natural geometry.
+                header->setMinimumHeight(0);
+                header->setMaximumHeight(QWIDGETSIZE_MAX);
+                if (QLayout *lay = header->layout()) {
+                    lay->setEnabled(true);
+                    lay->activate();
+                }
+                header->setVisible(true);
+                captureNaturalState();
+                startH = lastHeaderHeight;
+                targetShown = true;
+                return;
+            }
+            startH = header->isVisible() ? std::clamp(header->height(), 0, lastHeaderHeight) : 0;
+        }
+
+        targetShown = visible;
+        const int endH = visible ? lastHeaderHeight : 0;
+        animEndHeight = endH;
+
+        if (!anim || startH == endH) {
+            finishAnimation();
+            return;
+        }
+
+        if (QLayout *lay = header->layout())
+            lay->setEnabled(false);
+
+        const double span = std::max(1.0, static_cast<double>(lastHeaderHeight));
+        const double frac = std::clamp(std::abs(endH - startH) / span, 0.0, 1.0);
+        const int baseDur = visible ? kShowAnimMs : kHideAnimMs;
+        const int dur = std::max(70, static_cast<int>(std::lround(baseDur * frac)));
+
+        animating = true;
+        applyHeightFrame(startH);
+        if (visible && !header->isVisible())
+            header->setVisible(true);
+
+        anim->setDuration(dur);
+        anim->setEasingCurve(visible ? QEasingCurve::OutCubic : QEasingCurve::InOutCubic);
+        anim->setStartValue(startH);
+        anim->setEndValue(endH);
+
+        if (debugEnabled()) {
+            std::fprintf(stderr, "[fioren-autohide] anim win=%p %d->%d dur=%dms targetVisible=%d\n",
+                         static_cast<void *>(win.data()), startH, endH, dur, visible ? 1 : 0);
+        }
+        anim->start();
+    }
+
+    int targetHeaderBottom() const {
+        if (header) {
+            if (header->isVisible()) {
+                const int top = header->mapTo(win, QPoint(0, 0)).y();
+                const int h = animating ? lastHeaderHeight : std::max(header->height(), 0);
+                return top + (h > 0 ? h : lastHeaderHeight);
+            }
+            return lastHeaderHeight;
+        }
         int bot = 0;
         if (tabWidget && tabWidget->isVisible())
             bot = std::max(bot, tabWidget->mapTo(win, QPoint(0, tabWidget->height())).y());
@@ -104,7 +263,7 @@ struct WindowState {
             return false;
         if (QApplication::activePopupWidget() != nullptr)
             return true;
-        if (QApplication::mouseButtons() != Qt::NoButton && shown)
+        if (QApplication::mouseButtons() != Qt::NoButton && targetShown)
             return true;
         // Keep visible while URL bar or any header input (locationbar/search/find) has focus.
         // Queried dynamically because Falkon creates per-tab LocationBar widgets.
@@ -114,21 +273,23 @@ struct WindowState {
     }
 
     void reveal(int graceMs = 0) {
+        if (revealTimer)
+            revealTimer->stop();
         if (hideTimer)
             hideTimer->stop();
         if (graceMs > 0) {
             shortcutPinned = true;
-            setPartsVisible(true);
+            animateTo(true);
             if (hideTimer)
                 hideTimer->start(graceMs);
             return;
         }
         shortcutPinned = false;
-        setPartsVisible(true);
+        animateTo(true);
     }
 
     void scheduleHide(int delayMs = kHideDelayMs) {
-        if (!autohideEnabled() || !shown || !hideTimer)
+        if (!autohideEnabled() || !targetShown || !hideTimer)
             return;
         if (shouldKeepVisible()) {
             hideTimer->stop();
@@ -195,10 +356,11 @@ protected:
         switch (t) {
         case QEvent::Show:
             // On first show of a main browser window, keep visible momentarily
-            // so initial layout height is measured accurately, then auto-hide.
-            if (autohideEnabled() && st->shown && st->hideTimer && !st->hideTimer->isActive() &&
-                !st->shouldKeepVisible()) {
-                st->hideTimer->start(600);
+            // so initial layout height is measured accurately, then slide away smoothly.
+            if (!st->hasShownOnce && autohideEnabled() && st->targetShown &&
+                st->hideTimer && !st->hideTimer->isActive() && !st->shouldKeepVisible()) {
+                st->hasShownOnce = true;
+                st->hideTimer->start(kInitialHideMs);
             }
             break;
 
@@ -215,8 +377,11 @@ protected:
         }
 
         case QEvent::Leave:
-            if (w == win)
+            if (w == win) {
+                if (st->revealTimer)
+                    st->revealTimer->stop();
                 st->scheduleHide(kHideDelayMs);
+            }
             break;
 
         case QEvent::FocusIn:
@@ -242,7 +407,7 @@ protected:
                 st->reveal(kShortcutGraceMs);
             } else if (key == Qt::Key_Escape &&
                        WindowState::isHeaderLineEdit(QApplication::focusWidget(), st->header, st->navBar)) {
-                st->scheduleHide(150);
+                st->scheduleHide(250);
             }
             break;
         }
@@ -256,14 +421,29 @@ protected:
 private:
     std::unordered_map<QWidget *, WindowState> states_;
 
+    WindowState *lookup(QWidget *win) {
+        auto it = states_.find(win);
+        return (it != states_.end()) ? &it->second : nullptr;
+    }
+
     void handlePointerY(WindowState *st, int y) {
         if (!autohideEnabled() || y < 0)
             return;
-        if (!st->shown) {
-            if (y <= kRevealTopPx)
-                st->reveal();
+        if (!st->targetShown) {
+            if (y <= kRevealTopPx) {
+                if (st->animating) {
+                    // Pointer returned while closing: reverse smoothly without dwell delay.
+                    st->reveal(0);
+                } else if (st->revealTimer && !st->revealTimer->isActive()) {
+                    st->revealTimer->start(kRevealDelayMs);
+                }
+            } else if (st->revealTimer) {
+                st->revealTimer->stop();
+            }
         } else {
-            const int bottom = st->currentHeaderBottom();
+            if (st->revealTimer)
+                st->revealTimer->stop();
+            const int bottom = st->targetHeaderBottom();
             if (y <= bottom + kKeepBufferPx) {
                 st->shortcutPinned = false;
                 if (st->hideTimer)
@@ -275,9 +455,8 @@ private:
     }
 
     WindowState *ensureWindow(QWidget *win) {
-        auto it = states_.find(win);
-        if (it != states_.end())
-            return &it->second;
+        if (WindowState *existing = lookup(win))
+            return existing;
 
         QWidget *tabBar = win->findChild<QWidget *>(QStringLiteral("tabbar"));
         QWidget *navBar = win->findChild<QWidget *>(QStringLiteral("navigationbar"));
@@ -308,25 +487,55 @@ private:
         st.header = container;
         st.tabWidget = tabWidget;
         st.navBar = navBar;
-        st.shown = true;
+        st.targetShown = true;
 
-        auto *timer = new QTimer(win);
-        timer->setSingleShot(true);
-        st.hideTimer = timer;
+        auto *revealTimer = new QTimer(win);
+        revealTimer->setSingleShot(true);
+        st.revealTimer = revealTimer;
+
+        auto *hideTimer = new QTimer(win);
+        hideTimer->setSingleShot(true);
+        st.hideTimer = hideTimer;
+
+        auto *anim = new QVariantAnimation(win);
+        st.anim = anim;
 
         auto [insIt, ok] = states_.emplace(win, std::move(st));
         if (!ok)
             return nullptr;
 
         WindowState *ptr = &insIt->second;
+        QPointer<AutoHideFilter> self(this);
+
         // Clean up map entry safely when the window is destroyed.
         QObject::connect(win, &QObject::destroyed, this, [this, win] {
             states_.erase(win);
         });
-        QObject::connect(timer, &QTimer::timeout, win, [ptr] {
-            ptr->shortcutPinned = false;
-            if (!ptr->shouldKeepVisible())
-                ptr->setPartsVisible(false);
+        QObject::connect(revealTimer, &QTimer::timeout, win, [self, win] {
+            if (!self) return;
+            WindowState *s = self->lookup(win);
+            if (!s || !autohideEnabled() || s->targetShown) return;
+            s->reveal(0);
+        });
+        QObject::connect(hideTimer, &QTimer::timeout, win, [self, win] {
+            if (!self) return;
+            WindowState *s = self->lookup(win);
+            if (!s) return;
+            s->shortcutPinned = false;
+            if (!s->shouldKeepVisible())
+                s->animateTo(false);
+        });
+        QObject::connect(anim, &QVariantAnimation::valueChanged, win, [self, win](const QVariant &v) {
+            if (!self) return;
+            WindowState *s = self->lookup(win);
+            if (!s || !s->animating) return;
+            s->applyHeightFrame(v.toInt());
+        });
+        QObject::connect(anim, &QVariantAnimation::finished, win, [self, win] {
+            if (!self) return;
+            WindowState *s = self->lookup(win);
+            if (!s) return;
+            s->finishAnimation();
         });
 
         // Enable hover delivery on the window and its webview area so top-edge hover works on Wayland.
