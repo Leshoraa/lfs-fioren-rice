@@ -634,6 +634,7 @@ static void pal_sync_falkon(PalRGB bg, PalRGB fg, PalRGB accent) {
     char html[1536];
     int n = snprintf(html, sizeof(html),
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<link rel=\"icon\" href=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='3' fill='%%23%02x%02x%02x'/></svg>\">"
         "<title>New Tab</title><style>"
         "html,body{margin:0;height:100%%;background:#%02x%02x%02x;color:#%02x%02x%02x;"
         "font-family:\"Adwaita Sans\",sans-serif;display:flex;align-items:center;justify-content:center;}"
@@ -650,6 +651,7 @@ static void pal_sync_falkon(PalRGB bg, PalRGB fg, PalRGB accent) {
         "<form action=\"https://www.google.com/search\" method=\"get\">"
         "<input type=\"text\" name=\"q\" placeholder=\"Search Google…\" autocomplete=\"off\" autofocus>"
         "</form></div></body></html>\n",
+        accent.r, accent.g, accent.b,
         bg.r, bg.g, bg.b,
         fg.r, fg.g, fg.b,
         accent.r, accent.g, accent.b,

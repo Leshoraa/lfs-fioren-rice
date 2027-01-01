@@ -66,13 +66,14 @@ QStatusBar::item {
 #tabbarwidget {
     background-color: palette(window);
     border: none;
-    padding: 6px 8px 0px 8px;
+    padding: 0px;
 }
 
 #tabbar {
     background-color: palette(window);
     border: none;
-    qproperty-tabPadding: -1;
+    margin: 6px 8px 0px 8px;
+    qproperty-tabPadding: 8;
     qproperty-baseColor: 0;
 }
 
@@ -81,7 +82,7 @@ QStatusBar::item {
     color: palette(window-text);
     border: none;
     border-radius: 2px;
-    padding: 6px 12px;
+    padding: 6px 14px;
     margin: 0px 4px 0px 0px;
     min-height: 20px;
 }
