@@ -252,7 +252,7 @@ keys = [
     ["MODKEY", "t", "spawn", "underterm"],
     ["MODKEY", "d", "spawn", "pkill -USR1 -x fioren-bar"],
     ["MODKEY", "e", "spawn", "sh -c 'if [ -x \"$HOME/.local/bin/pcmanfm-qt\" ]; then exec \"$HOME/.local/bin/pcmanfm-qt\"; fi; exec pcmanfm-qt'"],
-    ["MODKEY", "b", "spawn", "sh -c 'if [ -x \"$HOME/.local/bin/firefox\" ]; then exec \"$HOME/.local/bin/firefox\"; fi; exec firefox'"],
+    ["MODKEY", "b", "spawn", "sh -c 'for b in \"$HOME/.local/bin/falkon\" falkon \"$HOME/.local/bin/firefox\" firefox; do case \"$b\" in /*) [ -x \"$b\" ] && exec \"$b\" ;; *) command -v \"$b\" >/dev/null 2>&1 && exec \"$b\" ;; esac; done'"],
     ["MODKEY", "c", "spawn", "sh -c 'if [ -x \"$HOME/.local/bin/codium\" ]; then exec \"$HOME/.local/bin/codium\"; fi; f=\"\"; [ -e /proc/self/ns/user ] || f=\"--no-sandbox\"; exec codium --ozone-platform-hint=auto $f'"],
     ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],
     ["MODKEY", "v", "spawn", "pkill -RTMIN+2 -x fioren-bar"],

@@ -26,7 +26,7 @@ export GTK_THEME=Adwaita:dark
 export GSETTINGS_BACKEND=keyfile
 export MALLOC_ARENA_MAX=2
 export MALLOC_MMAP_THRESHOLD_=131072
-export BROWSER="${BROWSER:-firefox}"
+export BROWSER="${BROWSER:-falkon}"
 export UNDERTERM_CONFIG="${UNDERTERM_CONFIG:-$HOME/.config/underterm/config}"
 
 # Keep user & Nix binaries first in PATH

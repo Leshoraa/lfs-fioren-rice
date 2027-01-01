@@ -430,7 +430,7 @@ static bool spawn_detached_argv(char **argv) {
     return ok == TRUE;
 }
 
-/* Resolve a Wayland-ready browser, prioritizing ~/.local/bin/firefox over raw Nix binaries. */
+/* Resolve a Wayland-ready browser, prioritizing ~/.local/bin/falkon then firefox. */
 static char *find_wayland_browser(void) {
     const char *home = g_get_home_dir();
     const char *env_b = g_getenv("BROWSER");
@@ -456,12 +456,15 @@ static char *find_wayland_browser(void) {
         g_strfreev(parts);
     }
     if (home && home[0]) {
-        char *ff_wrap = g_build_filename(home, ".local", "bin", "firefox", NULL);
-        if (access(ff_wrap, X_OK) == 0) return ff_wrap;
-        g_free(ff_wrap);
+        static const char *const local_wrappers[] = { "falkon", "firefox", NULL };
+        for (int i = 0; local_wrappers[i]; i++) {
+            char *wrap = g_build_filename(home, ".local", "bin", local_wrappers[i], NULL);
+            if (access(wrap, X_OK) == 0) return wrap;
+            g_free(wrap);
+        }
     }
     static const char *const browsers[] = {
-        "firefox", "chromium", "google-chrome", "brave", "librewolf", NULL
+        "falkon", "firefox", "chromium", "google-chrome", "brave", "librewolf", NULL
     };
     for (int i = 0; browsers[i]; i++) {
         char *found = find_binary_with_fallbacks(browsers[i], NULL);

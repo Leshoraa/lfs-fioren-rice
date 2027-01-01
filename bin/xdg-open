@@ -40,7 +40,7 @@ launch_detached() {
 
 resolve_browser() {
     # Honor $BROWSER (colon-separated list per POSIX/XDG convention), resolving
-    # "firefox" to ~/.local/bin/firefox Wayland wrapper when present.
+    # wrapper names to ~/.local/bin/<name> when present.
     if [ -n "${BROWSER:-}" ]; then
         old_ifs="$IFS"
         IFS=':'
@@ -48,9 +48,15 @@ resolve_browser() {
             IFS="$old_ifs"
             [ -n "$cand" ] || continue
             [ "$cand" = "xdg-open" ] && continue
-            if [ "$cand" = "firefox" ] && [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/firefox" ]; then
-                printf '%s\n' "$HOME/.local/bin/firefox"
-                return 0
+            if [ -n "${HOME:-}" ]; then
+                case "$cand" in
+                    falkon|firefox)
+                        if [ -x "$HOME/.local/bin/$cand" ]; then
+                            printf '%s\n' "$HOME/.local/bin/$cand"
+                            return 0
+                        fi
+                        ;;
+                esac
             fi
             case "$cand" in
                 /*)
@@ -75,11 +81,13 @@ resolve_browser() {
         IFS="$old_ifs"
     fi
 
-    if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/firefox" ]; then
-        printf '%s\n' "$HOME/.local/bin/firefox"
-        return 0
-    fi
-    for b in firefox chromium google-chrome brave librewolf; do
+    for w in falkon firefox; do
+        if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/$w" ]; then
+            printf '%s\n' "$HOME/.local/bin/$w"
+            return 0
+        fi
+    done
+    for b in falkon firefox chromium google-chrome brave librewolf; do
         resolved="$(command -v "$b" 2>/dev/null || true)"
         if [ -n "$resolved" ] && [ -x "$resolved" ]; then
             printf '%s\n' "$resolved"

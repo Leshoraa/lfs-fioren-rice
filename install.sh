@@ -276,7 +276,8 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/etc/underterm" "$TARGET/etc/gtk-3.0" "$TARGET/etc/gtk-4.0" \
     "$TARGET/etc/fonts" "$TARGET/etc/fioren-templates" "$TARGET/etc/fioren-templates/fastfetch" \
     "$TARGET/etc/fioren-templates/qt6ct/colors" "$TARGET/etc/fioren-templates/qt6ct/qss" \
-    "$TARGET/etc/fioren-templates/pcmanfm-qt/default" "$TARGET/etc/sysctl.d" \
+    "$TARGET/etc/fioren-templates/pcmanfm-qt/default" "$TARGET/etc/fioren-templates/falkon/themes/fioren/images" \
+    "$TARGET/etc/fioren-templates/falkon/profiles/default" "$TARGET/etc/sysctl.d" \
     "$TARGET/etc/wireplumber/wireplumber.conf.d" \
     "$TARGET/etc/pipewire/pipewire.conf.d" \
     "$TARGET/etc/pipewire/client.conf.d" \
@@ -307,6 +308,11 @@ install -m 644 "$REPO/etc/fioren-templates/qt6ct/qt6ct.conf"        "$TARGET/etc
 install -m 644 "$REPO/etc/fioren-templates/qt6ct/colors/fioren.conf" "$TARGET/etc/fioren-templates/qt6ct/colors/fioren.conf"
 install -m 644 "$REPO/etc/fioren-templates/qt6ct/qss/fioren-custom.qss" "$TARGET/etc/fioren-templates/qt6ct/qss/fioren-custom.qss"
 install -m 644 "$REPO/etc/fioren-templates/pcmanfm-qt/default/settings.conf" "$TARGET/etc/fioren-templates/pcmanfm-qt/default/settings.conf"
+install -m 644 "$REPO/etc/fioren-templates/falkon/themes/fioren/metadata.desktop" "$TARGET/etc/fioren-templates/falkon/themes/fioren/metadata.desktop"
+install -m 644 "$REPO/etc/fioren-templates/falkon/themes/fioren/main.css" "$TARGET/etc/fioren-templates/falkon/themes/fioren/main.css"
+install -m 644 "$REPO/etc/fioren-templates/falkon/themes/fioren/images/close.svg" "$TARGET/etc/fioren-templates/falkon/themes/fioren/images/close.svg"
+install -m 644 "$REPO/etc/fioren-templates/falkon/themes/fioren/images/close-hover.svg" "$TARGET/etc/fioren-templates/falkon/themes/fioren/images/close-hover.svg"
+install -m 644 "$REPO/etc/fioren-templates/falkon/profiles/default/settings.ini" "$TARGET/etc/fioren-templates/falkon/profiles/default/settings.ini"
 install -m 644 "$REPO/etc/nix/nix.conf"                 "$TARGET/etc/nix/nix.conf"
 install -m 755 "$REPO/etc/local.d/vivobook-sysfs.start" "$TARGET/etc/local.d/vivobook-sysfs.start"
 install -m 644 "$REPO/etc/modprobe.d/asus-wmi.conf"     "$TARGET/etc/modprobe.d/asus-wmi.conf"

@@ -588,8 +588,20 @@ static void wf_open_portal_browser(void) {
                     : (g_wf.opt114_url[0] ? g_wf.opt114_url : "http://neverssl.com");
     if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)
         url = "http://neverssl.com";
-    char *const argv[] = { "firefox", "--new-window", (char *)url, NULL };
-    spawn_argv_detached(argv);
+    const char *home = getenv("HOME");
+    char fk_wrap[384] = "";
+    if (home && home[0])
+        snprintf(fk_wrap, sizeof(fk_wrap), "%s/.local/bin/falkon", home);
+    if (fk_wrap[0] && access(fk_wrap, X_OK) == 0) {
+        char *const argv[] = { fk_wrap, "--new-window", (char *)url, NULL };
+        spawn_argv_detached(argv);
+    } else if (access("/usr/local/bin/xdg-open", X_OK) == 0) {
+        char *const argv[] = { "/usr/local/bin/xdg-open", (char *)url, NULL };
+        spawn_argv_detached(argv);
+    } else {
+        char *const argv[] = { "firefox", "--new-window", (char *)url, NULL };
+        spawn_argv_detached(argv);
+    }
     double now = anim_now_sec();
     g_wf.recheck_at[0] = now + 4.0;
     g_wf.recheck_at[1] = now + 10.0;

@@ -1,6 +1,6 @@
 export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-progressive}"
 export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-progressive}"
-export BROWSER="${BROWSER:-firefox}"
+export BROWSER="${BROWSER:-falkon}"
 export NIXOS_OZONE_WL=1
 export ELECTRON_OZONE_PLATFORM_HINT=auto
 export MOZ_ENABLE_WAYLAND=1

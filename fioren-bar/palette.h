@@ -616,10 +616,68 @@ static void pal_sync_papirus_fioren(PalRGB bg, PalRGB fg, PalRGB accent) {
     pal_write_atomic(stamp_path, stamp);
 }
 
+/* Keep ~/.config/falkon/start.html synced to the wallpaper palette when Falkon is set up.
+ * Falkon's chrome (tabs, toolbar, address bar, icons) automatically tracks qt6ct + Papirus-Fioren. */
+static void pal_sync_falkon(PalRGB bg, PalRGB fg, PalRGB accent) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return;
+    char dir[512], path[576];
+    snprintf(dir, sizeof(dir), "%s/.config/falkon", home);
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    snprintf(path, sizeof(path), "%s/start.html", dir);
+
+    PalRGB base = pal_mix(bg, pal_mix(fg, accent, 0.16), 0.032);
+    PalRGB alt = pal_mix(bg, pal_mix(fg, accent, 0.28), 0.065);
+    PalRGB fg_dim = pal_mix(fg, bg, 0.55);
+
+    char html[1536];
+    int n = snprintf(html, sizeof(html),
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<title>New Tab</title><style>"
+        "html,body{margin:0;height:100%%;background:#%02x%02x%02x;color:#%02x%02x%02x;"
+        "font-family:\"Adwaita Sans\",sans-serif;display:flex;align-items:center;justify-content:center;}"
+        ".wrap{width:min(480px,84vw);text-align:center;margin-top:-6vh;}"
+        ".mark{font-family:\"JetBrainsMono Nerd Font\",monospace;font-size:13px;letter-spacing:.28em;"
+        "color:#%02x%02x%02x;margin-bottom:22px;text-transform:lowercase;}"
+        "input{width:100%%;box-sizing:border-box;padding:12px 16px;border:0;border-radius:4px;"
+        "background:#%02x%02x%02x;color:#%02x%02x%02x;font-family:\"Adwaita Sans\",sans-serif;"
+        "font-size:14px;outline:none;caret-color:#%02x%02x%02x;}"
+        "input::placeholder{color:#%02x%02x%02x;}"
+        "input:focus{background:#%02x%02x%02x;}"
+        "</style></head><body><div class=\"wrap\">"
+        "<div class=\"mark\">fioren</div>"
+        "<form action=\"https://www.google.com/search\" method=\"get\">"
+        "<input type=\"text\" name=\"q\" placeholder=\"Search Google…\" autocomplete=\"off\" autofocus>"
+        "</form></div></body></html>\n",
+        bg.r, bg.g, bg.b,
+        fg.r, fg.g, fg.b,
+        accent.r, accent.g, accent.b,
+        base.r, base.g, base.b,
+        fg.r, fg.g, fg.b,
+        accent.r, accent.g, accent.b,
+        fg_dim.r, fg_dim.g, fg_dim.b,
+        alt.r, alt.g, alt.b);
+    if (n <= 0 || n >= (int)sizeof(html)) return;
+
+    char old[1536];
+    size_t old_n = 0;
+    int rfd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (rfd >= 0) {
+        ssize_t got = read(rfd, old, sizeof(old) - 1);
+        close(rfd);
+        if (got > 0) { old_n = (size_t)got; old[old_n] = 0; }
+    }
+    if (old_n == (size_t)n && memcmp(old, html, (size_t)n) == 0) return;
+
+    pal_write_atomic(path, html);
+}
+
 static void pal_export_files(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ansi[16]) {
     pal_sync_vscodium(bg, fg, accent, ansi);
     pal_sync_qt6ct(bg, fg, accent, ansi);
     pal_sync_papirus_fioren(bg, fg, accent);
+    pal_sync_falkon(bg, fg, accent);
     char ut_path[384], css_path[384];
     cfg_resolve_theme_export(g_cfg.palette_export_underterm, "colors", ut_path, sizeof(ut_path));
     cfg_resolve_theme_export(g_cfg.palette_export_css, "colors-waybar.css", css_path, sizeof(css_path));

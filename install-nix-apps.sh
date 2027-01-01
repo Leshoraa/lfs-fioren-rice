@@ -27,7 +27,7 @@ command -v nix >/dev/null 2>&1 || { echo "ERROR: nix not found in PATH" >&2; exi
 
 PKGS="nixpkgs#pipewire nixpkgs#wireplumber nixpkgs#grim nixpkgs#slurp nixpkgs#wl-clipboard nixpkgs#ffmpeg-headless nixpkgs#wf-recorder nixpkgs#gpu-screen-recorder nixpkgs#nvme-cli nixpkgs#git nixpkgs#gh nixpkgs#btop nixpkgs#zsh nixpkgs#zsh-autosuggestions nixpkgs#zsh-syntax-highlighting nixpkgs#fzf nixpkgs#zoxide"
 if [ "$CORE_ONLY" -eq 0 ]; then
-    PKGS="$PKGS nixpkgs#mesa nixpkgs#firefox nixpkgs#vscodium nixpkgs#antigravity-ide nixpkgs#lxqt.pcmanfm-qt nixpkgs#qt6Packages.qt6ct nixpkgs#papirus-icon-theme nixpkgs#kdePackages.kdialog"
+    PKGS="$PKGS nixpkgs#mesa nixpkgs#kdePackages.falkon nixpkgs#firefox nixpkgs#vscodium nixpkgs#antigravity-ide nixpkgs#lxqt.pcmanfm-qt nixpkgs#qt6Packages.qt6ct nixpkgs#papirus-icon-theme nixpkgs#kdePackages.kdialog"
 fi
 
 echo "Installing Nix packages: $PKGS"
@@ -77,6 +77,17 @@ if [ -f "$TPL/pcmanfm-qt/default/settings.conf" ] && [ ! -e "$HOME/.config/pcman
     cp "$TPL/pcmanfm-qt/default/settings.conf" "$HOME/.config/pcmanfm-qt/default/settings.conf"
 fi
 
+# Fioren flat borderless Falkon theme (tracks qt6ct wallpaper palette live) + default Google profile.
+mkdir -p "$HOME/.config/falkon/themes/fioren/images" "$HOME/.config/falkon/profiles/default"
+if [ -d "$TPL/falkon/themes/fioren" ]; then
+    cp -f "$TPL/falkon/themes/fioren/metadata.desktop" "$HOME/.config/falkon/themes/fioren/metadata.desktop"
+    cp -f "$TPL/falkon/themes/fioren/main.css" "$HOME/.config/falkon/themes/fioren/main.css"
+    cp -f "$TPL/falkon/themes/fioren/images/"*.svg "$HOME/.config/falkon/themes/fioren/images/"
+fi
+if [ -f "$TPL/falkon/profiles/default/settings.ini" ] && [ ! -e "$HOME/.config/falkon/profiles/default/settings.ini" ]; then
+    sed "s|@HOME@|$HOME|g" "$TPL/falkon/profiles/default/settings.ini" > "$HOME/.config/falkon/profiles/default/settings.ini"
+fi
+
 mkdir -p "$HOME/.local/share/applications"
 for app in codium antigravity-ide; do
     if [ -x "$HOME/.nix-profile/bin/$app" ]; then
@@ -111,6 +122,47 @@ EOF
         fi
     fi
 done
+if [ -x "$HOME/.nix-profile/bin/falkon" ]; then
+    cat > "$HOME/.local/bin/falkon" <<'EOF'
+#!/bin/sh
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland}"
+export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-qt6ct}"
+export QT_AUTO_SCREEN_SCALE_FACTOR="${QT_AUTO_SCREEN_SCALE_FACTOR:-0}"
+export QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-1.2}"
+NIX_P="$HOME/.nix-profile"
+if [ -x "$NIX_P/bin/qt6ct" ]; then
+    QT6CT_BIN="$(readlink -f "$NIX_P/bin/qt6ct" 2>/dev/null || printf '%s' "$NIX_P/bin/qt6ct")"
+    QT6CT_PLUG="$(dirname "$(dirname "$QT6CT_BIN")")/lib/qt-6/plugins"
+    if [ -d "$QT6CT_PLUG" ]; then
+        export QT_PLUGIN_PATH="$QT6CT_PLUG${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+    fi
+fi
+if [ -d "$NIX_P/lib/dri" ]; then
+    export LIBGL_DRIVERS_PATH="$NIX_P/lib/dri"
+    export LIBVA_DRIVERS_PATH="$NIX_P/lib/dri"
+    export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-radeonsi}"
+fi
+[ -d "$NIX_P/lib/gbm" ] && export GBM_BACKENDS_PATH="$NIX_P/lib/gbm"
+[ -d "$NIX_P/share/glvnd/egl_vendor.d" ] && export __EGL_VENDOR_LIBRARY_DIRS="$NIX_P/share/glvnd/egl_vendor.d"
+[ -r "$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json" ] && export VK_ICD_FILENAMES="$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json"
+if [ -d "$NIX_P/share" ]; then
+    case ":${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:" in
+        *":$NIX_P/share:"*) ;;
+        *) export XDG_DATA_DIRS="$NIX_P/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" ;;
+    esac
+fi
+if [ -z "${QTWEBENGINE_CHROMIUM_FLAGS:-}" ]; then
+    export QTWEBENGINE_CHROMIUM_FLAGS="--renderer-process-limit=3 --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --enable-gpu-rasterization --ignore-gpu-blocklist --enable-zero-copy"
+fi
+exec "$NIX_P/bin/falkon" "$@"
+EOF
+    chmod 755 "$HOME/.local/bin/falkon"
+    if [ -f "$HOME/.nix-profile/share/applications/org.kde.falkon.desktop" ]; then
+        sed "s|^Exec=falkon|Exec=$HOME/.local/bin/falkon|g" \
+            "$HOME/.nix-profile/share/applications/org.kde.falkon.desktop" \
+            > "$HOME/.local/share/applications/org.kde.falkon.desktop"
+    fi
+fi
 if [ -x "$HOME/.nix-profile/bin/firefox" ]; then
     cat > "$HOME/.local/bin/firefox" <<'EOF'
 #!/bin/sh
@@ -145,7 +197,11 @@ fi
 # Browser->App OAuth callbacks work reliably even without update-desktop-database.
 mkdir -p "$HOME/.config"
 if command -v gio >/dev/null 2>&1; then
-    if [ -f "$HOME/.local/share/applications/firefox.desktop" ]; then
+    if [ -f "$HOME/.local/share/applications/org.kde.falkon.desktop" ]; then
+        for mime in x-scheme-handler/http x-scheme-handler/https text/html application/xhtml+xml; do
+            gio mime "$mime" org.kde.falkon.desktop >/dev/null 2>&1 || true
+        done
+    elif [ -f "$HOME/.local/share/applications/firefox.desktop" ]; then
         for mime in x-scheme-handler/http x-scheme-handler/https text/html application/xhtml+xml; do
             gio mime "$mime" firefox.desktop >/dev/null 2>&1 || true
         done
