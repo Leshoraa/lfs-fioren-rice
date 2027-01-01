@@ -1,7 +1,9 @@
 // Lightweight, Falkon-ABI-independent auto-hide header helper for Qt6 Falkon.
 // Hooks QApplication::exec() via LD_PRELOAD, attaches an event-driven filter
-// (0% idle CPU, no polling), and hides the tab bar + URL bar until the pointer
-// hovers near the top edge or a navigation shortcut/focus event occurs.
+// (0% idle CPU, no polling), and slides the tab bar + URL bar as an opaque
+// overlay so QWebEngineView never resizes or drops GPU tiles during animation.
+// Also ensures QtWebEngine's compositor backdrop matches the live dark palette
+// so page transitions, new tabs, and 2-finger swipes never flash pure white.
 //
 // Only links Qt6Core/Qt6Gui/Qt6Widgets — survives Falkon updates cleanly.
 // Set FIOREN_FALKON_AUTOHIDE=0 to disable, FIOREN_AUTOHIDE_DEBUG=1 to log.
@@ -9,6 +11,7 @@
 #include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QColor>
 #include <QEasingCurve>
 #include <QElapsedTimer>
 #include <QEvent>
@@ -20,6 +23,7 @@
 #include <QPalette>
 #include <QPointer>
 #include <QRect>
+#include <QStackedWidget>
 #include <QTabBar>
 #include <QTimer>
 #include <QVariantAnimation>
@@ -70,6 +74,105 @@ bool debugEnabled() {
 bool autohideEnabled() {
     const char *v = std::getenv("FIOREN_FALKON_AUTOHIDE");
     return !(v && v[0] && std::strcmp(v, "0") == 0);
+}
+
+using WebPageFn = void *(*)(const void *);
+using SetBgFn = void (*)(void *, const QColor &);
+
+bool isFalkonApp() {
+    static int cached = -1;
+    if (cached >= 0)
+        return cached == 1;
+    QCoreApplication *inst = QCoreApplication::instance();
+    if (!inst)
+        return false;
+    const QString appName = inst->applicationName().toLower();
+    if (appName.isEmpty())
+        return false;
+    cached = appName.contains(QStringLiteral("falkon")) ? 1 : 0;
+    return cached == 1;
+}
+
+SetBgFn realSetBackgroundColor() {
+    static SetBgFn fn = []() -> SetBgFn {
+        void *sym = dlsym(RTLD_NEXT, "_ZN14QWebEnginePage18setBackgroundColorERK6QColor");
+        return reinterpret_cast<SetBgFn>(sym);
+    }();
+    return fn;
+}
+
+WebPageFn webEngineViewPageFn() {
+    static WebPageFn fn = []() -> WebPageFn {
+        void *sym = dlsym(RTLD_DEFAULT, "_ZNK14QWebEngineView4pageEv");
+        return reinterpret_cast<WebPageFn>(sym);
+    }();
+    return fn;
+}
+
+// Track the active dark window palette color (e.g. #0b0b0c under Fioren's qt6ct
+// scheme). Returns an invalid QColor on light themes so light setups stay untouched.
+QColor darkBackdropColor() {
+    if (!qApp)
+        return QColor();
+    const QColor c = QApplication::palette().color(QPalette::Active, QPalette::Window);
+    if (!c.isValid() || c.alpha() != 255 || c.lightness() >= 64)
+        return QColor();
+    return c;
+}
+
+bool isNearPureWhite(const QColor &c) {
+    return c.isValid() && c.alpha() == 255 &&
+           c.red() >= 250 && c.green() >= 250 && c.blue() >= 250;
+}
+
+void applyDarkWidgetPalette(QWidget *w, const QColor &bg, bool autoFill) {
+    if (!w || !bg.isValid())
+        return;
+    QPalette cur = w->palette();
+    bool changed = false;
+    for (QPalette::ColorGroup grp : {QPalette::Active, QPalette::Inactive, QPalette::Disabled}) {
+        if (cur.color(grp, QPalette::Window) != bg) {
+            cur.setColor(grp, QPalette::Window, bg);
+            changed = true;
+        }
+        if (cur.color(grp, QPalette::Base) != bg) {
+            cur.setColor(grp, QPalette::Base, bg);
+            changed = true;
+        }
+    }
+    if (changed)
+        w->setPalette(cur);
+    if (autoFill && !w->autoFillBackground())
+        w->setAutoFillBackground(true);
+}
+
+void applyDarkWebBackground(QWidget *view) {
+    if (!view || !view->inherits("QWebEngineView"))
+        return;
+    const QColor bg = darkBackdropColor();
+    if (!bg.isValid())
+        return;
+    applyDarkWidgetPalette(view, bg, false);
+    WebPageFn getPage = webEngineViewPageFn();
+    SetBgFn setBg = realSetBackgroundColor();
+    if (!getPage || !setBg)
+        return;
+    void *page = getPage(view);
+    if (!page)
+        return;
+    const quintptr pageKey = reinterpret_cast<quintptr>(page);
+    const quint32 rgba = static_cast<quint32>(bg.rgba());
+    if (view->property("_fioren_bg_page").toULongLong() == pageKey &&
+        view->property("_fioren_bg_rgba").toUInt() == rgba) {
+        return;
+    }
+    setBg(page, bg);
+    view->setProperty("_fioren_bg_page", QVariant::fromValue<qulonglong>(pageKey));
+    view->setProperty("_fioren_bg_rgba", QVariant::fromValue<quint32>(rgba));
+    if (debugEnabled()) {
+        std::fprintf(stderr, "[fioren-autohide] dark bg set view=%p page=%p color=%s\n",
+                     static_cast<void *>(view), page, qPrintable(bg.name()));
+    }
 }
 
 // Falkon's LocationCompleterView is a QWidget wrapper holding a child QListView.
@@ -141,7 +244,10 @@ struct WindowState {
     bool swipeFired = false;
     int capturedHeaderW = 0;
     int lastHeaderHeight = 87;
-    int animEndHeight = 87;
+    int overlayBaseY = 0;
+    int overlayOffsetY = 0;
+    int animEndValue = 0;
+    bool overlayDetached = false;
     bool targetShown = true;
     bool animating = false;
     bool reversing = false;
@@ -160,6 +266,88 @@ struct WindowState {
         return false;
     }
 
+    void applyDarkSurfaces() {
+        const QColor bg = darkBackdropColor();
+        if (!bg.isValid())
+            return;
+        if (header)
+            applyDarkWidgetPalette(header, bg, true);
+        if (webArea) {
+            applyDarkWidgetPalette(webArea, bg, true);
+            for (QStackedWidget *sw : webArea->findChildren<QStackedWidget *>())
+                applyDarkWidgetPalette(sw, bg, true);
+        }
+        if (win) {
+            for (QWidget *child : win->findChildren<QWidget *>()) {
+                if (child && child->inherits("QWebEngineView"))
+                    applyDarkWebBackground(child);
+            }
+        }
+    }
+
+    // Detach NavigationContainer from its parent QVBoxLayout once so show/hide
+    // animates purely via header->setGeometry(). The sibling web area stays at
+    // full window height throughout — zero Chromium resize, zero tile drops.
+    bool detachOverlayIfReady() {
+        if (overlayDetached || !autohideEnabled() || !header || !header->isVisible())
+            return overlayDetached;
+        if (header->height() <= 20)
+            return false;
+        QWidget *parent = header->parentWidget();
+        if (!parent || !parent->layout())
+            return false;
+        const int pw = parent->width();
+        const int ph = parent->height();
+        if (pw <= 0 || ph <= header->height())
+            return false;
+
+        overlayBaseY = std::max(0, header->geometry().top());
+        lastHeaderHeight = std::max(header->height(), header->sizeHint().height());
+        if (lastHeaderHeight <= 20)
+            lastHeaderHeight = header->height();
+        overlayOffsetY = 0;
+
+        const QColor bg = darkBackdropColor();
+        if (bg.isValid())
+            applyDarkWidgetPalette(header, bg, true);
+
+        QLayout *parentLay = parent->layout();
+        parentLay->removeWidget(header);
+        parentLay->activate();
+
+        header->setMinimumHeight(0);
+        header->setMaximumHeight(QWIDGETSIZE_MAX);
+        if (QLayout *hLay = header->layout()) {
+            hLay->setEnabled(true);
+            hLay->activate();
+        }
+        header->setGeometry(0, overlayBaseY, pw, lastHeaderHeight);
+        header->raise();
+        overlayDetached = true;
+
+        if (debugEnabled()) {
+            std::fprintf(stderr,
+                         "[fioren-autohide] detached overlay win=%p parent=%p(%s) baseY=%d h=%d parent=%dx%d\n",
+                         static_cast<void *>(win.data()),
+                         static_cast<void *>(parent),
+                         parent->metaObject() ? parent->metaObject()->className() : "?",
+                         overlayBaseY, lastHeaderHeight, pw, ph);
+        }
+        return true;
+    }
+
+    void syncOverlayGeometry() {
+        if (!overlayDetached || !header)
+            return;
+        QWidget *parent = header->parentWidget();
+        if (!parent || parent->width() <= 0)
+            return;
+        const int y = overlayBaseY + overlayOffsetY;
+        header->setGeometry(0, y, parent->width(), lastHeaderHeight);
+        if (header->isVisible())
+            header->raise();
+    }
+
     void captureNaturalState() {
         if (!header || animating || !header->isVisible() || header->height() <= 20)
             return;
@@ -174,10 +362,15 @@ struct WindowState {
         }
     }
 
-    void applyHeightFrame(int h) {
+    void applyAnimFrame(int val) {
         if (!header)
             return;
-        const int clamped = std::clamp(h, 0, std::max(1, lastHeaderHeight));
+        if (overlayDetached) {
+            overlayOffsetY = std::clamp(val, -std::max(1, lastHeaderHeight), 0);
+            syncOverlayGeometry();
+            return;
+        }
+        const int clamped = std::clamp(val, 0, std::max(1, lastHeaderHeight));
         const int offsetY = clamped - lastHeaderHeight;
         const int curW = header->width();
         const int deltaW = (capturedHeaderW > 0 && curW > 0) ? (curW - capturedHeaderW) : 0;
@@ -197,7 +390,13 @@ struct WindowState {
         if (reversing)
             return;
         animating = false;
-        if (header) {
+        if (header && overlayDetached) {
+            overlayOffsetY = targetShown ? 0 : -lastHeaderHeight;
+            syncOverlayGeometry();
+            header->setVisible(targetShown);
+            if (targetShown)
+                header->raise();
+        } else if (header) {
             const int curW = header->width();
             const int deltaW = (capturedHeaderW > 0 && curW > 0) ? (curW - capturedHeaderW) : 0;
             for (const auto &sc : savedChildren) {
@@ -225,8 +424,9 @@ struct WindowState {
             if (navBar) navBar->setVisible(targetShown);
         }
         if (debugEnabled()) {
-            std::fprintf(stderr, "[fioren-autohide] settled win=%p visible=%d lastH=%d\n",
-                         static_cast<void *>(win.data()), targetShown ? 1 : 0, lastHeaderHeight);
+            std::fprintf(stderr, "[fioren-autohide] settled win=%p visible=%d overlay=%d offsetY=%d lastH=%d\n",
+                         static_cast<void *>(win.data()), targetShown ? 1 : 0,
+                         overlayDetached ? 1 : 0, overlayOffsetY, lastHeaderHeight);
         }
     }
 
@@ -243,7 +443,61 @@ struct WindowState {
             if (navBar) navBar->setVisible(visible);
             return;
         }
-        if (targetShown == visible && (!animating || animEndHeight == (visible ? lastHeaderHeight : 0)))
+
+        if (autohideEnabled() && !overlayDetached)
+            detachOverlayIfReady();
+
+        if (overlayDetached) {
+            const int endY = visible ? 0 : -lastHeaderHeight;
+            if (targetShown == visible && (!animating || animEndValue == endY))
+                return;
+
+            int startY = overlayOffsetY;
+            if (animating && anim && anim->state() == QAbstractAnimation::Running) {
+                startY = anim->currentValue().toInt();
+                reversing = true;
+                anim->stop();
+                reversing = false;
+            } else {
+                startY = header->isVisible() ? std::clamp(overlayOffsetY, -lastHeaderHeight, 0) : -lastHeaderHeight;
+            }
+
+            targetShown = visible;
+            animEndValue = endY;
+
+            if (!anim || startY == endY) {
+                finishAnimation();
+                return;
+            }
+
+            const double span = std::max(1.0, static_cast<double>(lastHeaderHeight));
+            const double frac = std::clamp(std::abs(endY - startY) / span, 0.0, 1.0);
+            const int baseDur = visible ? kShowAnimMs : kHideAnimMs;
+            const int dur = std::max(70, static_cast<int>(std::lround(baseDur * frac)));
+
+            animating = true;
+            // Position off-screen first before showing so there is zero 1-frame jump at y=0.
+            applyAnimFrame(startY);
+            if (visible) {
+                if (!header->isVisible())
+                    header->setVisible(true);
+                header->raise();
+            }
+
+            anim->setDuration(dur);
+            anim->setEasingCurve(visible ? QEasingCurve::OutCubic : QEasingCurve::InOutCubic);
+            anim->setStartValue(startY);
+            anim->setEndValue(endY);
+
+            if (debugEnabled()) {
+                std::fprintf(stderr, "[fioren-autohide] anim-overlay win=%p %d->%d dur=%dms targetVisible=%d\n",
+                             static_cast<void *>(win.data()), startY, endY, dur, visible ? 1 : 0);
+            }
+            anim->start();
+            return;
+        }
+
+        if (targetShown == visible && (!animating || animEndValue == (visible ? lastHeaderHeight : 0)))
             return;
 
         int startH = 0;
@@ -261,7 +515,6 @@ struct WindowState {
             }
         } else {
             if (savedChildren.empty() && !header->isVisible()) {
-                // Fallback if header was somehow hidden before we captured natural geometry.
                 header->setMinimumHeight(0);
                 header->setMaximumHeight(QWIDGETSIZE_MAX);
                 if (QLayout *lay = header->layout()) {
@@ -279,7 +532,7 @@ struct WindowState {
 
         targetShown = visible;
         const int endH = visible ? lastHeaderHeight : 0;
-        animEndHeight = endH;
+        animEndValue = endH;
 
         if (!anim || startH == endH) {
             finishAnimation();
@@ -295,7 +548,7 @@ struct WindowState {
         const int dur = std::max(70, static_cast<int>(std::lround(baseDur * frac)));
 
         animating = true;
-        applyHeightFrame(startH);
+        applyAnimFrame(startH);
         if (visible && !header->isVisible())
             header->setVisible(true);
 
@@ -313,6 +566,11 @@ struct WindowState {
 
     int targetHeaderBottom() const {
         if (header) {
+            if (overlayDetached) {
+                QWidget *parent = header->parentWidget();
+                const int top = parent ? parent->mapTo(win, QPoint(0, overlayBaseY)).y() : overlayBaseY;
+                return top + lastHeaderHeight;
+            }
             if (header->isVisible()) {
                 const int top = header->mapTo(win, QPoint(0, 0)).y();
                 const int h = animating ? lastHeaderHeight : std::max(header->height(), 0);
@@ -412,8 +670,15 @@ protected:
             t != QEvent::Enter && t != QEvent::Leave &&
             t != QEvent::FocusIn && t != QEvent::FocusOut &&
             t != QEvent::KeyPress && t != QEvent::ShortcutOverride &&
-            t != QEvent::Wheel &&
-            t != QEvent::Show && t != QEvent::WindowActivate) {
+            t != QEvent::Wheel && t != QEvent::Resize &&
+            t != QEvent::Show && t != QEvent::WindowActivate &&
+            t != QEvent::ApplicationPaletteChange) {
+            return false;
+        }
+
+        if (t == QEvent::ApplicationPaletteChange) {
+            for (auto &kv : states_)
+                kv.second.applyDarkSurfaces();
             return false;
         }
 
@@ -462,12 +727,38 @@ protected:
 
         switch (t) {
         case QEvent::Show:
+            if (w->inherits("QWebEngineView")) {
+                applyDarkWebBackground(w);
+                break;
+            }
             // On first show of a main browser window, keep visible momentarily
             // so initial layout height is measured accurately, then slide away smoothly.
-            if (!st->hasShownOnce && autohideEnabled() && st->targetShown &&
-                st->hideTimer && !st->hideTimer->isActive() && !st->shouldKeepVisible()) {
+            if (!st->hasShownOnce && w == win) {
                 st->hasShownOnce = true;
-                st->hideTimer->start(kInitialHideMs);
+                QPointer<AutoHideFilter> self(this);
+                QTimer::singleShot(0, win, [self, win] {
+                    if (!self) return;
+                    WindowState *s = self->lookup(win);
+                    if (!s) return;
+                    s->applyDarkSurfaces();
+                    if (autohideEnabled())
+                        s->detachOverlayIfReady();
+                });
+                if (autohideEnabled() && st->targetShown &&
+                    st->hideTimer && !st->hideTimer->isActive() && !st->shouldKeepVisible()) {
+                    st->hideTimer->start(kInitialHideMs);
+                }
+            }
+            break;
+
+        case QEvent::WindowActivate:
+            st->applyDarkSurfaces();
+            break;
+
+        case QEvent::Resize:
+            if (st->overlayDetached && st->header &&
+                (w == win || w == st->header->parentWidget())) {
+                st->syncOverlayGeometry();
             }
             break;
 
@@ -753,7 +1044,7 @@ private:
             if (!self) return;
             WindowState *s = self->lookup(win);
             if (!s || !s->animating) return;
-            s->applyHeightFrame(v.toInt());
+            s->applyAnimFrame(v.toInt());
         });
         QObject::connect(anim, &QVariantAnimation::finished, win, [self, win] {
             if (!self) return;
@@ -784,6 +1075,8 @@ private:
         for (QTabBar *tb : win->findChildren<QTabBar *>())
             tb->setDrawBase(false);
 
+        ptr->applyDarkSurfaces();
+
         if (debugEnabled()) {
             std::fprintf(stderr,
                          "[fioren-autohide] attached win=%p header=%p(%s) tabW=%p(%s) nav=%p\n",
@@ -799,6 +1092,31 @@ private:
 };
 
 } // namespace
+
+// Intercept QWebEnginePage::setBackgroundColor() so Falkon's default pure-white
+// BackgroundColorLoaded/Loading values never strobe bright white on dark themes
+// during new tabs, page loads, or 2-finger swipe Back/Forward navigation.
+extern "C" void _ZN14QWebEnginePage18setBackgroundColorERK6QColor(void *self, const QColor &color) {
+    SetBgFn realSetBg = realSetBackgroundColor();
+    if (!realSetBg || realSetBg == &_ZN14QWebEnginePage18setBackgroundColorERK6QColor)
+        return;
+    if (isFalkonApp() && isNearPureWhite(color)) {
+        const QColor bg = darkBackdropColor();
+        if (bg.isValid()) {
+            if (debugEnabled()) {
+                static int logged = 0;
+                if (logged < 8) {
+                    ++logged;
+                    std::fprintf(stderr, "[fioren-autohide] override white page bg -> %s (page=%p)\n",
+                                 qPrintable(bg.name()), self);
+                }
+            }
+            realSetBg(self, bg);
+            return;
+        }
+    }
+    realSetBg(self, color);
+}
 
 // Intercept QApplication::exec() so qApp is guaranteed initialized before installing the filter.
 extern "C" int _ZN12QApplication4execEv() {
