@@ -4318,8 +4318,16 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    zoom_step = 1.09'
         ),
         (
-            '    borderspx = 3',
-            '    borderspx = 4'
+            '    borderpx = 0\n'
+            '    borderspx = 3\n'
+            '    borderepx = 2\n'
+            '    borderspx_offset = 2\n'
+            '    borderepx_negative_offset = 0',
+            '    borderpx = 6\n'
+            '    borderspx = 2\n'
+            '    borderepx = 4\n'
+            '    borderspx_offset = 0\n'
+            '    borderepx_negative_offset = 0'
         ),
         (
             '    cursor_size = 20',
