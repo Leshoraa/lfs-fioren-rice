@@ -78,7 +78,8 @@ if [ -f "$TPL/pcmanfm-qt/default/settings.conf" ] && [ ! -e "$HOME/.config/pcman
 fi
 
 # Fioren flat borderless Falkon theme (tracks qt6ct wallpaper palette live) + default Google profile.
-mkdir -p "$HOME/.config/falkon/themes/fioren/images" "$HOME/.config/falkon/profiles/default"
+mkdir -p "$HOME/.config/falkon/themes/fioren/images" "$HOME/.config/falkon/profiles/default/adblock"
+chmod 700 "$HOME/.config/falkon/profiles/default" 2>/dev/null || true
 if [ -d "$TPL/falkon/themes/fioren" ]; then
     cp -f "$TPL/falkon/themes/fioren/metadata.desktop" "$HOME/.config/falkon/themes/fioren/metadata.desktop"
     cp -f "$TPL/falkon/themes/fioren/main.css" "$HOME/.config/falkon/themes/fioren/main.css"
@@ -86,6 +87,27 @@ if [ -d "$TPL/falkon/themes/fioren" ]; then
 fi
 if [ -f "$TPL/falkon/profiles/default/settings.ini" ] && [ ! -e "$HOME/.config/falkon/profiles/default/settings.ini" ]; then
     sed "s|@HOME@|$HOME|g" "$TPL/falkon/profiles/default/settings.ini" > "$HOME/.config/falkon/profiles/default/settings.ini"
+    chmod 600 "$HOME/.config/falkon/profiles/default/settings.ini" 2>/dev/null || true
+fi
+# Bootstrap extra EasyList-family AdBlock subscriptions (non-fatal if offline).
+if command -v curl >/dev/null 2>&1; then
+    _fk_ab="$HOME/.config/falkon/profiles/default/adblock"
+    for _spec in \
+        "easyprivacy.txt|EasyPrivacy|https://easylist-downloads.adblockplus.org/easyprivacy.txt" \
+        "fanboy-annoyance.txt|Fanboy's Annoyance List|https://easylist-downloads.adblockplus.org/fanboy-annoyance.txt" \
+        "pgl-yoyo.txt|Peter Lowe's Ad and Tracking Servers|https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=1&mimetype=plaintext" \
+        "abpindo.txt|ABPindo|https://raw.githubusercontent.com/ABPindo/indonesianadblockrules/master/subscriptions/abpindo.txt"; do
+        _fn="${_spec%%|*}"; _rest="${_spec#*|}"; _title="${_rest%%|*}"; _url="${_rest#*|}"
+        [ -s "$_fk_ab/$_fn" ] && continue
+        _tmp="$(mktemp "$_fk_ab/.tmp.XXXXXX" 2>/dev/null || true)"
+        [ -n "$_tmp" ] || continue
+        if curl -fsSL --max-time 25 --proto '=https' "$_url" -o "$_tmp" && head -n 10 "$_tmp" | grep -qiE '^\[Adblock'; then
+            { printf 'Title: %s\nUrl: %s\n' "$_title" "$_url"; cat "$_tmp"; } > "$_fk_ab/$_fn"
+            chmod 644 "$_fk_ab/$_fn"
+        fi
+        rm -f "$_tmp"
+    done
+    unset _fk_ab _spec _fn _rest _title _url _tmp
 fi
 
 mkdir -p "$HOME/.local/share/applications"
