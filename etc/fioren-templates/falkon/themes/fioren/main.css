@@ -320,7 +320,8 @@ ToolButton[button-id="button-downloads"] {
 
 /* --- Address bar completion popup (no outer outline) --- */
 LocationBarPopup,
-LocationCompleterView {
+LocationCompleterView,
+LocationCompleterView QListView {
     background-color: palette(base);
     color: palette(text);
     border: none;
@@ -331,6 +332,7 @@ LocationCompleterView {
     selection-color: palette(bright-text);
 }
 
+LocationCompleterView QListView::item,
 LocationCompleterView::item {
     border: none;
     border-radius: 2px;
@@ -338,10 +340,12 @@ LocationCompleterView::item {
     margin: 1px 0px;
 }
 
+LocationCompleterView QListView::item:hover,
 LocationCompleterView::item:hover {
     background-color: palette(alternate-base);
 }
 
+LocationCompleterView QListView::item:selected,
 LocationCompleterView::item:selected {
     background-color: palette(button);
     color: palette(bright-text);

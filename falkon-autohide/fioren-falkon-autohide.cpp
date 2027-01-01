@@ -6,6 +6,7 @@
 // Only links Qt6Core/Qt6Gui/Qt6Widgets — survives Falkon updates cleanly.
 // Set FIOREN_FALKON_AUTOHIDE=0 to disable, FIOREN_AUTOHIDE_DEBUG=1 to log.
 
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QEasingCurve>
 #include <QEvent>
@@ -55,10 +56,32 @@ bool autohideEnabled() {
     return !(v && v[0] && std::strcmp(v, "0") == 0);
 }
 
-// Falkon's LocationCompleterDelegate::paint() ignores QSS ::item:selected color and draws
-// selected row text with QPalette::HighlightedText (which is dark #0b0b0c under Fioren's
-// qt6ct scheme). Override only the completer view palette so selected rows stay crisp
-// light text on a subtle dark pill while still tracking live qt6ct wallpaper colors.
+// Falkon's LocationCompleterView is a QWidget wrapper holding a child QListView.
+// LocationCompleterDelegate::paint() ignores QSS ::item:selected color and draws
+// selected row text using the QListView's QPalette::HighlightedText (#0b0b0c under
+// Fioren's qt6ct scheme). Override the wrapper, inner QAbstractItemView, and viewport
+// palettes so selected rows render crisp light text on a subtle dark pill while
+// still tracking live qt6ct wallpaper colors.
+void setCompleterWidgetPalette(QWidget *target, const QColor &selBg,
+                               const QColor &selFg, const QColor &linkFg) {
+    if (!target)
+        return;
+    QPalette cur = target->palette();
+    if (cur.color(QPalette::Active, QPalette::Highlight) == selBg &&
+        cur.color(QPalette::Active, QPalette::HighlightedText) == selFg &&
+        cur.color(QPalette::Inactive, QPalette::HighlightedText) == selFg &&
+        cur.color(QPalette::Disabled, QPalette::HighlightedText) == selFg &&
+        cur.color(QPalette::Active, QPalette::Link) == linkFg) {
+        return;
+    }
+    for (QPalette::ColorGroup grp : {QPalette::Active, QPalette::Inactive, QPalette::Disabled}) {
+        cur.setColor(grp, QPalette::Highlight, selBg);
+        cur.setColor(grp, QPalette::HighlightedText, selFg);
+        cur.setColor(grp, QPalette::Link, linkFg);
+    }
+    target->setPalette(cur);
+}
+
 void applyCompleterPalette(QWidget *w) {
     if (!w)
         return;
@@ -66,19 +89,17 @@ void applyCompleterPalette(QWidget *w) {
     const QColor selBg = appPal.color(QPalette::Active, QPalette::Button);
     const QColor selFg = appPal.color(QPalette::Active, QPalette::BrightText);
     const QColor linkFg = appPal.color(QPalette::Active, QPalette::Highlight);
-    QPalette cur = w->palette();
-    if (cur.color(QPalette::Active, QPalette::Highlight) == selBg &&
-        cur.color(QPalette::Active, QPalette::HighlightedText) == selFg &&
-        cur.color(QPalette::Active, QPalette::Link) == linkFg) {
-        return;
+    setCompleterWidgetPalette(w, selBg, selFg, linkFg);
+    for (QAbstractItemView *view : w->findChildren<QAbstractItemView *>()) {
+        setCompleterWidgetPalette(view, selBg, selFg, linkFg);
+        setCompleterWidgetPalette(view->viewport(), selBg, selFg, linkFg);
     }
-    cur.setColor(QPalette::Active, QPalette::Highlight, selBg);
-    cur.setColor(QPalette::Inactive, QPalette::Highlight, selBg);
-    cur.setColor(QPalette::Active, QPalette::HighlightedText, selFg);
-    cur.setColor(QPalette::Inactive, QPalette::HighlightedText, selFg);
-    cur.setColor(QPalette::Active, QPalette::Link, linkFg);
-    cur.setColor(QPalette::Inactive, QPalette::Link, linkFg);
-    w->setPalette(cur);
+    if (debugEnabled()) {
+        std::fprintf(stderr, "[fioren-autohide] completer palette applied on %s (views=%lld fg=%s bg=%s)\n",
+                     w->metaObject() ? w->metaObject()->className() : "?",
+                     static_cast<long long>(w->findChildren<QAbstractItemView *>().size()),
+                     qPrintable(selFg.name()), qPrintable(selBg.name()));
+    }
 }
 
 struct SavedChild {
@@ -370,9 +391,17 @@ protected:
             return false;
         }
 
-        if (t == QEvent::Show && w->inherits("LocationCompleterView")) {
-            applyCompleterPalette(w);
-            return false;
+        if (t == QEvent::Show) {
+            if (w->inherits("LocationCompleterView")) {
+                applyCompleterPalette(w);
+                return false;
+            }
+            if (QWidget *p = w->parentWidget()) {
+                if (p->inherits("LocationCompleterView")) {
+                    applyCompleterPalette(p);
+                    return false;
+                }
+            }
         }
 
         QWidget *win = w->window();
