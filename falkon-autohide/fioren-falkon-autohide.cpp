@@ -13,8 +13,10 @@
 #include <QKeyEvent>
 #include <QLayout>
 #include <QMouseEvent>
+#include <QPalette>
 #include <QPointer>
 #include <QRect>
+#include <QTabBar>
 #include <QTimer>
 #include <QVariantAnimation>
 #include <QWidget>
@@ -51,6 +53,32 @@ bool debugEnabled() {
 bool autohideEnabled() {
     const char *v = std::getenv("FIOREN_FALKON_AUTOHIDE");
     return !(v && v[0] && std::strcmp(v, "0") == 0);
+}
+
+// Falkon's LocationCompleterDelegate::paint() ignores QSS ::item:selected color and draws
+// selected row text with QPalette::HighlightedText (which is dark #0b0b0c under Fioren's
+// qt6ct scheme). Override only the completer view palette so selected rows stay crisp
+// light text on a subtle dark pill while still tracking live qt6ct wallpaper colors.
+void applyCompleterPalette(QWidget *w) {
+    if (!w)
+        return;
+    const QPalette appPal = QApplication::palette();
+    const QColor selBg = appPal.color(QPalette::Active, QPalette::Button);
+    const QColor selFg = appPal.color(QPalette::Active, QPalette::BrightText);
+    const QColor linkFg = appPal.color(QPalette::Active, QPalette::Highlight);
+    QPalette cur = w->palette();
+    if (cur.color(QPalette::Active, QPalette::Highlight) == selBg &&
+        cur.color(QPalette::Active, QPalette::HighlightedText) == selFg &&
+        cur.color(QPalette::Active, QPalette::Link) == linkFg) {
+        return;
+    }
+    cur.setColor(QPalette::Active, QPalette::Highlight, selBg);
+    cur.setColor(QPalette::Inactive, QPalette::Highlight, selBg);
+    cur.setColor(QPalette::Active, QPalette::HighlightedText, selFg);
+    cur.setColor(QPalette::Inactive, QPalette::HighlightedText, selFg);
+    cur.setColor(QPalette::Active, QPalette::Link, linkFg);
+    cur.setColor(QPalette::Inactive, QPalette::Link, linkFg);
+    w->setPalette(cur);
 }
 
 struct SavedChild {
@@ -342,6 +370,11 @@ protected:
             return false;
         }
 
+        if (t == QEvent::Show && w->inherits("LocationCompleterView")) {
+            applyCompleterPalette(w);
+            return false;
+        }
+
         QWidget *win = w->window();
         if (!win || !win->isWindow())
             return false;
@@ -552,6 +585,11 @@ private:
         if (QLayout *nLay = navBar->layout()) {
             nLay->setContentsMargins(0, 6, 0, 8);
         }
+        // Disable Fusion's stray tab bar baseline rule underneath the add-tab button.
+        if (auto *tb = qobject_cast<QTabBar *>(tabBar))
+            tb->setDrawBase(false);
+        for (QTabBar *tb : win->findChildren<QTabBar *>())
+            tb->setDrawBase(false);
 
         if (debugEnabled()) {
             std::fprintf(stderr,

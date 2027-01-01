@@ -340,10 +340,6 @@ clean_user_cache() {
             FK_THUMB_DAYS="$THUMB_MAX_DAYS" \
             su -s /bin/sh "$u" -c '
                 # Root filesystem uses noatime, so -mtime is the reliable age metric.
-                for cd in "$FK_HOME/.cache/mozilla/firefox"/*/cache2/entries; do
-                    [ -d "$cd" ] && [ ! -L "$cd" ] && \
-                        find -P "$cd" -xdev -type f -mtime +"$FK_CACHE_DAYS" -delete 2>/dev/null || true
-                done
                 if [ -d "$FK_HOME/.cache/nix" ] && [ ! -L "$FK_HOME/.cache/nix" ]; then
                     find -P "$FK_HOME/.cache/nix" -xdev -type f -mtime +"$FK_CACHE_DAYS" -delete 2>/dev/null || true
                 fi

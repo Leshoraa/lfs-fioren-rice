@@ -599,7 +599,7 @@ static void wf_open_portal_browser(void) {
         char *const argv[] = { "/usr/local/bin/xdg-open", (char *)url, NULL };
         spawn_argv_detached(argv);
     } else {
-        char *const argv[] = { "firefox", "--new-window", (char *)url, NULL };
+        char *const argv[] = { "falkon", "--new-window", (char *)url, NULL };
         spawn_argv_detached(argv);
     }
     double now = anim_now_sec();

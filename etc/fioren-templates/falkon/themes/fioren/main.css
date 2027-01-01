@@ -69,13 +69,15 @@ QStatusBar::item {
     padding: 0px;
 }
 
-#tabbar {
+#tabbar,
+QTabBar {
     background-color: palette(window);
     border: none;
     margin: 0px;
     padding: 0px 8px 0px 8px;
     qproperty-tabPadding: 8;
     qproperty-baseColor: 0;
+    qproperty-drawBase: 0;
 }
 
 #tabbar::tab {
@@ -256,8 +258,8 @@ ToolButton[button-id="button-downloads"] {
     padding: 5px 10px;
     min-height: 24px;
     qproperty-leftMargin: 26;
-    selection-background-color: palette(highlight);
-    selection-color: palette(highlighted-text);
+    selection-background-color: palette(mid);
+    selection-color: palette(bright-text);
 }
 
 #locationbar:hover,
@@ -325,6 +327,8 @@ LocationCompleterView {
     border-radius: 4px;
     outline: 0;
     padding: 4px;
+    selection-background-color: palette(button);
+    selection-color: palette(bright-text);
 }
 
 LocationCompleterView::item {
@@ -340,7 +344,7 @@ LocationCompleterView::item:hover {
 
 LocationCompleterView::item:selected {
     background-color: palette(button);
-    color: palette(highlight);
+    color: palette(bright-text);
 }
 
 /* --- Bookmarks bar & sidebar --- */
@@ -445,8 +449,8 @@ QDoubleSpinBox {
     border: none;
     border-radius: 2px;
     padding: 5px 10px;
-    selection-background-color: palette(highlight);
-    selection-color: palette(highlighted-text);
+    selection-background-color: palette(mid);
+    selection-color: palette(bright-text);
 }
 
 QLineEdit:focus,

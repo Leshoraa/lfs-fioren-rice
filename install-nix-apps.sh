@@ -27,7 +27,7 @@ command -v nix >/dev/null 2>&1 || { echo "ERROR: nix not found in PATH" >&2; exi
 
 PKGS="nixpkgs#pipewire nixpkgs#wireplumber nixpkgs#grim nixpkgs#slurp nixpkgs#wl-clipboard nixpkgs#ffmpeg-headless nixpkgs#wf-recorder nixpkgs#gpu-screen-recorder nixpkgs#nvme-cli nixpkgs#git nixpkgs#gh nixpkgs#btop nixpkgs#zsh nixpkgs#zsh-autosuggestions nixpkgs#zsh-syntax-highlighting nixpkgs#fzf nixpkgs#zoxide"
 if [ "$CORE_ONLY" -eq 0 ]; then
-    PKGS="$PKGS nixpkgs#mesa nixpkgs#kdePackages.falkon nixpkgs#firefox nixpkgs#vscodium nixpkgs#antigravity-ide nixpkgs#lxqt.pcmanfm-qt nixpkgs#qt6Packages.qt6ct nixpkgs#papirus-icon-theme nixpkgs#kdePackages.kdialog"
+    PKGS="$PKGS nixpkgs#mesa nixpkgs#kdePackages.falkon nixpkgs#vscodium nixpkgs#antigravity-ide nixpkgs#lxqt.pcmanfm-qt nixpkgs#qt6Packages.qt6ct nixpkgs#papirus-icon-theme nixpkgs#kdePackages.kdialog"
 fi
 
 echo "Installing Nix packages: $PKGS"
@@ -186,36 +186,6 @@ EOF
             > "$HOME/.local/share/applications/org.kde.falkon.desktop"
     fi
 fi
-if [ -x "$HOME/.nix-profile/bin/firefox" ]; then
-    cat > "$HOME/.local/bin/firefox" <<'EOF'
-#!/bin/sh
-export MOZ_ENABLE_WAYLAND=1
-NIX_P="$HOME/.nix-profile"
-if [ -d "$NIX_P/lib/dri" ]; then
-    export LIBGL_DRIVERS_PATH="$NIX_P/lib/dri"
-    export LIBVA_DRIVERS_PATH="$NIX_P/lib/dri"
-    export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-radeonsi}"
-fi
-[ -d "$NIX_P/lib/gbm" ] && export GBM_BACKENDS_PATH="$NIX_P/lib/gbm"
-[ -d "$NIX_P/share/glvnd/egl_vendor.d" ] && export __EGL_VENDOR_LIBRARY_DIRS="$NIX_P/share/glvnd/egl_vendor.d"
-[ -r "$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json" ] && export VK_ICD_FILENAMES="$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json"
-exec "$NIX_P/bin/firefox" "$@"
-EOF
-    chmod 755 "$HOME/.local/bin/firefox"
-    if [ -f "$HOME/.nix-profile/share/applications/firefox.desktop" ]; then
-        sed "s|^Exec=firefox|Exec=$HOME/.local/bin/firefox|g" \
-            "$HOME/.nix-profile/share/applications/firefox.desktop" \
-            > "$HOME/.local/share/applications/firefox.desktop"
-    fi
-    # Remove raw Firefox userapp override if it bypasses the Wayland wrapper.
-    for ua in "$HOME/.local/share/applications"/userapp-Firefox-*.desktop; do
-        [ -f "$ua" ] || continue
-        if grep -q "\.nix-profile/bin/firefox" "$ua" 2>/dev/null; then
-            rm -f "$ua"
-        fi
-    done
-fi
-
 # Register default browser & OAuth URL scheme handlers so both App->Browser and
 # Browser->App OAuth callbacks work reliably even without update-desktop-database.
 mkdir -p "$HOME/.config"
@@ -223,10 +193,6 @@ if command -v gio >/dev/null 2>&1; then
     if [ -f "$HOME/.local/share/applications/org.kde.falkon.desktop" ]; then
         for mime in x-scheme-handler/http x-scheme-handler/https text/html application/xhtml+xml; do
             gio mime "$mime" org.kde.falkon.desktop >/dev/null 2>&1 || true
-        done
-    elif [ -f "$HOME/.local/share/applications/firefox.desktop" ]; then
-        for mime in x-scheme-handler/http x-scheme-handler/https text/html application/xhtml+xml; do
-            gio mime "$mime" firefox.desktop >/dev/null 2>&1 || true
         done
     fi
     if [ -f "$HOME/.local/share/applications/antigravity-hub.desktop" ]; then

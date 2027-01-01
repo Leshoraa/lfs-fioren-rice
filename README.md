@@ -41,7 +41,7 @@ What happens automatically:
 3. Builds & installs OpenDoas (`--with-doas`) and single-user Nix 2.36.1.
 4. Installs the complete `flake.nix` desktop bundle (`progressive` wrapped with Nix Mesa DRI/GBM/EGL + XKB keymaps, `underterm`, `fioren-bar`, `pcmanfm-qt`, `qt6ct`, `papirus-icon-theme`, `kdialog`, `fioren-rec`, `seatd`, `dbus`, `pipewire`, `wireplumber`, `playerctl`, `cava`, `libnotify`, `grim`, `slurp`, `wl-clipboard`, `starship`, JetBrainsMono Nerd Font, Noto Fonts).
 5. Creates & enables the OpenRC `seatd` and `local` services and adds your user to `video`, `audio`, `input`, and `wheel`.
-6. Installs desktop apps (`falkon`, `firefox`, `vscodium`, `antigravity-ide`, `btop`, `git`, `gh`) and default app configs (`--with-apps`).
+6. Installs desktop apps (`falkon`, `vscodium`, `antigravity-ide`, `btop`, `git`, `gh`) and default app configs (`--with-apps`).
 
 Reboot (or start `seatd` and log in on `tty1`) — `zz-auto-progressive.sh` launches the desktop automatically.
 
@@ -82,7 +82,7 @@ sudo ./install.sh --host /dev/nvme0n1pX --with-doas --with-nix --with-apps --use
 You can also install or update Nix desktop apps separately anytime as your normal user:
 
 ```bash
-fioren-nix-apps             # runtime tools + Falkon, Firefox, VSCodium, Antigravity IDE + app configs
+fioren-nix-apps             # runtime tools + Falkon, VSCodium, Antigravity IDE + app configs
 fioren-nix-apps --core-only # runtime tools only (pipewire, grim, slurp, wl-clipboard, git, gh, btop)
 ```
 
@@ -97,10 +97,10 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 | Screen recorder (`fioren-rec`) | `Super+R` binding in `/etc/progressive/config.py` | CLI flags: `fioren-rec toggle [--fps 60] [--crf 18] [--no-audio] [-o file.mp4]`; saves to `~/Videos/Recordings/` |
 | Screenshots (`fioren-shot`) | `/usr/local/bin/fioren-shot` | Bindings in `/etc/progressive/config.py`; saves to `~/Pictures/Screenshots/` |
 | File manager & Qt6 theme (`pcmanfm-qt`, `qt6ct`) | `~/.config/pcmanfm-qt/default/settings.conf`, `~/.config/qt6ct/qt6ct.conf` | Templates in `/etc/fioren-templates/{pcmanfm-qt,qt6ct}/`; palette + `Papirus-Fioren` icons sync from wallpaper via `fioren-bar`, flat QSS at `~/.config/qt6ct/qss/fioren-custom.qss`, video thumbnailer at `~/.local/share/thumbnailers/fioren-video.thumbnailer` (`fioren-videothumb`) |
-| Browser (`falkon`, `firefox` fallback) | `~/.config/falkon/profiles/default/settings.ini`, `~/.config/falkon/themes/fioren/` | Templates in `/etc/fioren-templates/falkon/`; flat borderless Fioren theme tracks `qt6ct` + `Papirus-Fioren` live, `fioren-bar` updates dark Google `start.html` on wallpaper change, built-in AdBlock + low-RAM QtWebEngine flags, auto-hide tab/URL header on top hover (`falkon-autohide/`; disable via `FIOREN_FALKON_AUTOHIDE=0`) |
+| Browser (`falkon`) | `~/.config/falkon/profiles/default/settings.ini`, `~/.config/falkon/themes/fioren/` | Templates in `/etc/fioren-templates/falkon/`; flat borderless Fioren theme tracks `qt6ct` + `Papirus-Fioren` live, `fioren-bar` updates dark Google `start.html` on wallpaper change, built-in AdBlock + low-RAM QtWebEngine flags, auto-hide tab/URL header on top hover (`falkon-autohide/`; disable via `FIOREN_FALKON_AUTOHIDE=0`) |
 | Terminal (`underterm`) | `/etc/underterm/config` | Live palette exported to `/tmp/fioren-theme/colors` (`$UNDERTERM_COLORS`) |
 | Shell prompt (`starship`) | `/etc/starship.toml` | Loaded via `/etc/profile.d/starship.sh` |
-| GTK3/GTK4 & GSettings (dark theme, file dialogs, DPI/cursor for GUI apps) | `/etc/gtk-{3,4}.0/settings.ini` | `~/.config/gtk-{3,4}.0/settings.ini`, `~/.config/glib-2.0/settings/keyfile` (read by Firefox, Electron/VSCodium, and other GTK apps; native desktop components do not use GTK; zero daemon) |
+| GTK3/GTK4 & GSettings (dark theme, file dialogs, DPI/cursor for GUI apps) | `/etc/gtk-{3,4}.0/settings.ini` | `~/.config/gtk-{3,4}.0/settings.ini`, `~/.config/glib-2.0/settings/keyfile` (read by Electron/VSCodium and other GTK apps; native desktop components do not use GTK; zero daemon) |
 | Audio (`PipeWire` / `WirePlumber` / `ALSA`) | `/etc/asound.conf`, `/etc/pipewire/*.conf.d/50-minimal.conf`, `/etc/wireplumber/wireplumber.conf.d/50-minimal.conf` | Low-RAM profile; full audio quality preserved |
 | Hardware state & boot hooks | `/etc/local.d/vivobook-sysfs.start`, `/etc/udev/rules.d/*.rules`, `/etc/init.d/fioren-numpad` | Persisted states in `/etc/fioren-{wallpaper,power-profile,charge-limit,brightness,audio,bluetooth,kbd-backlight,touchscreen}` |
 | Session env & TTY1 auto-start | `/etc/profile.d/{wayland-apps,lowmem,nix,zz-auto-progressive}.sh` | Session wrapper at `/usr/local/bin/start-progressive` |
@@ -113,7 +113,7 @@ After a fresh install, system-wide configs live under `/etc/` (most support an o
 |---|---|
 | `Super+T` | Open `underterm` |
 | `Super+E` | Open `pcmanfm-qt` |
-| `Super+B` | Open default browser (`falkon`, fallback `firefox`) |
+| `Super+B` | Open default browser (`falkon`) |
 | `Super+C` | Open VSCodium (`codium`, auto Wayland + sandbox fallback) |
 | `Super+D` | Toggle C2 launcher (`Apps` / `Run` / `Walls` / `Clip`) |
 | `Super+Alt+W` | Toggle `Walls` wallpaper selector (live palette sync to bar, compositor, terminal, VSCodium) |

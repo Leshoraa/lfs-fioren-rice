@@ -93,7 +93,7 @@ if anchor in s:
     ins_at = anchor
     for key, line in [
         ('["MODKEY", "e", "spawn",', '    ["MODKEY", "e", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/pcmanfm-qt\\" ]; then exec \\"$HOME/.local/bin/pcmanfm-qt\\"; fi; exec pcmanfm-qt\'"],\n'),
-        ('    ["MODKEY", "b", "spawn",', '    ["MODKEY", "b", "spawn", "sh -c \'for b in \\"$HOME/.local/bin/falkon\\" falkon \\"$HOME/.local/bin/firefox\\" firefox; do case \\"$b\\" in /*) [ -x \\"$b\\" ] && exec \\"$b\\" ;; *) command -v \\"$b\\" >/dev/null 2>&1 && exec \\"$b\\" ;; esac; done\'"],\n'),
+        ('    ["MODKEY", "b", "spawn",', '    ["MODKEY", "b", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/falkon\\" ]; then exec \\"$HOME/.local/bin/falkon\\"; fi; exec falkon\'"],\n'),
         ('["MODKEY", "c", "spawn",', '    ["MODKEY", "c", "spawn", "sh -c \'if [ -x \\"$HOME/.local/bin/codium\\" ]; then exec \\"$HOME/.local/bin/codium\\"; fi; f=\\"\\"; [ -e /proc/self/ns/user ] || f=\\"--no-sandbox\\"; exec codium --ozone-platform-hint=auto $f\'"],\n'),
         ('["MODKEY|ALT", "c", "orbitcenter", None]', '    ["MODKEY|ALT", "c", "orbitcenter", None],\n'),
         ("RTMIN+1", '    ["MODKEY|ALT", "w", "spawn", "pkill -RTMIN+1 -x fioren-bar"],\n'),

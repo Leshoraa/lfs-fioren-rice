@@ -50,7 +50,7 @@ resolve_browser() {
             [ "$cand" = "xdg-open" ] && continue
             if [ -n "${HOME:-}" ]; then
                 case "$cand" in
-                    falkon|firefox)
+                    falkon)
                         if [ -x "$HOME/.local/bin/$cand" ]; then
                             printf '%s\n' "$HOME/.local/bin/$cand"
                             return 0
@@ -81,13 +81,13 @@ resolve_browser() {
         IFS="$old_ifs"
     fi
 
-    for w in falkon firefox; do
+    for w in falkon; do
         if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/$w" ]; then
             printf '%s\n' "$HOME/.local/bin/$w"
             return 0
         fi
     done
-    for b in falkon firefox chromium google-chrome brave librewolf; do
+    for b in falkon chromium google-chrome brave librewolf; do
         resolved="$(command -v "$b" 2>/dev/null || true)"
         if [ -n "$resolved" ] && [ -x "$resolved" ]; then
             printf '%s\n' "$resolved"
@@ -117,18 +117,13 @@ launch_scheme_from_desktop() {
     uri="$2"
     mime="x-scheme-handler/$scheme"
 
-    # Prefer gio if it already knows a valid handler (skip raw userapp-Firefox-*).
+    # Prefer gio if it already knows a valid handler.
     if command -v gio >/dev/null 2>&1; then
         def_app="$(gio mime "$mime" 2>/dev/null | sed -n '1s/.*: //p' || true)"
         case "$def_app" in
             *.desktop)
-                case "$def_app" in
-                    userapp-Firefox-*.desktop) ;;
-                    *)
-                        launch_detached gio open "$uri"
-                        exit 0
-                        ;;
-                esac
+                launch_detached gio open "$uri"
+                exit 0
                 ;;
         esac
     fi
@@ -141,9 +136,6 @@ launch_scheme_from_desktop() {
         [ -d "$dir" ] || continue
         for df in "$dir"/*.desktop; do
             [ -r "$df" ] || continue
-            case "$(basename "$df")" in
-                userapp-Firefox-*.desktop) continue ;;
-            esac
             if awk -F= -v want="$mime" '
                 $1 == "MimeType" {
                     n = split($2, a, ";")
