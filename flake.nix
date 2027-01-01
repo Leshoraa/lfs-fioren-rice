@@ -414,9 +414,42 @@
         done
       '';
 
+      fioren-videothumb = pkgs.runCommand "fioren-videothumb" { } ''
+        mkdir -p "$out/bin" "$out/share/thumbnailers"
+        cat > "$out/bin/fioren-videothumb" <<'EOF'
+        #!/bin/sh
+        set -eu
+        [ "$#" -ge 2 ] || exit 1
+        IN="$1"
+        OUT="$2"
+        SZ="''${3:-256}"
+        case "$SZ" in
+          '''|*[!0-9]*) SZ=256 ;;
+        esac
+        [ "$SZ" -ge 32 ] || SZ=32
+        [ "$SZ" -le 512 ] || SZ=512
+        if "${pkgs.ffmpeg-headless}/bin/ffmpeg" -nostdin -v error -y -threads 1 -noaccurate_seek -ss 1 \
+            -i "$IN" -map 0:v:0 -an -sn -dn -frames:v 1 \
+            -vf "scale='min($SZ,iw)':-2" -c:v png -f image2 "$OUT" 2>/dev/null \
+            && [ -s "$OUT" ]; then
+          exit 0
+        fi
+        exec "${pkgs.ffmpeg-headless}/bin/ffmpeg" -nostdin -v error -y -threads 1 \
+          -i "$IN" -map 0:v:0 -an -sn -dn -frames:v 1 \
+          -vf "scale='min($SZ,iw)':-2" -c:v png -f image2 "$OUT"
+        EOF
+        chmod 755 "$out/bin/fioren-videothumb"
+        cat > "$out/share/thumbnailers/fioren-video.thumbnailer" <<EOF
+        [Thumbnailer Entry]
+        TryExec=$out/bin/fioren-videothumb
+        Exec=$out/bin/fioren-videothumb %i %o %s
+        MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/x-ms-wmv;video/x-flv;video/mpeg;video/mp2t;video/3gpp;video/ogg;video/x-ogm+ogg;video/x-m4v;
+        EOF
+      '';
+
       pcmanfm-qt = pkgs.symlinkJoin {
         name = "pcmanfm-qt-wrapped";
-        paths = [ pkgs.lxqt.pcmanfm-qt pkgs.qt6Packages.qt6ct pkgs.papirus-icon-theme papirus-fioren ];
+        paths = [ pkgs.lxqt.pcmanfm-qt pkgs.qt6Packages.qt6ct pkgs.papirus-icon-theme papirus-fioren fioren-videothumb ];
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postBuild = ''
           for b in pcmanfm-qt qt6ct; do
@@ -427,7 +460,7 @@
                 --set-default QT_AUTO_SCREEN_SCALE_FACTOR 0 \
                 --set-default QT_SCALE_FACTOR 1.2 \
                 --prefix QT_PLUGIN_PATH : "${pkgs.qt6Packages.qt6ct}/lib/qt-6/plugins" \
-                --prefix XDG_DATA_DIRS : "${papirus-fioren}/share:${pkgs.papirus-icon-theme}/share"
+                --prefix XDG_DATA_DIRS : "${fioren-videothumb}/share:${papirus-fioren}/share:${pkgs.papirus-icon-theme}/share"
             fi
           done
         '';

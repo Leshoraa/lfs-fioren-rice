@@ -282,7 +282,7 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/etc/pipewire/client.conf.d" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" "$TARGET/usr/local/libexec" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-wifictl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/etc/init.d"
+    "$TARGET/usr/share/applications" "$TARGET/usr/share/thumbnailers" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-wifictl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/etc/init.d"
 
 install -m 644 "$REPO/etc/asound.conf"                  "$TARGET/etc/asound.conf"
 install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local.conf"
@@ -372,11 +372,13 @@ install -m 755 "$REPO/bin/brightness"        "$TARGET/usr/local/bin/brightness"
 install -m 755 "$REPO/bin/volume"            "$TARGET/usr/local/bin/volume"
 install -m 755 "$REPO/bin/wl-run"            "$TARGET/usr/local/bin/wl-run"
 install -m 755 "$REPO/bin/xdg-open"          "$TARGET/usr/local/bin/xdg-open"
+install -m 755 "$REPO/bin/fioren-videothumb" "$TARGET/usr/local/bin/fioren-videothumb"
 install -m 755 "$REPO/install-nix-apps.sh"   "$TARGET/usr/local/bin/fioren-nix-apps"
 install -m 755 "$REPO/bin/wifi-tui"          "$TARGET/usr/local/sbin/wifi-tui"
 install -m 755 "$REPO/bin/fioren-suspend"    "$TARGET/usr/local/sbin/fioren-suspend"
 install -m 644 "$REPO/share/applications/wifi-tui.desktop" "$TARGET/usr/share/applications/wifi-tui.desktop"
 install -m 644 "$REPO/share/applications/fioren-view.desktop" "$TARGET/usr/share/applications/fioren-view.desktop"
+install -m 644 "$REPO/share/thumbnailers/fioren-video.thumbnailer" "$TARGET/usr/share/thumbnailers/fioren-video.thumbnailer"
 
 echo "[2b/8] Building & installing fioren-hwctl, fioren-numpad, fioren-volume & fioren-brightness (pure C)"
 cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,fioren-volume.c,fioren-brightness.c,Makefile} "$TARGET/usr/src/fioren-hwctl/"

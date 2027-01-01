@@ -323,6 +323,48 @@ if command -v gio >/dev/null 2>&1 && [ -f "$HOME/.local/share/applications/pcman
     gio mime inode/directory pcmanfm-qt.desktop >/dev/null 2>&1 || true
 fi
 
+# Install lightweight ffmpeg-backed video thumbnailer for PCManFM-Qt / libfm-qt.
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/thumbnailers"
+cat > "$HOME/.local/bin/fioren-videothumb" <<'EOF'
+#!/bin/sh
+# Generate a PNG video thumbnail for FreeDesktop thumbnailers (libfm-qt / PCManFM-Qt).
+# Usage: fioren-videothumb <input> <output> [max_size]
+set -eu
+
+[ "$#" -ge 2 ] || exit 1
+IN="$1"
+OUT="$2"
+SZ="${3:-256}"
+case "$SZ" in
+    ''|*[!0-9]*) SZ=256 ;;
+esac
+[ "$SZ" -ge 32 ] || SZ=32
+[ "$SZ" -le 512 ] || SZ=512
+
+FFMPEG="$(command -v ffmpeg 2>/dev/null || true)"
+if [ -z "$FFMPEG" ] && [ -x "${HOME:-}/.nix-profile/bin/ffmpeg" ]; then
+    FFMPEG="$HOME/.nix-profile/bin/ffmpeg"
+fi
+[ -n "$FFMPEG" ] || exit 1
+
+if "$FFMPEG" -nostdin -v error -y -threads 1 -noaccurate_seek -ss 1 \
+        -i "$IN" -map 0:v:0 -an -sn -dn -frames:v 1 \
+        -vf "scale='min($SZ,iw)':-2" -c:v png -f image2 "$OUT" 2>/dev/null \
+        && [ -s "$OUT" ]; then
+    exit 0
+fi
+exec "$FFMPEG" -nostdin -v error -y -threads 1 \
+    -i "$IN" -map 0:v:0 -an -sn -dn -frames:v 1 \
+    -vf "scale='min($SZ,iw)':-2" -c:v png -f image2 "$OUT"
+EOF
+chmod 755 "$HOME/.local/bin/fioren-videothumb"
+cat > "$HOME/.local/share/thumbnailers/fioren-video.thumbnailer" <<EOF
+[Thumbnailer Entry]
+TryExec=$HOME/.local/bin/fioren-videothumb
+Exec=$HOME/.local/bin/fioren-videothumb %i %o %s
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/x-ms-wmv;video/x-flv;video/mpeg;video/mp2t;video/3gpp;video/ogg;video/x-ogm+ogg;video/x-m4v;
+EOF
+
 mkdir -p "$HOME/.config/glib-2.0/settings"
 if [ ! -e "$HOME/.config/glib-2.0/settings/keyfile" ]; then
     cat > "$HOME/.config/glib-2.0/settings/keyfile" <<'EOF'
