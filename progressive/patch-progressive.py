@@ -52,6 +52,10 @@ def main():
             "#define CLEANMASK(mask)         (mask & ~(WLR_MODIFIER_CAPS | WLR_MODIFIER_MOD2))"
         ),
         (
+            "\tstruct wlr_scene_tree *fs_parent;\n\tstruct wlr_scene_node *fs_above;",
+            "\tstruct wlr_scene_tree *fs_parent;\n\tstruct wlr_scene_node *fs_above;\n\tint fs_prev_w, fs_prev_h;"
+        ),
+        (
             "\tbool enabled;\n\tdouble z_depth;",
             "\tbool enabled;\n\tbool want_vis;\n\tbool occ_hidden;\n\tdouble z_depth;"
         ),
@@ -3033,8 +3037,48 @@ def main():
         ),
     ])
 
-    # 4. keyboard.h: disarm repeat on reload/lock, release grab on modifier drop, Super+Alt+Space fan spin
+    # 4. keyboard.h: disarm repeat on reload/lock, block repeat on toggle/one-shot actions,
+    #    release grab on modifier drop, Super+Alt+Space fan spin
     patch_file(root, "src/input/keyboard.h", [
+        (
+            "\tfor (i = 0; i < cfg.nkeys; i++) {\n"
+            "\t\tif (key_syms[i] == XKB_KEY_NoSymbol)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (CLEANMASK(mods) == CLEANMASK(resolve_mods(cfg.keys[i].mods)) &&\n"
+            "\t\t\t\t(xkb_keysym_to_lower(sym) == xkb_keysym_to_lower(key_syms[i]) ||\n"
+            "\t\t\t\t(base != XKB_KEY_NoSymbol &&\n"
+            "\t\t\t\txkb_keysym_to_lower(base) == xkb_keysym_to_lower(key_syms[i])))) {\n"
+            "\t\t\trun_action(cfg.keys[i].action, cfg.keys[i].sarg, cfg.keys[i].darg);\n"
+            "\t\t\thandled = 1;\n"
+            "\t\t\tbreak;\n"
+            "\t\t}\n"
+            "\t}",
+            "\tfor (i = 0; i < cfg.nkeys; i++) {\n"
+            "\t\tconst char *act = cfg.keys[i].action;\n"
+            "\t\tif (key_syms[i] == XKB_KEY_NoSymbol)\n"
+            "\t\t\tcontinue;\n"
+            "\t\tif (CLEANMASK(mods) == CLEANMASK(resolve_mods(cfg.keys[i].mods)) &&\n"
+            "\t\t\t\t(xkb_keysym_to_lower(sym) == xkb_keysym_to_lower(key_syms[i]) ||\n"
+            "\t\t\t\t(base != XKB_KEY_NoSymbol &&\n"
+            "\t\t\t\txkb_keysym_to_lower(base) == xkb_keysym_to_lower(key_syms[i])))) {\n"
+            "\t\t\trun_action(act, cfg.keys[i].sarg, cfg.keys[i].darg);\n"
+            "\t\t\t/* Return 1 only for continuous/repeatable actions; 2 swallows without auto-repeat\n"
+            "\t\t\t * so holding Super+F / toggles cannot bounce state right back. */\n"
+            "\t\t\tif (act && (!strncmp(act, \"fly\", 3) || !strncmp(act, \"rotate\", 6) ||\n"
+            "\t\t\t\t\t!strncmp(act, \"resize\", 6) || !strncmp(act, \"focus\", 5) ||\n"
+            "\t\t\t\t\t!strcmp(act, \"zoomin\") || !strcmp(act, \"zoomout\") ||\n"
+            "\t\t\t\t\t!strcmp(act, \"orbitspeed\") || !strcmp(act, \"planetstack\")))\n"
+            "\t\t\t\thandled = 1;\n"
+            "\t\t\telse\n"
+            "\t\t\t\thandled = 2;\n"
+            "\t\t\tbreak;\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        (
+            "\tif (handled && group->wlr_group->keyboard.repeat_info.delay > 0) {",
+            "\tif (handled == 1 && group->wlr_group->keyboard.repeat_info.delay > 0) {"
+        ),
         (
             "\tKbDev *d;\n\n\tassignkeymap(k);",
             "\tKbDev *d;\n\n"
@@ -3302,19 +3346,22 @@ action_togglefill(Client *sel)
 \tb = sel->body;
 \ttw = MIN(MAX_WINDOW_WIDTH, MAX(MIN_WINDOW_WIDTH, m->w.width - 2 * gap));
 \tth = MIN(MAX_WINDOW_HEIGHT, MAX(MIN_WINDOW_HEIGHT, m->w.height - 2 * gap));
-\tif (b->prev_w > 1.0 && b->prev_h > 1.0 &&
-\t\t\tabs(sel->geom.width - tw) <= 12 && abs(sel->geom.height - th) <= 12) {
-\t\tnw = MIN(MAX_WINDOW_WIDTH, MAX(MIN_WINDOW_WIDTH, (int)lround(b->prev_w)));
-\t\tnh = MIN(MAX_WINDOW_HEIGHT, MAX(MIN_WINDOW_HEIGHT, (int)lround(b->prev_h)));
+\tif (abs(sel->geom.width - tw) <= 12 && abs(sel->geom.height - th) <= 12) {
+\t\tif (b->prev_w > 1.0 && b->prev_h > 1.0) {
+\t\t\tnw = MIN(MAX_WINDOW_WIDTH, MAX(MIN_WINDOW_WIDTH, (int)lround(b->prev_w)));
+\t\t\tnh = MIN(MAX_WINDOW_HEIGHT, MAX(MIN_WINDOW_HEIGHT, (int)lround(b->prev_h)));
+\t\t} else {
+\t\t\t/* No saved pre-fill size (e.g. opened already filled): fall back to default size. */
+\t\t\tnw = MIN(MAX_WINDOW_WIDTH, MAX(MIN_WINDOW_WIDTH, cfg.window_width));
+\t\t\tnh = MIN(MAX_WINDOW_HEIGHT, MAX(MIN_WINDOW_HEIGHT, cfg.window_height));
+\t\t}
 \t\tb->prev_w = 0.0;
 \t\tb->prev_h = 0.0;
 \t\tsel->resize = client_set_size(sel, MAX(1, nw - 2 * (int)sel->bw), MAX(1, nh - 2 * (int)sel->bw));
 \t\tworld_fly_to_window(m, b, mono_ms());
 \t} else {
-\t\tif (abs(sel->geom.width - tw) > 12 || abs(sel->geom.height - th) > 12) {
-\t\t\tb->prev_w = sel->geom.width;
-\t\t\tb->prev_h = sel->geom.height;
-\t\t}
+\t\tb->prev_w = sel->geom.width;
+\t\tb->prev_h = sel->geom.height;
 \t\tsel->resize = client_set_size(sel, MAX(1, tw - 2 * (int)sel->bw), MAX(1, th - 2 * (int)sel->bw));
 \t\tworld_fly_to_exact(m, b, mono_ms());
 \t}
@@ -3365,6 +3412,80 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
 }
 """
     patch_file(root, "src/progressive.c", [
+        (
+            "\tif (!c->scene || !c->mon || c->isfullscreen)\n\t\tgoto done;",
+            "\tif (c->resize && c->resize <= c->surface.xdg->current.configure_serial)\n"
+            "\t\tc->resize = 0;\n"
+            "\t/* Ignore stale pre-configure frames while an unfullscreen/resize configure is pending. */\n"
+            "\tif (!c->scene || !c->mon || c->isfullscreen || c->resize)\n\t\tgoto done;"
+        ),
+        (
+            "done:\n\tif (c->resize && c->resize <= c->surface.xdg->current.configure_serial)\n"
+            "\t\tc->resize = 0;\n\tif (c->mon)\n\t\twake_monitor(c->mon);",
+            "done:\n\tif (c->mon)\n\t\twake_monitor(c->mon);"
+        ),
+        (
+            "\tc->isfullscreen = fullscreen;\n"
+            "\tif (!m || !c->scene || !client_surface(c)->mapped)\n\t\treturn;",
+            "\tint was_fs = c->isfullscreen;\n"
+            "\tif (fullscreen && !was_fs && c->geom.width > 0 && c->geom.height > 0) {\n"
+            "\t\tc->fs_prev_w = c->geom.width;\n"
+            "\t\tc->fs_prev_h = c->geom.height;\n"
+            "\t}\n"
+            "\tc->isfullscreen = fullscreen;\n"
+            "\tif (!m || !c->scene || !client_surface(c) || !client_surface(c)->mapped)\n\t\treturn;"
+        ),
+        (
+            "\tif (fullscreen) {\n"
+            "\t\tc->geom = m->m;\n"
+            "\t\twlr_scene_node_set_enabled(&c->scene->node, c->tag == m->tag);\n"
+            "\t\tc->enabled = c->tag == m->tag;\n"
+            "\t\twlr_scene_node_set_position(&c->scene->node, m->m.x, m->m.y);\n"
+            "\t\tclient_set_size(c, m->m.width, m->m.height);\n"
+            "\t\tclient_apply_scale(c, 1.0);\n"
+            "\t\tclient_set_opacity(c, 1.0f);\n"
+            "\t} else {\n"
+            "\t\tif (c->body) {\n"
+            "\t\t\tc->geom.width = (int)lround(c->body->w);\n"
+            "\t\t\tc->geom.height = (int)lround(c->body->h);\n"
+            "\t\t\tclient_set_size(c, MAX(1, c->geom.width - 2 * (int)c->bw),\n"
+            "\t\t\t\tMAX(1, c->geom.height - 2 * (int)c->bw));\n"
+            "\t\t}\n"
+            "\t\tc->k = 0.0;\n"
+            "\t\tc->k_dirty = true;\n"
+            "\t\tc->opacity_applied = -1.0f;\n"
+            "\t}",
+            "\tif (fullscreen) {\n"
+            "\t\tc->geom = m->m;\n"
+            "\t\twlr_scene_node_set_enabled(&c->scene->node, c->tag == m->tag);\n"
+            "\t\tc->enabled = c->tag == m->tag;\n"
+            "\t\twlr_scene_node_set_position(&c->scene->node, m->m.x, m->m.y);\n"
+            "\t\tc->resize = client_set_size(c, m->m.width, m->m.height);\n"
+            "\t\tclient_apply_scale(c, 1.0);\n"
+            "\t\tclient_set_opacity(c, 1.0f);\n"
+            "\t} else {\n"
+            "\t\tint rw = 0, rh = 0;\n"
+            "\t\tif (c->body) {\n"
+            "\t\t\trw = (int)lround(c->body->w);\n"
+            "\t\t\trh = (int)lround(c->body->h);\n"
+            "\t\t} else if (c->fs_prev_w > 0 && c->fs_prev_h > 0) {\n"
+            "\t\t\trw = c->fs_prev_w;\n"
+            "\t\t\trh = c->fs_prev_h;\n"
+            "\t\t}\n"
+            "\t\tif (rw > 0 && rh > 0) {\n"
+            "\t\t\tc->geom.width = rw;\n"
+            "\t\t\tc->geom.height = rh;\n"
+            "\t\t\tc->resize = client_set_size(c, MAX(1, c->geom.width - 2 * (int)c->bw),\n"
+            "\t\t\t\tMAX(1, c->geom.height - 2 * (int)c->bw));\n"
+            "\t\t}\n"
+            "\t\tc->fs_prev_w = c->fs_prev_h = 0;\n"
+            "\t\tif (c->isfloat && c->scene)\n"
+            "\t\t\tplace_float(c);\n"
+            "\t\tc->k = 0.0;\n"
+            "\t\tc->k_dirty = true;\n"
+            "\t\tc->opacity_applied = -1.0f;\n"
+            "\t}"
+        ),
         (
             "\tMonitor *mon;\n\tdouble start_ms;\n\tint x, y, w, h, base_x, base_y;\n} FadeClient;",
             "\tMonitor *mon;\n\tdouble start_ms;\n\tdouble k;\n\tint x, y, w, h, base_x, base_y;\n} FadeClient;"
