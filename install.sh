@@ -283,7 +283,7 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/etc/pipewire/client.conf.d" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" "$TARGET/usr/local/libexec" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/share/thumbnailers" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-wifictl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/etc/init.d"
+    "$TARGET/usr/share/applications" "$TARGET/usr/share/thumbnailers" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-wifictl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/usr/src/fioren-falkon-autohide" "$TARGET/etc/init.d"
 
 install -m 644 "$REPO/etc/asound.conf"                  "$TARGET/etc/asound.conf"
 install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local.conf"
@@ -313,6 +313,8 @@ install -m 644 "$REPO/etc/fioren-templates/falkon/themes/fioren/main.css" "$TARG
 install -m 644 "$REPO/etc/fioren-templates/falkon/themes/fioren/images/close.svg" "$TARGET/etc/fioren-templates/falkon/themes/fioren/images/close.svg"
 install -m 644 "$REPO/etc/fioren-templates/falkon/themes/fioren/images/close-hover.svg" "$TARGET/etc/fioren-templates/falkon/themes/fioren/images/close-hover.svg"
 install -m 644 "$REPO/etc/fioren-templates/falkon/profiles/default/settings.ini" "$TARGET/etc/fioren-templates/falkon/profiles/default/settings.ini"
+install -m 644 "$REPO/falkon-autohide/fioren-falkon-autohide.cpp" "$TARGET/usr/src/fioren-falkon-autohide/fioren-falkon-autohide.cpp"
+install -m 644 "$REPO/falkon-autohide/Makefile" "$TARGET/usr/src/fioren-falkon-autohide/Makefile"
 install -m 644 "$REPO/etc/nix/nix.conf"                 "$TARGET/etc/nix/nix.conf"
 install -m 755 "$REPO/etc/local.d/vivobook-sysfs.start" "$TARGET/etc/local.d/vivobook-sysfs.start"
 install -m 644 "$REPO/etc/modprobe.d/asus-wmi.conf"     "$TARGET/etc/modprobe.d/asus-wmi.conf"

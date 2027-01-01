@@ -122,6 +122,18 @@ EOF
         fi
     fi
 done
+# Build optional Fioren auto-hide header helper for Falkon (pure Qt6, 0% idle CPU).
+AUTOHIDE_SRC=""
+for cand in /usr/src/fioren-falkon-autohide "$(cd "$(dirname "$0")" && pwd)/falkon-autohide"; do
+    if [ -f "$cand/Makefile" ] && [ -f "$cand/fioren-falkon-autohide.cpp" ]; then
+        AUTOHIDE_SRC="$cand"
+        break
+    fi
+done
+if [ -n "$AUTOHIDE_SRC" ] && [ -x "$HOME/.nix-profile/bin/falkon" ] && command -v g++ >/dev/null 2>&1 && command -v make >/dev/null 2>&1; then
+    make -C "$AUTOHIDE_SRC" install >/dev/null 2>&1 || echo "WARN: fioren-falkon-autohide build skipped"
+fi
+
 if [ -x "$HOME/.nix-profile/bin/falkon" ]; then
     cat > "$HOME/.local/bin/falkon" <<'EOF'
 #!/bin/sh
@@ -153,6 +165,10 @@ if [ -d "$NIX_P/share" ]; then
 fi
 if [ -z "${QTWEBENGINE_CHROMIUM_FLAGS:-}" ]; then
     export QTWEBENGINE_CHROMIUM_FLAGS="--renderer-process-limit=3 --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --enable-gpu-rasterization --ignore-gpu-blocklist --enable-zero-copy"
+fi
+AUTOHIDE_SO="$HOME/.local/lib/fioren/fioren-falkon-autohide.so"
+if [ -r "$AUTOHIDE_SO" ] && [ "${FIOREN_FALKON_AUTOHIDE:-1}" != "0" ]; then
+    LD_PRELOAD="$AUTOHIDE_SO${LD_PRELOAD:+:$LD_PRELOAD}" exec "$NIX_P/bin/falkon" "$@"
 fi
 exec "$NIX_P/bin/falkon" "$@"
 EOF
