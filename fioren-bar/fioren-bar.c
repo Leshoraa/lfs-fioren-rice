@@ -26,6 +26,7 @@
 #include <wayland-client.h>
 
 #include "proto.h"
+#include "fioren_http.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
@@ -761,26 +762,34 @@ static bool read_small_file(const char *path, char *out, size_t cap) {
     return true;
 }
 
+static int bat_name_rank(const char *name) {
+    if (!strcmp(name, "BATT") || !strcmp(name, "BAT0")) return 4;
+    if (!strcmp(name, "BAT1") || !strcmp(name, "CMB0")) return 3;
+    if (!strncmp(name, "BAT", 3) || !strncmp(name, "CMB", 3) || !strcmp(name, "macsmc-battery")) return 2;
+    return 1;
+}
+
 static void detect_battery(void) {
     memset(&g_bat, 0, sizeof(g_bat));
-    const char *candidates[] = {"/sys/class/power_supply/BATT", "/sys/class/power_supply/BAT0", "/sys/class/power_supply/BAT1", NULL};
-    for (int i = 0; candidates[i]; i++) {
-        char tp[384], tv[32];
-        snprintf(tp, sizeof(tp), "%s/capacity", candidates[i]);
-        if (read_small_file(tp, tv, sizeof(tv))) {
-            snprintf(g_bat.dir, sizeof(g_bat.dir), "%s", candidates[i]);
-            g_bat.present = true;
-            return;
-        }
-    }
     DIR *d = opendir("/sys/class/power_supply");
     if (!d) return;
+    int best_rank = 0;
     struct dirent *de;
     while ((de = readdir(d))) {
-        if (strncmp(de->d_name, "BAT", 3) != 0) continue;
-        snprintf(g_bat.dir, sizeof(g_bat.dir), "/sys/class/power_supply/%s", de->d_name);
-        g_bat.present = true;
-        break;
+        if (de->d_name[0] == '.' || !strncmp(de->d_name, "hid-", 4)) continue;
+        char tp[384], tv[64];
+        snprintf(tp, sizeof(tp), "/sys/class/power_supply/%.200s/type", de->d_name);
+        if (!read_small_file(tp, tv, sizeof(tv)) || strcmp(tv, "Battery") != 0) continue;
+        snprintf(tp, sizeof(tp), "/sys/class/power_supply/%.200s/scope", de->d_name);
+        if (read_small_file(tp, tv, sizeof(tv)) && strcmp(tv, "Device") == 0) continue;
+        snprintf(tp, sizeof(tp), "/sys/class/power_supply/%.200s/capacity", de->d_name);
+        if (!read_small_file(tp, tv, sizeof(tv))) continue;
+        int rank = bat_name_rank(de->d_name);
+        if (rank > best_rank) {
+            best_rank = rank;
+            snprintf(g_bat.dir, sizeof(g_bat.dir), "/sys/class/power_supply/%.200s", de->d_name);
+            g_bat.present = true;
+        }
     }
     closedir(d);
 }
@@ -800,31 +809,37 @@ static void update_battery(void) {
         g_bat.status[0] = 0;
 }
 
+static int backlight_type_rank(const char *dir) {
+    char p[384], v[32];
+    snprintf(p, sizeof(p), "%s/type", dir);
+    if (!read_small_file(p, v, sizeof(v))) return 1;
+    if (!strcmp(v, "raw")) return 4;
+    if (!strcmp(v, "platform")) return 3;
+    if (!strcmp(v, "firmware")) return 2;
+    return 1;
+}
+
 static void detect_backlight(void) {
     memset(&g_bl, 0, sizeof(g_bl));
-    const char *pref[] = { "/sys/class/backlight/amdgpu_bl1", "/sys/class/backlight/intel_backlight", NULL };
-    for (int i = 0; pref[i]; i++) {
-        char p[384], v[32];
-        snprintf(p, sizeof(p), "%s/max_brightness", pref[i]);
-        if (read_small_file(p, v, sizeof(v))) {
-            snprintf(g_bl.dir, sizeof(g_bl.dir), "%s", pref[i]);
-            g_bl.max_raw = strtol(v, NULL, 10);
-            g_bl.present = true;
-            return;
-        }
-    }
     DIR *d = opendir("/sys/class/backlight");
     if (!d) return;
+    int best_rank = 0;
     struct dirent *de;
     while ((de = readdir(d))) {
         if (de->d_name[0] == '.') continue;
-        char p[384], v[32];
-        snprintf(g_bl.dir, sizeof(g_bl.dir), "/sys/class/backlight/%.200s", de->d_name);
-        snprintf(p, sizeof(p), "%s/max_brightness", g_bl.dir);
-        if (read_small_file(p, v, sizeof(v)))
-            g_bl.max_raw = strtol(v, NULL, 10);
-        g_bl.present = true;
-        break;
+        char dir[320], p[384], v[32];
+        snprintf(dir, sizeof(dir), "/sys/class/backlight/%.200s", de->d_name);
+        snprintf(p, sizeof(p), "%s/max_brightness", dir);
+        if (!read_small_file(p, v, sizeof(v))) continue;
+        long mx = strtol(v, NULL, 10);
+        if (mx <= 0) continue;
+        int rank = backlight_type_rank(dir);
+        if (rank > best_rank) {
+            best_rank = rank;
+            snprintf(g_bl.dir, sizeof(g_bl.dir), "%s", dir);
+            g_bl.max_raw = mx;
+            g_bl.present = true;
+        }
     }
     closedir(d);
 }
@@ -855,7 +870,7 @@ static void update_backlight(void) {
 
 static void detect_temp(void) {
     memset(&g_temp, 0, sizeof(g_temp));
-    const char *want[] = { "k10temp", "coretemp", "zenpower", "acpitz", NULL };
+    const char *want[] = { "k10temp", "coretemp", "zenpower", "cpu_thermal", "thinkpad", "dell_smm", "acpitz", NULL };
     for (int k = 0; want[k]; k++) {
         DIR *d = opendir("/sys/class/hwmon");
         if (!d) break;
@@ -908,14 +923,35 @@ static void update_profile(void) {
     g_prof.present = false;
 }
 
+static bool prof_word_in_list(const char *hay, const char *word) {
+    size_t wlen = strlen(word);
+    const char *p = hay;
+    while ((p = strstr(p, word)) != NULL) {
+        bool l_ok = (p == hay || isspace((unsigned char)p[-1]));
+        bool r_ok = (p[wlen] == '\0' || isspace((unsigned char)p[wlen]));
+        if (l_ok && r_ok) return true;
+        p += wlen;
+    }
+    return false;
+}
+
 static void apply_profile_values(const char *acpi, const char *epp, bool save) {
     bool wrote = false;
     const char *pp = "/sys/firmware/acpi/platform_profile";
+    const char *acpi_write = acpi;
+    if (!strcmp(acpi, "quiet") || !strcmp(acpi, "low-power")) {
+        char choices[128];
+        if (read_small_file("/sys/firmware/acpi/platform_profile_choices", choices, sizeof(choices))) {
+            if (prof_word_in_list(choices, acpi)) acpi_write = acpi;
+            else if (prof_word_in_list(choices, "quiet")) acpi_write = "quiet";
+            else if (prof_word_in_list(choices, "low-power")) acpi_write = "low-power";
+        }
+    }
     FILE *f = fopen(pp, "w");
     if (f) {
-        if (fprintf(f, "%s\n", acpi) > 0) wrote = true;
+        if (fprintf(f, "%s\n", acpi_write) > 0) wrote = true;
         fclose(f);
-    } else {
+    } else if (errno != ENOENT) {
         fprintf(stderr, "fioren-bar: cannot write %s: %s\n", pp, strerror(errno));
     }
     DIR *d = opendir("/sys/devices/system/cpu");
@@ -934,7 +970,7 @@ static void apply_profile_values(const char *acpi, const char *epp, bool save) {
         }
         closedir(d);
     }
-    /* Default CPU boost policy (both battery and AC): off in quiet, on in balanced/performance. */
+    /* Default CPU boost policy (both battery and AC): off in quiet/low-power, on in balanced/performance. */
     {
         bool boost_on = (strcmp(acpi, "quiet") != 0 &&
                          strcmp(acpi, "low-power") != 0 &&
@@ -943,6 +979,12 @@ static void apply_profile_values(const char *acpi, const char *epp, bool save) {
         if (bf) {
             if (fprintf(bf, "%d\n", boost_on ? 1 : 0) > 0) wrote = true;
             fclose(bf);
+        } else {
+            FILE *itf = fopen("/sys/devices/system/cpu/intel_pstate/no_turbo", "w");
+            if (itf) {
+                if (fprintf(itf, "%d\n", boost_on ? 0 : 1) > 0) wrote = true;
+                fclose(itf);
+            }
         }
     }
     if (save && wrote)
@@ -982,48 +1024,90 @@ static void read_weather_cache(void) {
         snprintf(g_weather, sizeof(g_weather), "%s", buf);
 }
 
+static const char *weather_wmo_icon(int c, bool day) {
+    if (c == 0 || c == 1) return day ? "\U000f0599" : "\U000f0594";
+    if (c == 2 || c == 3 || c == 45 || c == 48) return day ? "\ue303" : "\ue346";
+    if ((c >= 51 && c <= 57) || (c >= 61 && c <= 67) || (c >= 80 && c <= 82))
+        return day ? "\ue306" : "\ue331";
+    if (c == 71 || c == 73 || c == 75 || c == 77 || c == 85 || c == 86)
+        return day ? "\ue30a" : "\ue327";
+    if (c == 95 || c == 96 || c == 99) return "\U000f0593";
+    return "\ue302";
+}
+
 static void maybe_refresh_weather(void) {
     if (!g_cfg.weather_enabled || g_net.type == 0) return;
     double now = anim_now_sec();
     if (now < g_weather_next) return;
     g_weather_next = now + (double)g_cfg.weather_interval_sec;
-    char wp[256], lat_s[32], lon_s[32];
+    char wp[256];
     weather_cache_path(wp, sizeof(wp));
-    snprintf(lat_s, sizeof(lat_s), "%.4f", g_cfg.weather_lat);
-    snprintf(lon_s, sizeof(lon_s), "%.4f", g_cfg.weather_lon);
-    /* Preserves documented config.conf fallback coordinates when ipwho.is is unreachable,
-     * while writing the cache atomically into the user's private runtime directory. */
-    static const char weather_py[] =
-        "import json,os,sys,urllib.request\n"
-        "dst,fb_lat,fb_lon=sys.argv[1],float(sys.argv[2]),float(sys.argv[3])\n"
-        "def get(u):\n"
-        "  with urllib.request.urlopen(u,timeout=4) as r: return json.loads(r.read(65536).decode())\n"
-        "try:\n"
-        "  loc=get('https://ipwho.is/')\n"
-        "  lat,lon=loc.get('latitude'),loc.get('longitude')\n"
-        "except Exception:\n"
-        "  lat,lon=fb_lat,fb_lon\n"
-        "if lat is None or lon is None: lat,lon=fb_lat,fb_lon\n"
-        "cur=get(f'https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code,is_day')['current']\n"
-        "t=round(cur['temperature_2m'])\n"
-        "c=int(cur['weather_code'])\n"
-        "day=int(cur.get('is_day',1))==1\n"
-        "if c in (0,1): ico='\\U000f0599' if day else '\\U000f0594'\n"
-        "elif c in (2,3,45,48): ico='\\ue303' if day else '\\ue346'\n"
-        "elif c in (51,53,55,56,57,61,63,65,66,67,80,81,82): ico='\\ue306' if day else '\\ue331'\n"
-        "elif c in (71,73,75,77,85,86): ico='\\ue30a' if day else '\\ue327'\n"
-        "elif c in (95,96,99): ico='\\U000f0593'\n"
-        "else: ico='\\ue302'\n"
-        "tmp=f'{dst}.tmp.{os.getpid()}'\n"
-        "fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
-        "try:\n"
-        "  with os.fdopen(fd,'w',encoding='utf-8') as f: f.write(f'{ico} {t}\\u00b0\\n')\n"
-        "  os.replace(tmp,dst)\n"
-        "except Exception:\n"
-        "  try: os.unlink(tmp)\n"
-        "  except OSError: pass\n";
-    char *const argv[] = { "python3", "-c", (char *)weather_py, wp, lat_s, lon_s, NULL };
-    spawn_argv_detached(argv);
+    double fb_lat = g_cfg.weather_lat;
+    double fb_lon = g_cfg.weather_lon;
+
+    /* Pure-C11 OpenSSL fetch in detached double-forked child (zero python3 spawn,
+     * zero parent blocking, zero resident OpenSSL heap in fioren-bar). */
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        pid_t gp = fork();
+        if (gp == 0) {
+            (void)setsid();
+            signal(SIGPIPE, SIG_IGN);
+            signal(SIGCHLD, SIG_DFL);
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, 0); dup2(dn, 1); dup2(dn, 2);
+                if (dn > 2) close(dn);
+            }
+            fioren_http_close_extra_fds();
+
+            double lat = fb_lat, lon = fb_lon;
+            bool have_coords = (fabs(fb_lat) > 0.0001 || fabs(fb_lon) > 0.0001);
+            FiorenHttpBuf loc;
+            if (fioren_http_get("https://ipwho.is/", "fioren-bar", 65536, 4000, &loc)) {
+                double glat = 0.0, glon = 0.0;
+                if (fioren_json_obj_number((const char *)loc.data, loc.len, "latitude", &glat) &&
+                    fioren_json_obj_number((const char *)loc.data, loc.len, "longitude", &glon) &&
+                    glat >= -90.0 && glat <= 90.0 && glon >= -180.0 && glon <= 180.0 &&
+                    (fabs(glat) > 0.0001 || fabs(glon) > 0.0001)) {
+                    lat = glat;
+                    lon = glon;
+                    have_coords = true;
+                }
+                fioren_http_buf_free(&loc);
+            }
+            if (!have_coords)
+                _exit(0);
+
+            char url[320];
+            snprintf(url, sizeof(url),
+                     "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+                     "&current=temperature_2m,weather_code,is_day",
+                     lat, lon);
+            FiorenHttpBuf wbuf;
+            if (fioren_http_get(url, "fioren-bar", 65536, 4000, &wbuf)) {
+                const char *cur_obj = NULL;
+                size_t cur_len = 0;
+                double temp = 0.0, wcode = 0.0, is_day = 1.0;
+                if (fioren_json_obj_member((const char *)wbuf.data, wbuf.len, "current", &cur_obj, &cur_len) &&
+                    fioren_json_obj_number(cur_obj, cur_len, "temperature_2m", &temp) &&
+                    fioren_json_obj_number(cur_obj, cur_len, "weather_code", &wcode)) {
+                    (void)fioren_json_obj_number(cur_obj, cur_len, "is_day", &is_day);
+                    const char *ico = weather_wmo_icon((int)lround(wcode), ((int)lround(is_day)) == 1);
+                    char out[64];
+                    int n = snprintf(out, sizeof(out), "%s %ld\xc2\xb0\n", ico, lround(temp));
+                    if (n > 0 && (size_t)n < sizeof(out))
+                        (void)fioren_http_write_atomic_file(wp, out, (size_t)n);
+                }
+                fioren_http_buf_free(&wbuf);
+            }
+            _exit(0);
+        }
+        _exit(0);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 }
 
 static const char *backlight_icon(int pct) {
@@ -2606,35 +2690,17 @@ static void media_art_ensure(void) {
         pid_t pid = fork();
         if (pid == 0) {
             prctl(PR_SET_PDEATHSIG, SIGTERM);
-            signal(SIGPIPE, SIG_DFL);
+            signal(SIGPIPE, SIG_IGN);
             signal(SIGCHLD, SIG_DFL);
             int dn = open("/dev/null", O_RDWR);
             if (dn >= 0) {
                 dup2(dn, 0); dup2(dn, 1); dup2(dn, 2);
                 if (dn > 2) close(dn);
             }
-            static const char fetch_py[] =
-                "import os,sys,urllib.request\n"
-                "url,dst=sys.argv[1],sys.argv[2]\n"
-                "tmp=f'{dst}.tmp.{os.getpid()}'\n"
-                "req=urllib.request.Request(url,headers={'User-Agent':'fioren-bar'})\n"
-                "with urllib.request.urlopen(req,timeout=5) as r:\n"
-                "  data=r.read(8*1024*1024+1)\n"
-                "if not data or len(data)>8*1024*1024: sys.exit(1)\n"
-                "fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
-                "try:\n"
-                "  with os.fdopen(fd,'wb') as f: f.write(data)\n"
-                "  os.replace(tmp,dst)\n"
-                "except Exception:\n"
-                "  try: os.unlink(tmp)\n"
-                "  except OSError: pass\n"
-                "  sys.exit(1)\n";
-            char *const argv[] = {
-                "python3", "-c", (char *)fetch_py,
-                g_media_art_fetch_url, art_tmp, NULL
-            };
-            execvp("python3", argv);
-            _exit(1);
+            fioren_http_close_extra_fds();
+            bool ok = fioren_http_download_atomic(
+                g_media_art_fetch_url, art_tmp, "fioren-bar", 8 * 1024 * 1024, 5000);
+            _exit(ok ? 0 : 1);
         }
         if (pid > 0) {
             g_media_art_pid = pid;

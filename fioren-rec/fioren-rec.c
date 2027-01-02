@@ -1240,33 +1240,89 @@ static bool find_gsr_kms_ready(char *out, size_t cap) {
     return false;
 }
 
-static bool find_vaapi_dri_dir(char *out, size_t cap) {
-    const char *env = getenv("LIBVA_DRIVERS_PATH");
+static bool check_vaapi_so_in_dir(const char *dir, const char *drv) {
+    char cand[560];
+    snprintf(cand, sizeof(cand), "%s/%s_drv_video.so", dir, drv);
+    return access(cand, R_OK) == 0;
+}
+
+static void detect_preferred_vaapi_drivers(const char *cands[4], int *ncands) {
+    *ncands = 0;
+    const char *env = getenv("LIBVA_DRIVER_NAME");
     if (env && env[0]) {
-        char cand[512];
-        snprintf(cand, sizeof(cand), "%s/radeonsi_drv_video.so", env);
-        if (access(cand, R_OK) == 0) { snprintf(out, cap, "%s", env); return true; }
-    }
-    const char *home = getenv("HOME");
-    if (home && home[0]) {
-        char dir[512], cand[560];
-        snprintf(dir, sizeof(dir), "%s/.nix-profile/lib/dri", home);
-        snprintf(cand, sizeof(cand), "%s/radeonsi_drv_video.so", dir);
-        if (access(cand, R_OK) == 0) { snprintf(out, cap, "%s", dir); return true; }
-    }
-    if (access("/usr/lib/dri/radeonsi_drv_video.so", R_OK) == 0) {
-        snprintf(out, cap, "/usr/lib/dri");
-        return true;
+        cands[(*ncands)++] = env;
+        return;
     }
     glob_t g = {0};
-    bool ok = false;
-    if (glob("/nix/store/*mesa*/lib/dri/radeonsi_drv_video.so", 0, NULL, &g) == 0 && g.gl_pathc > 0) {
-        snprintf(out, cap, "%s", g.gl_pathv[0]);
-        char *sl = strrchr(out, '/');
-        if (sl) { *sl = '\0'; ok = true; }
+    if (glob("/sys/class/drm/card*/device/vendor", 0, NULL, &g) == 0) {
+        for (size_t i = 0; i < g.gl_pathc && *ncands < 3; i++) {
+            FILE *f = fopen(g.gl_pathv[i], "r");
+            if (!f) continue;
+            char v[32] = "";
+            if (fgets(v, sizeof(v), f)) {
+                if (strncasecmp(v, "0x1002", 6) == 0) {
+                    cands[(*ncands)++] = "radeonsi";
+                } else if (strncasecmp(v, "0x8086", 6) == 0) {
+                    cands[(*ncands)++] = "iHD";
+                    if (*ncands < 4) cands[(*ncands)++] = "i965";
+                }
+            }
+            fclose(f);
+        }
     }
     globfree(&g);
-    return ok;
+    if (*ncands == 0) {
+        cands[(*ncands)++] = "radeonsi";
+        cands[(*ncands)++] = "iHD";
+        cands[(*ncands)++] = "i965";
+    }
+}
+
+static bool find_vaapi_dri_dir(char *out, size_t cap, char *drv_out, size_t drv_cap) {
+    const char *drvs[4];
+    int ndrvs = 0;
+    detect_preferred_vaapi_drivers(drvs, &ndrvs);
+
+    const char *env = getenv("LIBVA_DRIVERS_PATH");
+    const char *home = getenv("HOME");
+    char nix_dri[512] = "";
+    if (home && home[0])
+        snprintf(nix_dri, sizeof(nix_dri), "%s/.nix-profile/lib/dri", home);
+
+    for (int d = 0; d < ndrvs; d++) {
+        const char *drv = drvs[d];
+        if (env && env[0] && check_vaapi_so_in_dir(env, drv)) {
+            snprintf(out, cap, "%s", env);
+            snprintf(drv_out, drv_cap, "%s", drv);
+            return true;
+        }
+        if (nix_dri[0] && check_vaapi_so_in_dir(nix_dri, drv)) {
+            snprintf(out, cap, "%s", nix_dri);
+            snprintf(drv_out, drv_cap, "%s", drv);
+            return true;
+        }
+        if (check_vaapi_so_in_dir("/usr/lib/dri", drv)) {
+            snprintf(out, cap, "/usr/lib/dri");
+            snprintf(drv_out, drv_cap, "%s", drv);
+            return true;
+        }
+        char pat[256];
+        snprintf(pat, sizeof(pat), "/nix/store/*/lib/dri/%s_drv_video.so", drv);
+        glob_t g = {0};
+        bool ok = false;
+        if (glob(pat, 0, NULL, &g) == 0 && g.gl_pathc > 0) {
+            snprintf(out, cap, "%s", g.gl_pathv[0]);
+            char *sl = strrchr(out, '/');
+            if (sl) {
+                *sl = '\0';
+                snprintf(drv_out, drv_cap, "%s", drv);
+                ok = true;
+            }
+        }
+        globfree(&g);
+        if (ok) return true;
+    }
+    return false;
 }
 
 /* Shared zero-polling wait/teardown helper for external recorder backends (GSR & VA-API). */
@@ -1342,10 +1398,10 @@ static int wait_and_finish_child(pid_t child, const char *out_path, int target_f
 /* Preferred KMS/DRM direct-scanout path via gpu-screen-recorder; returns -1 to fall back to wf-recorder/SHM. */
 static int run_record_gsr(const char *out_path, int fps, bool want_audio, bool send_notifs) {
     if (access("/dev/dri/card1", F_OK) != 0 && access("/dev/dri/card0", F_OK) != 0) return -1;
-    char gsr_bin[512], kms_bin[512], dri_dir[512];
+    char gsr_bin[512], kms_bin[512], dri_dir[512], va_drv[64] = "";
     if (!find_bin("gpu-screen-recorder", gsr_bin, sizeof(gsr_bin))) return -1;
     if (!find_gsr_kms_ready(kms_bin, sizeof(kms_bin))) return -1;
-    bool have_dri = find_vaapi_dri_dir(dri_dir, sizeof(dri_dir));
+    bool have_dri = find_vaapi_dri_dir(dri_dir, sizeof(dri_dir), va_drv, sizeof(va_drv));
 
     int target_fps = fps > 0 ? fps : 60;
     char fps_s[16];
@@ -1388,7 +1444,7 @@ static int run_record_gsr(const char *out_path, int fps, bool want_audio, bool s
         if (have_dri) {
             setenv("LIBVA_DRIVERS_PATH", dri_dir, 1);
             setenv("LIBGL_DRIVERS_PATH", dri_dir, 1);
-            setenv("LIBVA_DRIVER_NAME", "radeonsi", 1);
+            if (va_drv[0]) setenv("LIBVA_DRIVER_NAME", va_drv, 1);
         }
         if (home && home[0]) {
             char egl_dir[512], gbm_dir[512];
@@ -1443,12 +1499,12 @@ static int run_record_gsr(const char *out_path, int fps, bool want_audio, bool s
     return wait_and_finish_child(child, out_path, target_fps, "GPU Screen Recorder", start_wall_ms, t_wall_start, send_notifs);
 }
 
-/* Preferred zero-copy DMA-BUF + Vega VCN VA-API path via wf-recorder; returns -1 to fall back to SHM. */
+/* Preferred zero-copy DMA-BUF + hardware VA-API path via wf-recorder; returns -1 to fall back to SHM. */
 static int run_record_vaapi(const char *out_path, int fps, int crf, bool want_audio, bool send_notifs) {
     if (access("/dev/dri/renderD128", R_OK | W_OK) != 0) return -1;
-    char wf_bin[512], dri_dir[512];
+    char wf_bin[512], dri_dir[512], va_drv[64] = "";
     if (!find_wf_recorder(wf_bin, sizeof(wf_bin))) return -1;
-    if (!find_vaapi_dri_dir(dri_dir, sizeof(dri_dir))) return -1;
+    if (!find_vaapi_dri_dir(dri_dir, sizeof(dri_dir), va_drv, sizeof(va_drv))) return -1;
 
     int target_fps = fps > 0 ? fps : 60;
     int qp = (crf >= 10 && crf <= 35) ? (crf + 2) : 20;
@@ -1475,7 +1531,7 @@ static int run_record_vaapi(const char *out_path, int fps, int crf, bool want_au
             if (dn > 2) close(dn);
         }
         setenv("LIBVA_DRIVERS_PATH", dri_dir, 1);
-        setenv("LIBVA_DRIVER_NAME", "radeonsi", 1);
+        if (va_drv[0]) setenv("LIBVA_DRIVER_NAME", va_drv, 1);
 
         const char *argv[24];
         int i = 0;

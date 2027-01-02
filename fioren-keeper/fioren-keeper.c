@@ -114,6 +114,7 @@ typedef struct {
     int  nvme_c;
     int  bat_c;
     int  max_c;
+    bool has_gpu;
     bool has_nvme;
     bool has_bat;
 } Temps;
@@ -379,7 +380,7 @@ static void config_defaults(Config *c) {
     snprintf(c->ntp_servers, sizeof(c->ntp_servers),
              "time.cloudflare.com pool.ntp.org time.google.com");
     snprintf(c->watchdog_services, sizeof(c->watchdog_services),
-             "earlyoom fioren-numpad wpa_supplicant dhcpcd sysklogd");
+             "earlyoom wpa_supplicant dhcpcd sysklogd");
     c->watchdog_sec     = 60;
     c->sentinel_sec     = 300;
 }
@@ -503,6 +504,7 @@ static int get_target_users(TargetUser out[MAX_USERS]) {
 
 static void read_temps(Temps *t) {
     memset(t, 0, sizeof(*t));
+    int cpu_fallback = 0;
     DIR *d = opendir("/sys/class/hwmon");
     if (d) {
         struct dirent *de;
@@ -513,10 +515,14 @@ static void read_temps(Temps *t) {
             if (!read_small_file(p, name, sizeof(name))) continue;
 
             int kind = 0;
-            if (!strcmp(name, "k10temp") || !strcmp(name, "coretemp") || !strcmp(name, "zenpower")) kind = 1;
-            else if (!strcmp(name, "amdgpu")) kind = 2;
+            if (!strcmp(name, "k10temp") || !strcmp(name, "coretemp") ||
+                !strcmp(name, "zenpower") || !strcmp(name, "cpu_thermal")) kind = 1;
+            else if (!strcmp(name, "thinkpad") || !strcmp(name, "dell_smm")) kind = 5;
+            else if (!strcmp(name, "amdgpu") || !strcmp(name, "i915") ||
+                     !strcmp(name, "xe") || !strcmp(name, "nouveau") || !strcmp(name, "radeon")) kind = 2;
             else if (!strcmp(name, "nvme")) kind = 3;
-            else if (!strncmp(name, "BAT", 3) || !strcmp(name, "acpitz")) kind = 4;
+            else if (!strncmp(name, "BAT", 3) || !strncmp(name, "CMB", 3) ||
+                     !strcmp(name, "acpitz") || strstr(name, "battery") != NULL) kind = 4;
             else continue;
 
             char hdir[256];
@@ -534,7 +540,8 @@ static void read_temps(Temps *t) {
                 if (!read_long_file(tp, &mv) || mv <= 0 || mv > 200000) continue;
                 int c = (int)(mv / 1000);
                 if (kind == 1 && c > t->cpu_c) t->cpu_c = c;
-                else if (kind == 2 && c > t->gpu_c) t->gpu_c = c;
+                else if (kind == 5 && c > cpu_fallback) cpu_fallback = c;
+                else if (kind == 2) { t->has_gpu = true; if (c > t->gpu_c) t->gpu_c = c; }
                 else if (kind == 3) { t->has_nvme = true; if (c > t->nvme_c) t->nvme_c = c; }
                 else if (kind == 4) { t->has_bat = true; if (c > t->bat_c) t->bat_c = c; }
             }
@@ -542,6 +549,8 @@ static void read_temps(Temps *t) {
         }
         closedir(d);
     }
+    if (t->cpu_c == 0 && cpu_fallback > 0)
+        t->cpu_c = cpu_fallback;
     if (t->cpu_c == 0) {
         long mv = 0;
         if (read_long_file("/sys/class/thermal/thermal_zone0/temp", &mv) && mv > 0 && mv < 200000)
@@ -644,6 +653,24 @@ static bool has_external_display(void) {
     return ext;
 }
 
+static bool is_system_battery_ps(const char *name) {
+    if (!name || name[0] == '.' || !strncmp(name, "hid-", 4)) return false;
+    char p[256], buf[64];
+    snprintf(p, sizeof(p), "/sys/class/power_supply/%.63s/type", name);
+    if (!read_small_file(p, buf, sizeof(buf)) || strcmp(buf, "Battery") != 0) return false;
+    snprintf(p, sizeof(p), "/sys/class/power_supply/%.63s/scope", name);
+    if (read_small_file(p, buf, sizeof(buf)) && !strcmp(buf, "Device")) return false;
+    return true;
+}
+
+static bool is_mains_ps(const char *name) {
+    if (!name || name[0] == '.') return false;
+    char p[256], buf[64];
+    snprintf(p, sizeof(p), "/sys/class/power_supply/%.63s/type", name);
+    if (!read_small_file(p, buf, sizeof(buf))) return false;
+    return !strcmp(buf, "Mains") || !strncmp(buf, "USB", 3);
+}
+
 static bool is_on_battery(void) {
     DIR *d = opendir("/sys/class/power_supply");
     if (!d) return false;
@@ -653,11 +680,11 @@ static bool is_on_battery(void) {
     while ((de = readdir(d))) {
         if (de->d_name[0] == '.') continue;
         char p[256], buf[64];
-        if (!strncmp(de->d_name, "AC", 2) || !strncmp(de->d_name, "ADP", 3)) {
+        if (is_mains_ps(de->d_name)) {
             snprintf(p, sizeof(p), "/sys/class/power_supply/%.63s/online", de->d_name);
             if (read_small_file(p, buf, sizeof(buf)) && buf[0] == '1')
                 ac_online = true;
-        } else if (!strncmp(de->d_name, "BAT", 3)) {
+        } else if (is_system_battery_ps(de->d_name)) {
             snprintf(p, sizeof(p), "/sys/class/power_supply/%.63s/status", de->d_name);
             if (read_small_file(p, buf, sizeof(buf)) && !strcmp(buf, "Discharging"))
                 bat_discharging = true;
@@ -673,7 +700,7 @@ static bool on_ac_or_enough_bat(void) {
     bool ok = true;
     struct dirent *de;
     while ((de = readdir(d))) {
-        if (strncmp(de->d_name, "BAT", 3) != 0) continue;
+        if (!is_system_battery_ps(de->d_name)) continue;
         char p[256], st[64];
         long cap = 100;
         snprintf(p, sizeof(p), "/sys/class/power_supply/%.63s/status", de->d_name);
@@ -1069,6 +1096,49 @@ static void notify_user_async(const char *title, const char *body) {
 /* Thermal guard (coordinated via shared flock with fioren-suspend)          */
 /* ------------------------------------------------------------------------- */
 
+static bool word_in_list(const char *hay, const char *word) {
+    size_t wlen = strlen(word);
+    const char *p = hay;
+    while ((p = strstr(p, word)) != NULL) {
+        bool left_ok = (p == hay || isspace((unsigned char)p[-1]));
+        bool right_ok = (p[wlen] == '\0' || isspace((unsigned char)p[wlen]));
+        if (left_ok && right_ok) return true;
+        p += wlen;
+    }
+    return false;
+}
+
+static void write_platform_profile_compat(const char *want) {
+    const char *chosen = want;
+    if (!strcmp(want, "quiet") || !strcmp(want, "low-power")) {
+        char choices[128];
+        if (read_small_file("/sys/firmware/acpi/platform_profile_choices", choices, sizeof(choices))) {
+            if (word_in_list(choices, want)) chosen = want;
+            else if (word_in_list(choices, "quiet")) chosen = "quiet";
+            else if (word_in_list(choices, "low-power")) chosen = "low-power";
+        }
+    }
+    (void)write_sysfs_str("/sys/firmware/acpi/platform_profile", chosen);
+}
+
+static bool read_cpu_boost_state(char *out, size_t cap) {
+    if (read_small_file("/sys/devices/system/cpu/cpufreq/boost", out, cap))
+        return true;
+    char nt[16];
+    if (read_small_file("/sys/devices/system/cpu/intel_pstate/no_turbo", nt, sizeof(nt))) {
+        snprintf(out, cap, "%s", nt[0] == '0' ? "1" : "0");
+        return true;
+    }
+    return false;
+}
+
+static void write_cpu_boost_state(const char *boost) {
+    if (write_sysfs_str("/sys/devices/system/cpu/cpufreq/boost", boost))
+        return;
+    (void)write_sysfs_str("/sys/devices/system/cpu/intel_pstate/no_turbo",
+                          boost[0] == '1' ? "0" : "1");
+}
+
 static void set_all_cpu_epp(const char *epp) {
     DIR *d = opendir("/sys/devices/system/cpu");
     if (!d) return;
@@ -1083,9 +1153,9 @@ static void set_all_cpu_epp(const char *epp) {
 }
 
 static void enforce_cooling_locked(void) {
-    (void)write_sysfs_str("/sys/firmware/acpi/platform_profile", "quiet");
+    write_platform_profile_compat("quiet");
     set_all_cpu_epp("power");
-    (void)write_sysfs_str("/sys/devices/system/cpu/cpufreq/boost", "0");
+    write_cpu_boost_state("0");
 }
 
 static void apply_cooling(void) {
@@ -1093,7 +1163,7 @@ static void apply_cooling(void) {
     char acpi[64] = "", epp[64] = "", boost[16] = "";
     (void)read_small_file("/sys/firmware/acpi/platform_profile", acpi, sizeof(acpi));
     (void)read_small_file("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", epp, sizeof(epp));
-    (void)read_small_file("/sys/devices/system/cpu/cpufreq/boost", boost, sizeof(boost));
+    (void)read_cpu_boost_state(boost, sizeof(boost));
 
     char buf[256];
     snprintf(buf, sizeof(buf), "SAVED_ACPI=%s\nSAVED_EPP=%s\nSAVED_BOOST=%s\n", acpi, epp, boost);
@@ -1118,9 +1188,9 @@ static void restore_cooling(void) {
         else if (!strncmp(line, "SAVED_BOOST=", 12)) snprintf(boost, sizeof(boost), "%.15s", line + 12);
     }
     fclose(f);
-    if (acpi[0]) (void)write_sysfs_str("/sys/firmware/acpi/platform_profile", acpi);
+    if (acpi[0]) write_platform_profile_compat(acpi);
     if (epp[0]) set_all_cpu_epp(epp);
-    if (boost[0]) (void)write_sysfs_str("/sys/devices/system/cpu/cpufreq/boost", boost);
+    if (boost[0]) write_cpu_boost_state(boost);
     unlink(THERMAL_STATE);
     release_flock(lfd);
 }
@@ -1965,10 +2035,19 @@ static void init_watchdog(WatchdogEntry wd[MAX_WATCHDOG], int *nwd) {
     *nwd = 0;
     char copy[256];
     snprintf(copy, sizeof(copy), "%s", g_cfg.watchdog_services);
+    bool has_numpad = false;
     char *save = NULL;
     for (char *tok = strtok_r(copy, " \t,", &save); tok && *nwd < MAX_WATCHDOG; tok = strtok_r(NULL, " \t,", &save)) {
         if (!strcmp(tok, "fioren-keeper")) continue;
+        if (!strcmp(tok, "fioren-numpad")) has_numpad = true;
         snprintf(wd[*nwd].name, sizeof(wd[*nwd].name), "%.47s", tok);
+        wd[*nwd].fails = 0;
+        wd[*nwd].next_retry_mono = 0.0;
+        (*nwd)++;
+    }
+    /* Auto-watch optional fioren-numpad whenever enabled in OpenRC runlevels. */
+    if (!has_numpad && *nwd < MAX_WATCHDOG && service_enabled_in_runlevel("fioren-numpad")) {
+        snprintf(wd[*nwd].name, sizeof(wd[*nwd].name), "fioren-numpad");
         wd[*nwd].fails = 0;
         wd[*nwd].next_retry_mono = 0.0;
         (*nwd)++;
@@ -2141,7 +2220,7 @@ static int cmd_status(bool check_only) {
     char gov[48] = "?", epp[48] = "?", boost[16] = "?", prof[48] = "?";
     (void)read_small_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", gov, sizeof(gov));
     (void)read_small_file("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", epp, sizeof(epp));
-    (void)read_small_file("/sys/devices/system/cpu/cpufreq/boost", boost, sizeof(boost));
+    (void)read_cpu_boost_state(boost, sizeof(boost));
     (void)read_small_file("/sys/firmware/acpi/platform_profile", prof, sizeof(prof));
 
     const char *guard = (access(THERMAL_STATE, F_OK) == 0) ? "ACTIVE (cooling)" : "standby";
@@ -2153,7 +2232,9 @@ static int cmd_status(bool check_only) {
             kp_pid = (pid_t)pf_pid;
     }
     bool eo_ok = service_process_alive("earlyoom");
+    bool np_en = service_enabled_in_runlevel("fioren-numpad");
     bool np_ok = service_process_alive("fioren-numpad");
+    bool wp_en = service_enabled_in_runlevel("wpa_supplicant");
     bool wp_ok = service_process_alive("wpa_supplicant");
     bool dh_ok = service_process_alive("dhcpcd");
     bool sy_ok = service_process_alive("sysklogd");
@@ -2223,12 +2304,14 @@ static int cmd_status(bool check_only) {
 
     printf("fioren-keeper : %s", kp_pid > 1 ? "running" : "stopped");
     if (kp_pid > 1) printf(" (pid %d)", (int)kp_pid);
-    printf(" | earlyoom=%s numpad=%s wpa=%s dhcp=%s syslog=%s\n",
-           eo_ok ? "ok" : "DOWN", np_ok ? "ok" : "DOWN",
-           wp_ok ? "ok" : "DOWN", dh_ok ? "ok" : "DOWN", sy_ok ? "ok" : "DOWN");
+    printf(" | earlyoom=%s", eo_ok ? "ok" : "DOWN");
+    if (np_en || np_ok) printf(" numpad=%s", np_ok ? "ok" : "DOWN");
+    if (wp_en || wp_ok) printf(" wpa=%s", wp_ok ? "ok" : "DOWN");
+    printf(" dhcp=%s syslog=%s\n", dh_ok ? "ok" : "DOWN", sy_ok ? "ok" : "DOWN");
     printf("uptime        : total=%s (active=%s, slept=%s, resumes=%ld)\n",
            up_boot, up_act, up_slp, susp_cnt);
-    printf("thermal       : CPU=%dC GPU=%dC", t.cpu_c, t.gpu_c);
+    printf("thermal       : CPU=%dC", t.cpu_c);
+    if (t.has_gpu) printf(" GPU=%dC", t.gpu_c);
     if (t.has_nvme) printf(" NVMe=%dC", t.nvme_c);
     if (t.has_bat) printf(" BAT=%dC", t.bat_c);
     printf(" | profile=%s gov=%s epp=%s boost=%s | guard=%s\n", prof, gov, epp, boost, guard);

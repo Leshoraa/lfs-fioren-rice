@@ -139,6 +139,7 @@
           pkgs.glib
           pkgs.alsa-lib
           pkgs.libxkbcommon
+          pkgs.openssl
         ];
 
         buildPhase = ''

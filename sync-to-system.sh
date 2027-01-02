@@ -5,7 +5,7 @@
 # the running Wayland compositor (`progressive`).
 #
 # Usage:
-#   doas /home/fioren/fioren-lfs/Projects/lfs-fioren-rice/sync-to-system.sh
+#   doas ./sync-to-system.sh
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -25,9 +25,11 @@ echo "=== [1/6] Ensuring all native C components are freshly built ==="
 for d in fioren-keeper fioren-battop fioren-hwctl fioren-wifictl fioren-lock fioren-bar fioren-portal fioren-rec fioren-view; do
     if [ "$d" = "fioren-battop" ] && [ ! -x "$REPO/$d/battop" ]; then
         make -C "$REPO/$d" -j"$(nproc)"
-    elif [ "$d" = "fioren-hwctl" ] && [ ! -x "$REPO/$d/fioren-hwctl" ]; then
+    elif [ "$d" = "fioren-hwctl" ] && { [ ! -x "$REPO/$d/fioren-hwctl" ] || [ ! -x "$REPO/$d/fioren-suspend" ] || [ ! -x "$REPO/$d/fioren-xdg-open" ]; }; then
         make -C "$REPO/$d" -j"$(nproc)"
-    elif [ "$d" != "fioren-hwctl" ] && [ "$d" != "fioren-battop" ] && [ ! -x "$REPO/$d/$d" ]; then
+    elif [ "$d" = "fioren-wifictl" ] && { [ ! -x "$REPO/$d/fioren-wifictl" ] || [ ! -x "$REPO/$d/wifi-tui" ]; }; then
+        make -C "$REPO/$d" -j"$(nproc)"
+    elif [ "$d" != "fioren-hwctl" ] && [ "$d" != "fioren-wifictl" ] && [ "$d" != "fioren-battop" ] && [ ! -x "$REPO/$d/$d" ]; then
         make -C "$REPO/$d" -j"$(nproc)"
     fi
 done
@@ -56,7 +58,10 @@ install_atomic 755 "$REPO/fioren-hwctl/fioren-hwctl"       /usr/local/bin/fioren
 install_atomic 755 "$REPO/fioren-hwctl/fioren-brightness"  /usr/local/bin/brightness
 install_atomic 755 "$REPO/fioren-hwctl/fioren-volume"      /usr/local/bin/volume
 install_atomic 755 "$REPO/fioren-hwctl/fioren-numpad"      /usr/local/sbin/fioren-numpad
+install_atomic 755 "$REPO/fioren-hwctl/fioren-suspend"     /usr/local/sbin/fioren-suspend
+install_atomic 755 "$REPO/fioren-hwctl/fioren-xdg-open"    /usr/local/bin/xdg-open
 install_atomic 755 "$REPO/fioren-wifictl/fioren-wifictl"   /usr/local/sbin/fioren-wifictl
+install_atomic 755 "$REPO/fioren-wifictl/wifi-tui"         /usr/local/sbin/wifi-tui
 install_atomic 755 "$REPO/fioren-lock/fioren-lock"         /usr/local/bin/fioren-lock
 
 # setuid-root auth helper
@@ -66,18 +71,15 @@ chown root:root /usr/local/libexec/fioren-lock-auth
 chmod 4755 /usr/local/libexec/fioren-lock-auth
 
 # Scripts
-install -m 755 "$REPO/bin/fioren-suspend"    /usr/local/sbin/fioren-suspend
-install -m 755 "$REPO/bin/wifi-tui"          /usr/local/sbin/wifi-tui
-install -m 755 "$REPO/bin/xdg-open"          /usr/local/bin/xdg-open
 install -m 755 "$REPO/bin/start-progressive" /usr/local/bin/start-progressive
 
 # Mirror sources into /usr/src
 install -d -m 755 /usr/src/{fioren-bar,fioren-view,fioren-rec,fioren-hwctl,fioren-wifictl,fioren-lock,fioren-portal,fioren-keeper,fioren-battop,fioren-falkon-autohide}
-cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,wifi.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} /usr/src/fioren-bar/
+cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,wifi.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,fioren_http.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} /usr/src/fioren-bar/
 cp -a "$REPO/fioren-view"/{fioren-view.c,view_render.h,Makefile} /usr/src/fioren-view/
 cp -a "$REPO/fioren-rec"/{fioren-rec.c,Makefile,wlr-screencopy-unstable-v1.xml} /usr/src/fioren-rec/
-cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,fioren-volume.c,fioren-brightness.c,Makefile} /usr/src/fioren-hwctl/
-cp -a "$REPO/fioren-wifictl"/{fioren-wifictl.c,Makefile} /usr/src/fioren-wifictl/
+cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,fioren-volume.c,fioren-brightness.c,fioren-suspend.c,fioren-xdg-open.c,Makefile} /usr/src/fioren-hwctl/
+cp -a "$REPO/fioren-wifictl"/{fioren-wifictl.c,wifi-tui.c,Makefile} /usr/src/fioren-wifictl/
 cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile,wlr-output-power-management-unstable-v1.xml} /usr/src/fioren-lock/
 cp -a "$REPO/fioren-portal"/{fioren-portal.c,Makefile,org.freedesktop.portal.Desktop.service} /usr/src/fioren-portal/
 cp -a "$REPO/fioren-keeper"/{fioren-keeper.c,Makefile} /usr/src/fioren-keeper/
@@ -91,6 +93,10 @@ install -m 644 "$REPO/etc/default/earlyoom"     /etc/default/earlyoom
 install -m 755 "$REPO/etc/init.d/fioren-keeper" /etc/init.d/fioren-keeper
 install -m 755 "$REPO/etc/init.d/earlyoom"      /etc/init.d/earlyoom
 install -m 755 "$REPO/etc/init.d/fioren-numpad" /etc/init.d/fioren-numpad
+install -m 755 "$REPO/etc/local.d/fioren-sysfs.start" /etc/local.d/fioren-sysfs.start
+rm -f /etc/local.d/vivobook-sysfs.start
+install -m 644 "$REPO/etc/udev/rules.d/50-cpu-epp.rules" /etc/udev/rules.d/50-cpu-epp.rules
+rm -f /etc/udev/rules.d/50-amd-epp.rules
 install -m 644 "$REPO/progressive/config.py"    /etc/progressive/config.py
 install -m 644 "$REPO/etc/fioren-bar/config.conf" /etc/fioren-bar/config.conf
 
@@ -132,6 +138,9 @@ fi
 
 echo "=== [5/6] Restarting OpenRC supervised daemons (leaving progressive untouched!) ==="
 for svc in earlyoom fioren-numpad fioren-keeper; do
+    if [ "$svc" = "fioren-numpad" ] && [ ! -e "/etc/runlevels/default/$svc" ]; then
+        continue
+    fi
     if [ -x "/etc/init.d/$svc" ]; then
         rc-service "$svc" stop 2>/dev/null || true
         rc-service "$svc" zap 2>/dev/null || true
@@ -144,8 +153,8 @@ done
 
 echo "=== [6/6] Post-deploy verification ==="
 for b in /usr/bin/progressive /usr/bin/fioren-bar /usr/bin/fioren-portal /usr/bin/fioren-rec /usr/bin/fioren-view \
-         /usr/local/bin/fioren-keeper /usr/local/bin/battop /usr/local/bin/fioren-hwctl /usr/local/bin/brightness /usr/local/bin/volume \
-         /usr/local/bin/fioren-lock /usr/local/libexec/fioren-lock-auth /usr/local/sbin/fioren-numpad /usr/local/sbin/fioren-wifictl; do
+         /usr/local/bin/fioren-keeper /usr/local/bin/battop /usr/local/bin/fioren-hwctl /usr/local/bin/brightness /usr/local/bin/volume /usr/local/bin/xdg-open \
+         /usr/local/bin/fioren-lock /usr/local/libexec/fioren-lock-auth /usr/local/sbin/fioren-numpad /usr/local/sbin/fioren-suspend /usr/local/sbin/fioren-wifictl /usr/local/sbin/wifi-tui; do
     if ldd "$b" 2>&1 | grep -q "not found"; then
         echo "ERROR: broken shared library in $b" >&2
         exit 1
@@ -154,7 +163,7 @@ done
 echo "ALL_LIVE_LDD_OK"
 rc-service fioren-keeper status
 rc-service earlyoom status
-rc-service fioren-numpad status
+[ -e /etc/runlevels/default/fioren-numpad ] && rc-service fioren-numpad status || true
 /usr/local/bin/fioren-keeper status
 /usr/local/bin/fioren-keeper check || true
 echo ""

@@ -10,7 +10,10 @@ fioren-hwctl/fioren-hwctl
 fioren-hwctl/fioren-numpad
 fioren-hwctl/fioren-brightness
 fioren-hwctl/fioren-volume
+fioren-hwctl/fioren-suspend
+fioren-hwctl/fioren-xdg-open
 fioren-wifictl/fioren-wifictl
+fioren-wifictl/wifi-tui
 fioren-lock/gen/
 fioren-lock/fioren-lock
 fioren-lock/fioren-lock-auth

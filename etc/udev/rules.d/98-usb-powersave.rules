@@ -1,6 +1,6 @@
-# Enable USB runtime autosuspend for integrated devices that are idle most of the time.
+# Optional per-hardware USB runtime autosuspend quirks (VID:PID-scoped; safe no-op if absent).
 # Devices wake automatically on open/use (do NOT touch keyboard, touchpad, or touchscreen I2C).
-# Sonix Technology FHD UVC WebCam
+# Sonix Technology FHD UVC WebCam (3277:0010)
 ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="3277", ATTR{idProduct}=="0010", TEST=="power/control", ATTR{power/control}="auto"
-# Intel Bluetooth radio (saves power especially when rfkill soft-blocked)
+# Intel AX210 Bluetooth radio (8087:0032; saves power especially when rfkill soft-blocked)
 ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="8087", ATTR{idProduct}=="0032", TEST=="power/control", ATTR{power/control}="auto"

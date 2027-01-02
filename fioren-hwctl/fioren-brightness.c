@@ -1,9 +1,10 @@
 /*
  * fioren-brightness — zero-fork native sysfs backlight controller for /usr/local/bin/brightness.
  *
- * Writes exact 1% steps directly to /sys/class/backlight/amdgpu_bl* (or first device)
- * and wakes fioren-bar immediately via SIGRTMIN + 6 so holding brightness glides smoothly
- * while fioren-bar keeps its lean 500 ms idle poll interval.
+ * Writes exact 1% steps directly to the best /sys/class/backlight device
+ * (preferring raw > platform > firmware) and wakes fioren-bar immediately via
+ * SIGRTMIN + 6 so holding brightness glides smoothly while fioren-bar keeps
+ * its lean 500 ms idle poll interval.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -44,27 +45,43 @@ static bool write_long_file(const char *path, long v) {
     return w == n;
 }
 
+static int backlight_type_rank(const char *name) {
+    char tp[320], buf[32];
+    snprintf(tp, sizeof(tp), "/sys/class/backlight/%.200s/type", name);
+    int fd = open(tp, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 1;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 1;
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' '))
+        buf[--n] = '\0';
+    if (strcmp(buf, "raw") == 0) return 4;
+    if (strcmp(buf, "platform") == 0) return 3;
+    if (strcmp(buf, "firmware") == 0) return 2;
+    return 1;
+}
+
 static bool find_bl_dir(char *out, size_t cap) {
     DIR *d = opendir("/sys/class/backlight");
     if (!d) return false;
-    char fallback[256] = "";
+    char best[256] = "";
+    int best_rank = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
         char cand[320];
         snprintf(cand, sizeof(cand), "/sys/class/backlight/%.200s/brightness", de->d_name);
         if (access(cand, F_OK) != 0) continue;
-        if (!strncmp(de->d_name, "amdgpu_bl", 9)) {
-            snprintf(out, cap, "/sys/class/backlight/%.200s", de->d_name);
-            closedir(d);
-            return true;
+        int rank = backlight_type_rank(de->d_name);
+        if (rank > best_rank) {
+            best_rank = rank;
+            snprintf(best, sizeof(best), "/sys/class/backlight/%.200s", de->d_name);
         }
-        if (!fallback[0])
-            snprintf(fallback, sizeof(fallback), "/sys/class/backlight/%.200s", de->d_name);
     }
     closedir(d);
-    if (!fallback[0]) return false;
-    snprintf(out, cap, "%s", fallback);
+    if (!best[0]) return false;
+    snprintf(out, cap, "%s", best);
     return true;
 }
 

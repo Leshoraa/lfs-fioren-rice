@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Merge long-uptime-fragment.config onto /boot/config-7.3.11, compile Linux 7.3.11,
+# Merge long-uptime-fragment.config onto your current kernel .config, compile,
 # and optionally back up + install to /boot and /lib/modules.
 #
 # Usage:
@@ -10,7 +10,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 FRAG="$SCRIPT_DIR/long-uptime-fragment.config"
 MODE="${1:-}"
-KDIR="${2:-/home/${DOAS_USER:-${SUDO_USER:-$USER}}/fioren-lfs/kernel-7.3.11/linux-7.3.11}"
+KDIR="${2:-/usr/src/linux}"
 
 usage() {
     cat <<EOF
@@ -22,6 +22,19 @@ Default kernel-src-dir: $KDIR
 EOF
 }
 
+detect_base_config() {
+    local kver
+    kver="$(uname -r)"
+    local short_ver="${kver%%-*}"
+    for cand in "/boot/config-$kver" "/boot/config-$short_ver" "$KDIR/.config"; do
+        if [ -r "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
 case "$MODE" in
     --build-only)
         if [ "$(id -u)" -eq 0 ]; then
@@ -29,23 +42,25 @@ case "$MODE" in
             exit 1
         fi
         [ -d "$KDIR" ] || { echo "ERROR: kernel source dir not found: $KDIR" >&2; exit 1; }
-        [ -r /boot/config-7.3.11 ] || { echo "ERROR: /boot/config-7.3.11 not readable" >&2; exit 1; }
         [ -r "$FRAG" ] || { echo "ERROR: fragment not found: $FRAG" >&2; exit 1; }
+        BASE_CFG="$(detect_base_config)" || { echo "ERROR: no readable base .config found in /boot or $KDIR" >&2; exit 1; }
 
         cd "$KDIR"
-        echo "=== [1/3] Merging $FRAG onto /boot/config-7.3.11 ==="
-        cp /boot/config-7.3.11 .config
+        echo "=== [1/3] Merging $FRAG onto $BASE_CFG ==="
+        if [ "$BASE_CFG" != "$KDIR/.config" ]; then
+            cp "$BASE_CFG" .config
+        fi
         ./scripts/kconfig/merge_config.sh -m .config "$FRAG"
         make olddefconfig
 
         echo "=== [2/3] Verifying long-uptime Kconfig options ==="
         for opt in CONFIG_PSI CONFIG_LRU_GEN CONFIG_LRU_GEN_ENABLED CONFIG_MAGIC_SYSRQ \
-                   CONFIG_NVME_HWMON CONFIG_SP5100_TCO CONFIG_BLK_WBT CONFIG_SCHED_AUTOGROUP \
+                   CONFIG_NVME_HWMON CONFIG_WATCHDOG CONFIG_BLK_WBT CONFIG_SCHED_AUTOGROUP \
                    CONFIG_TRANSPARENT_HUGEPAGE CONFIG_ZRAM_WRITEBACK CONFIG_MEMORY_FAILURE; do
-            if ! grep -q "^${opt}=y$" .config; then
-                echo "WARN: ${opt} is not =y in .config (check dependencies)" >&2
+            if ! grep -qE "^${opt}=[ym]$" .config; then
+                echo "WARN: ${opt} is not enabled in .config (check dependencies)" >&2
             else
-                echo "  OK: ${opt}=y"
+                echo "  OK: $(grep -E "^${opt}=" .config)"
             fi
         done
 
@@ -61,22 +76,20 @@ case "$MODE" in
         [ -f "$KDIR/arch/x86/boot/bzImage" ] || { echo "ERROR: bzImage not built in $KDIR; run --build-only first" >&2; exit 1; }
 
         cd "$KDIR"
-        echo "=== [1/2] Backing up existing /boot kernel 7.3.11 ==="
-        for f in vmlinuz-7.3.11-lfs-13.0-openrc config-7.3.11 System.map-7.3.11; do
+        KREL="$(make -s kernelrelease)"
+        SHORT_VER="${KREL%%-*}"
+        echo "=== [1/2] Backing up existing /boot kernel ($KREL) ==="
+        for f in "vmlinuz-$KREL" "config-$SHORT_VER" "config-$KREL" "System.map-$SHORT_VER" "System.map-$KREL"; do
             [ -f "/boot/$f" ] && cp -a "/boot/$f" "/boot/${f}.pre-hardening.bak"
         done
 
-        echo "=== [2/2] Installing modules, bzImage, System.map, and .config ==="
+        echo "=== [2/2] Installing modules, bzImage, System.map, and .config ($KREL) ==="
         make modules_install
-        install -m 644 arch/x86/boot/bzImage /boot/vmlinuz-7.3.11-lfs-13.0-openrc
-        install -m 644 System.map /boot/System.map-7.3.11
-        install -m 644 .config /boot/config-7.3.11
-        install -m 644 .config "$SCRIPT_DIR/config-7.3.11-lfs-13.0-openrc"
-        if [ -n "${DOAS_USER:-}" ]; then
-            chown "$DOAS_USER:$DOAS_USER" "$SCRIPT_DIR/config-7.3.11-lfs-13.0-openrc" 2>/dev/null || true
-        fi
+        install -m 644 arch/x86/boot/bzImage "/boot/vmlinuz-$KREL"
+        install -m 644 System.map "/boot/System.map-$SHORT_VER"
+        install -m 644 .config "/boot/config-$SHORT_VER"
         sync
-        echo "INSTALL_DONE: Reboot to activate the hardened 7.3.11-lfs-13.0-openrc kernel."
+        echo "INSTALL_DONE: Reboot to activate the hardened $KREL kernel."
         ;;
     *)
         usage >&2

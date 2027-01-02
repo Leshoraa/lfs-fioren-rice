@@ -319,11 +319,13 @@ install -m 644 "$REPO/etc/fioren-templates/falkon/profiles/default/settings.ini"
 install -m 644 "$REPO/falkon-autohide/fioren-falkon-autohide.cpp" "$TARGET/usr/src/fioren-falkon-autohide/fioren-falkon-autohide.cpp"
 install -m 644 "$REPO/falkon-autohide/Makefile" "$TARGET/usr/src/fioren-falkon-autohide/Makefile"
 install -m 644 "$REPO/etc/nix/nix.conf"                 "$TARGET/etc/nix/nix.conf"
-install -m 755 "$REPO/etc/local.d/vivobook-sysfs.start" "$TARGET/etc/local.d/vivobook-sysfs.start"
+install -m 755 "$REPO/etc/local.d/fioren-sysfs.start" "$TARGET/etc/local.d/fioren-sysfs.start"
+rm -f "$TARGET/etc/local.d/vivobook-sysfs.start"
 install -m 755 "$REPO/etc/local.d/fastfetch-issue.start" "$TARGET/etc/local.d/fastfetch-issue.start"
 install -m 644 "$REPO/etc/modprobe.d/asus-wmi.conf"     "$TARGET/etc/modprobe.d/asus-wmi.conf"
 install -m 644 "$REPO/etc/modprobe.d/iwlwifi.conf"      "$TARGET/etc/modprobe.d/iwlwifi.conf"
-install -m 644 "$REPO/etc/udev/rules.d/50-amd-epp.rules"   "$TARGET/etc/udev/rules.d/50-amd-epp.rules"
+install -m 644 "$REPO/etc/udev/rules.d/50-cpu-epp.rules"   "$TARGET/etc/udev/rules.d/50-cpu-epp.rules"
+rm -f "$TARGET/etc/udev/rules.d/50-amd-epp.rules"
 install -m 644 "$REPO/etc/udev/rules.d/80-uinput.rules"    "$TARGET/etc/udev/rules.d/80-uinput.rules"
 install -m 644 "$REPO/etc/udev/rules.d/90-backlight.rules" "$TARGET/etc/udev/rules.d/90-backlight.rules"
 install -m 644 "$REPO/etc/udev/rules.d/91-kbd-backlight.rules" "$TARGET/etc/udev/rules.d/91-kbd-backlight.rules"
@@ -367,8 +369,20 @@ fi
 if [ -e "$TARGET/etc/init.d/local" ] && [ -d "$TARGET/etc/runlevels/default" ]; then
     ln -sfn /etc/init.d/local "$TARGET/etc/runlevels/default/local"
 fi
+# Auto-enable optional ASUS NumberPad 2.0 daemon only when compatible hardware is detected.
 if [ -e "$TARGET/etc/init.d/fioren-numpad" ] && [ -d "$TARGET/etc/runlevels/default" ]; then
-    ln -sfn /etc/init.d/fioren-numpad "$TARGET/etc/runlevels/default/fioren-numpad"
+    HAS_NUMPAD_HW=0
+    if ls /sys/bus/i2c/devices/i2c-ASUE* >/dev/null 2>&1; then
+        HAS_NUMPAD_HW=1
+    elif grep -qi 'ASUS' /sys/class/dmi/id/sys_vendor 2>/dev/null && \
+         ls /sys/bus/hid/devices/*:04F3:* >/dev/null 2>&1; then
+        HAS_NUMPAD_HW=1
+    fi
+    if [ "$HAS_NUMPAD_HW" -eq 1 ]; then
+        ln -sfn /etc/init.d/fioren-numpad "$TARGET/etc/runlevels/default/fioren-numpad"
+    else
+        echo "NOTE: ASUS NumberPad hardware not detected; leaving fioren-numpad installed but disabled."
+    fi
 fi
 if [ -e "$TARGET/etc/init.d/fioren-keeper" ] && [ -d "$TARGET/etc/runlevels/default" ]; then
     ln -sfn /etc/init.d/fioren-keeper "$TARGET/etc/runlevels/default/fioren-keeper"
@@ -391,40 +405,40 @@ install -m 644 "$REPO/share/applications/wifi-tui.desktop" "$TARGET/usr/share/ap
 install -m 644 "$REPO/share/applications/fioren-view.desktop" "$TARGET/usr/share/applications/fioren-view.desktop"
 install -m 644 "$REPO/share/thumbnailers/fioren-video.thumbnailer" "$TARGET/usr/share/thumbnailers/fioren-video.thumbnailer"
 
-echo "[2b/8] Building & installing fioren-hwctl, fioren-numpad, fioren-volume & fioren-brightness (pure C)"
-cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,fioren-volume.c,fioren-brightness.c,Makefile} "$TARGET/usr/src/fioren-hwctl/"
+echo "[2b/8] Building & installing fioren-hwctl, fioren-numpad, fioren-volume, fioren-brightness, fioren-suspend & xdg-open (pure C)"
+cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,fioren-volume.c,fioren-brightness.c,fioren-suspend.c,fioren-xdg-open.c,Makefile} "$TARGET/usr/src/fioren-hwctl/"
 chown -R root:root "$TARGET/usr/src/fioren-hwctl"
 if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1'; then
     rm -rf "$HWCTL_WORK"
     mkdir -m 0700 -p "$HWCTL_WORK"
-    cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,fioren-volume.c,fioren-brightness.c,Makefile} "$HWCTL_WORK/"
+    cp -a "$REPO/fioren-hwctl"/{fioren-hwctl.c,fioren-numpad.c,fioren-volume.c,fioren-brightness.c,fioren-suspend.c,fioren-xdg-open.c,Makefile} "$HWCTL_WORK/"
     run_in_target /bin/bash -c '
     set -euo pipefail
     cd "$1"
     make clean && make
     make PREFIX=/usr/local install
-    strip --strip-unneeded /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad /usr/local/bin/volume /usr/local/bin/brightness 2>/dev/null || true
+    strip --strip-unneeded /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad /usr/local/bin/volume /usr/local/bin/brightness /usr/local/sbin/fioren-suspend /usr/local/bin/xdg-open 2>/dev/null || true
     ' _ "$WORK_IN_TARGET/fioren-hwctl-build"
-    verify_ldd HWCTL /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad /usr/local/bin/volume /usr/local/bin/brightness
+    verify_ldd HWCTL /usr/local/bin/fioren-hwctl /usr/local/sbin/fioren-numpad /usr/local/bin/volume /usr/local/bin/brightness /usr/local/sbin/fioren-suspend /usr/local/bin/xdg-open
 else
     echo "WARN: cc/make missing in target; skipping fioren-hwctl/fioren-numpad build"
 fi
 
-echo "[2c/8] Building & installing fioren-wifictl (pure C)"
-cp -a "$REPO/fioren-wifictl"/{fioren-wifictl.c,Makefile} "$TARGET/usr/src/fioren-wifictl/"
+echo "[2c/8] Building & installing fioren-wifictl & wifi-tui (pure C)"
+cp -a "$REPO/fioren-wifictl"/{fioren-wifictl.c,wifi-tui.c,Makefile} "$TARGET/usr/src/fioren-wifictl/"
 chown -R root:root "$TARGET/usr/src/fioren-wifictl"
 if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1'; then
     rm -rf "$WIFICTL_WORK"
     mkdir -m 0700 -p "$WIFICTL_WORK"
-    cp -a "$REPO/fioren-wifictl"/{fioren-wifictl.c,Makefile} "$WIFICTL_WORK/"
+    cp -a "$REPO/fioren-wifictl"/{fioren-wifictl.c,wifi-tui.c,Makefile} "$WIFICTL_WORK/"
     run_in_target /bin/bash -c '
     set -euo pipefail
     cd "$1"
     make clean && make
     make PREFIX=/usr/local install
-    strip --strip-unneeded /usr/local/sbin/fioren-wifictl 2>/dev/null || true
+    strip --strip-unneeded /usr/local/sbin/fioren-wifictl /usr/local/sbin/wifi-tui 2>/dev/null || true
     ' _ "$WORK_IN_TARGET/fioren-wifictl-build"
-    verify_ldd WIFICTL /usr/local/sbin/fioren-wifictl
+    verify_ldd WIFICTL /usr/local/sbin/fioren-wifictl /usr/local/sbin/wifi-tui
 else
     echo "WARN: cc/make missing in target; skipping fioren-wifictl build"
 fi
@@ -432,12 +446,12 @@ fi
 echo "[2d/8] Building & installing fioren-lock & fioren-lock-auth (pure C)"
 cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile,wlr-output-power-management-unstable-v1.xml} "$TARGET/usr/src/fioren-lock/"
 chown -R root:root "$TARGET/usr/src/fioren-lock"
-if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && command -v wayland-scanner >/dev/null 2>&1 && for p in wayland-client wayland-protocols cairo pangocairo pango gobject-2.0 glib-2.0 xkbcommon libjpeg; do pkg-config --exists "$p" 2>/dev/null || exit 1; done'; then
+if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && command -v wayland-scanner >/dev/null 2>&1 && for p in wayland-client wayland-protocols cairo pangocairo pango gobject-2.0 glib-2.0 xkbcommon libjpeg openssl; do pkg-config --exists "$p" 2>/dev/null || exit 1; done'; then
     rm -rf "$LOCK_WORK"
     mkdir -m 0700 -p "$LOCK_WORK"
     mkdir -p "$LOCK_WORK/fioren-lock" "$LOCK_WORK/fioren-bar"
     cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile,wlr-output-power-management-unstable-v1.xml} "$LOCK_WORK/fioren-lock/"
-    cp -a "$REPO/fioren-bar/stb_image.h" "$LOCK_WORK/fioren-bar/"
+    cp -a "$REPO/fioren-bar"/{stb_image.h,fioren_http.h} "$LOCK_WORK/fioren-bar/"
     run_in_target /bin/bash -c '
     set -euo pipefail
     cd "$1/fioren-lock"
@@ -669,8 +683,8 @@ else
     echo "[6c/8] Building & installing fioren-bar"
     rm -rf "$BAR_WORK"
     mkdir -m 0700 -p "$BAR_WORK"
-    cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,wifi.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$BAR_WORK/"
-    cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,wifi.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$TARGET/usr/src/fioren-bar/"
+    cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,wifi.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,fioren_http.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$BAR_WORK/"
+    cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,wifi.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,fioren_http.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} "$TARGET/usr/src/fioren-bar/"
     run_in_target /bin/bash -c '
     set -euo pipefail
     cd "$1"

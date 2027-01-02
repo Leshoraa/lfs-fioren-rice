@@ -1,7 +1,7 @@
 CC       ?= cc
 PREFIX   ?= /usr/local
 PKGCFG   := pkg-config
-PKGS     := wayland-client cairo pangocairo pango gobject-2.0 glib-2.0 xkbcommon
+PKGS     := wayland-client cairo pangocairo pango gobject-2.0 glib-2.0 xkbcommon openssl
 CFLAGS   ?= -O2 -Wall -Wextra -Werror=implicit -pipe
 LDFLAGS  ?= -Wl,-O1 -Wl,--as-needed
 WSCAN    := $(shell $(PKGCFG) --variable=wayland_scanner wayland-scanner)
@@ -32,7 +32,7 @@ gen/wlr-output-power-management-unstable-v1-client-protocol.c: wlr-output-power-
 	@mkdir -p gen
 	$(WSCAN) private-code $< $@
 
-fioren-lock: fioren-lock.c ../fioren-bar/stb_image.h $(GEN)
+fioren-lock: fioren-lock.c ../fioren-bar/stb_image.h ../fioren-bar/fioren_http.h $(GEN)
 	$(CC) $(CFLAGS) -I. -Igen $(shell $(PKGCFG) --cflags $(PKGS)) \
 		fioren-lock.c \
 		gen/ext-session-lock-v1-client-protocol.c \

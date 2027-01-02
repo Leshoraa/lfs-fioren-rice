@@ -1,5 +1,5 @@
 /*
- * fioren-hwctl — lightweight rootless ASUS Vivobook hardware control CLI
+ * fioren-hwctl — lightweight rootless Linux laptop hardware control CLI
  *
  * Controls:
  *   kbd   up | down | cycle | set <0..max> | get | restore
@@ -178,7 +178,7 @@ static void notify_osd(const char *sync_id, const char *icon, const char *title,
         "notify-send",
         "-u", "low",
         "-t", "1600",
-        "-a", "ASUS",
+        "-a", "Hardware",
         "-i", (char *)icon,
         "-h", hint,
         (char *)title,
@@ -192,14 +192,6 @@ static void notify_osd(const char *sync_id, const char *icon, const char *title,
 /* ==================== Keyboard Backlight ==================== */
 
 static bool find_kbd_led(char *br_path, size_t br_cap, char *max_path, size_t max_cap) {
-    /* Fast path for ASUS laptops */
-    const char *pref = KBD_LEDS_DIR "/asus::kbd_backlight/brightness";
-    const char *pref_max = KBD_LEDS_DIR "/asus::kbd_backlight/max_brightness";
-    if (access(pref, F_OK) == 0 && access(pref_max, F_OK) == 0) {
-        snprintf(br_path, br_cap, "%s", pref);
-        snprintf(max_path, max_cap, "%s", pref_max);
-        return true;
-    }
     DIR *d = opendir(KBD_LEDS_DIR);
     if (!d)
         return false;
@@ -362,9 +354,9 @@ static bool progressive_touch_ipc(const char *op, char *out, size_t out_cap) {
 
 static int cmd_touch(int argc, char **argv) {
     const char *op = (argc > 0) ? argv[0] : "status";
-    /* Never unbind i2c-WDHT1F01:00 at kernel level: re-binding hangs AMDI0010:01
-     * (i2c_designware) until reboot. Progressive keeps touchscreen soft-disabled
-     * by default on every start and handles live soft-toggling over IPC. */
+    /* Never unbind I2C touchscreens at kernel level: re-binding can hang
+     * i2c_designware controllers until reboot. Progressive keeps touchscreen
+     * soft-disabled by default on every start and handles live soft-toggling over IPC. */
     if (strcmp(op, "restore") == 0)
         return 0;
 

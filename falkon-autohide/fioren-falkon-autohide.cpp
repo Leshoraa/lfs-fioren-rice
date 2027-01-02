@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <link.h>
 #include <string>
 #include <unordered_map>
 
@@ -78,6 +79,20 @@ void fiorenAutohideEarlyInit() {
         g_bottomBar = (std::strcmp(pos, "top") != 0);
     else
         g_bottomBar = envTruthy("FIOREN_FALKON_BOTTOM", true);
+
+    // Only strip this library once inside the real Falkon executable (linked
+    // to libFalkonPrivate), NOT inside Nix/shell wrapper binaries that still
+    // need to exec() the real .falkon-wrapped binary with LD_PRELOAD intact.
+    bool isRealFalkon = false;
+    dl_iterate_phdr([](struct dl_phdr_info *info, size_t, void *data) -> int {
+        if (info && info->dlpi_name && std::strstr(info->dlpi_name, "libFalkonPrivate")) {
+            *static_cast<bool *>(data) = true;
+            return 1;
+        }
+        return 0;
+    }, &isRealFalkon);
+    if (!isRealFalkon)
+        return;
 
     // Strip only this library from LD_PRELOAD while single-threaded so child
     // processes (QtWebEngineProcess, xdg-open, etc.) never inherit it and we

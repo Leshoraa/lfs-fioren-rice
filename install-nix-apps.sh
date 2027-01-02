@@ -131,11 +131,21 @@ NIX_P="\$HOME/.nix-profile"
 if [ -d "\$NIX_P/lib/dri" ]; then
     export LIBGL_DRIVERS_PATH="\$NIX_P/lib/dri"
     export LIBVA_DRIVERS_PATH="\$NIX_P/lib/dri"
-    export LIBVA_DRIVER_NAME="\${LIBVA_DRIVER_NAME:-radeonsi}"
 fi
 [ -d "\$NIX_P/lib/gbm" ] && export GBM_BACKENDS_PATH="\$NIX_P/lib/gbm"
 [ -d "\$NIX_P/share/glvnd/egl_vendor.d" ] && export __EGL_VENDOR_LIBRARY_DIRS="\$NIX_P/share/glvnd/egl_vendor.d"
-[ -r "\$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json" ] && export VK_ICD_FILENAMES="\$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json"
+_gpu_va="" _gpu_vk=""
+for _v in /sys/class/drm/card*/device/vendor; do
+    [ -r "\$_v" ] || continue
+    case "\$(cat "\$_v" 2>/dev/null)" in
+        0x1002|0x1002*) _gpu_va="radeonsi"; _gpu_vk="radeon_icd.x86_64.json"; break ;;
+        0x8086|0x8086*) _gpu_va="iHD"; _gpu_vk="intel_icd.x86_64.json"; break ;;
+    esac
+done
+[ -n "\$_gpu_va" ] && export LIBVA_DRIVER_NAME="\${LIBVA_DRIVER_NAME:-\$_gpu_va}"
+if [ -z "\${VK_ICD_FILENAMES:-}" ] && [ -n "\$_gpu_vk" ] && [ -r "\$NIX_P/share/vulkan/icd.d/\$_gpu_vk" ]; then
+    export VK_ICD_FILENAMES="\$NIX_P/share/vulkan/icd.d/\$_gpu_vk"
+fi
 SANDBOX_FLAG=""
 [ -e /proc/self/ns/user ] || SANDBOX_FLAG="--no-sandbox"
 exec "\$NIX_P/bin/$app" --ozone-platform-hint=auto --enable-gpu-rasterization --enable-webgl \$SANDBOX_FLAG "\$@"
@@ -183,11 +193,21 @@ fi
 if [ -d "$NIX_P/lib/dri" ]; then
     export LIBGL_DRIVERS_PATH="$NIX_P/lib/dri"
     export LIBVA_DRIVERS_PATH="$NIX_P/lib/dri"
-    export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-radeonsi}"
 fi
 [ -d "$NIX_P/lib/gbm" ] && export GBM_BACKENDS_PATH="$NIX_P/lib/gbm"
 [ -d "$NIX_P/share/glvnd/egl_vendor.d" ] && export __EGL_VENDOR_LIBRARY_DIRS="$NIX_P/share/glvnd/egl_vendor.d"
-[ -r "$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json" ] && export VK_ICD_FILENAMES="$NIX_P/share/vulkan/icd.d/radeon_icd.x86_64.json"
+_gpu_va="" _gpu_vk=""
+for _v in /sys/class/drm/card*/device/vendor; do
+    [ -r "$_v" ] || continue
+    case "$(cat "$_v" 2>/dev/null)" in
+        0x1002|0x1002*) _gpu_va="radeonsi"; _gpu_vk="radeon_icd.x86_64.json"; break ;;
+        0x8086|0x8086*) _gpu_va="iHD"; _gpu_vk="intel_icd.x86_64.json"; break ;;
+    esac
+done
+[ -n "$_gpu_va" ] && export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-$_gpu_va}"
+if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -n "$_gpu_vk" ] && [ -r "$NIX_P/share/vulkan/icd.d/$_gpu_vk" ]; then
+    export VK_ICD_FILENAMES="$NIX_P/share/vulkan/icd.d/$_gpu_vk"
+fi
 if [ -d "$NIX_P/share" ]; then
     case ":${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:" in
         *":$NIX_P/share:"*) ;;

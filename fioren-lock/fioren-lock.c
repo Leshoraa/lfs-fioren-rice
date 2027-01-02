@@ -35,6 +35,7 @@
 
 #include "ext-session-lock-v1-client-protocol.h"
 #include "wlr-output-power-management-unstable-v1-client-protocol.h"
+#include "../fioren-bar/fioren_http.h"
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -634,35 +635,21 @@ static void lock_art_ensure(void) {
         snprintf(g_media_art_fetch_url, sizeof(g_media_art_fetch_url), "%s", g_media_art_url);
         pid_t pid = fork();
         if (pid == 0) {
-            int dn = open("/dev/null", O_WRONLY);
+            wipe_mem(g_pw, sizeof(g_pw));
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            signal(SIGPIPE, SIG_IGN);
+            int dn = open("/dev/null", O_RDWR);
             if (dn >= 0) {
+                dup2(dn, 0);
                 dup2(dn, 1);
                 dup2(dn, 2);
                 if (dn > 2) close(dn);
             }
-            signal(SIGPIPE, SIG_DFL);
-            /* Strict 5s timeout, 4 MiB cap, PID-unique O_NOFOLLOW temp file, and full buffered write. */
-            char *const argv[] = {
-                "python3", "-c",
-                "import os,sys,urllib.request\n"
-                "req=urllib.request.Request(sys.argv[1],headers={'User-Agent':'fioren-lock'})\n"
-                "r=urllib.request.urlopen(req,timeout=5)\n"
-                "data=r.read(4*1024*1024+1)\n"
-                "if not data or len(data)>4*1024*1024: sys.exit(1)\n"
-                "tmp=f'{sys.argv[2]}.tmp.{os.getpid()}'\n"
-                "fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
-                "try:\n"
-                "    with os.fdopen(fd,'wb') as f:\n"
-                "        f.write(data)\n"
-                "    os.replace(tmp,sys.argv[2])\n"
-                "except Exception:\n"
-                "    try: os.unlink(tmp)\n"
-                "    except OSError: pass\n"
-                "    raise\n",
-                g_media_art_fetch_url, (char *)art_tmp, NULL
-            };
-            execvp("python3", argv);
-            _exit(1);
+            fioren_http_close_extra_fds();
+            /* Pure-C11 OpenSSL fetch: strict 5s timeout, 4 MiB cap, PID-unique O_NOFOLLOW temp file. */
+            bool ok = fioren_http_download_atomic(
+                g_media_art_fetch_url, art_tmp, "fioren-lock", 4 * 1024 * 1024, 5000);
+            _exit(ok ? 0 : 1);
         }
         if (pid > 0) {
             g_media_art_pid = pid;
@@ -771,38 +758,92 @@ static void refresh_sys_info(bool force) {
 
     g_bat_pct = -1;
     g_ac_online = false;
-    const char *bat_paths[] = {
-        "/sys/class/power_supply/BATT/capacity",
-        "/sys/class/power_supply/BAT0/capacity",
-        "/sys/class/power_supply/BAT1/capacity",
-        NULL
-    };
-    for (int i = 0; bat_paths[i]; i++) {
-        char buf[32];
-        if (read_line_file(bat_paths[i], buf, sizeof(buf))) { g_bat_pct = atoi(buf); break; }
-    }
-    const char *ac_paths[] = {
-        "/sys/class/power_supply/ACAD/online",
-        "/sys/class/power_supply/AC/online",
-        "/sys/class/power_supply/ADP0/online",
-        "/sys/class/power_supply/ADP1/online",
-        NULL
-    };
-    for (int i = 0; ac_paths[i]; i++) {
-        char buf[32];
-        if (read_line_file(ac_paths[i], buf, sizeof(buf))) { g_ac_online = (atoi(buf) != 0); break; }
+    {
+        DIR *pd = opendir("/sys/class/power_supply");
+        if (pd) {
+            int best_bat_rank = 0;
+            bool mains_found = false;
+            bool usb_online = false;
+            struct dirent *de;
+            while ((de = readdir(pd)) != NULL) {
+                if (de->d_name[0] == '.' || strncmp(de->d_name, "hid-", 4) == 0)
+                    continue;
+                char tp[320], tv[64];
+                snprintf(tp, sizeof(tp), "/sys/class/power_supply/%.200s/type", de->d_name);
+                if (!read_line_file(tp, tv, sizeof(tv)))
+                    continue;
+                if (!strcmp(tv, "Battery")) {
+                    snprintf(tp, sizeof(tp), "/sys/class/power_supply/%.200s/scope", de->d_name);
+                    if (read_line_file(tp, tv, sizeof(tv)) && !strcmp(tv, "Device"))
+                        continue;
+                    snprintf(tp, sizeof(tp), "/sys/class/power_supply/%.200s/capacity", de->d_name);
+                    char cb[32];
+                    if (!read_line_file(tp, cb, sizeof(cb)))
+                        continue;
+                    int rank = (!strcmp(de->d_name, "BATT") || !strcmp(de->d_name, "BAT0")) ? 4 :
+                               (!strcmp(de->d_name, "BAT1") || !strcmp(de->d_name, "CMB0")) ? 3 :
+                               (!strncmp(de->d_name, "BAT", 3) || !strncmp(de->d_name, "CMB", 3) ||
+                                !strcmp(de->d_name, "macsmc-battery")) ? 2 : 1;
+                    if (rank > best_bat_rank) {
+                        best_bat_rank = rank;
+                        g_bat_pct = atoi(cb);
+                        if (g_bat_pct < 0) g_bat_pct = 0;
+                        if (g_bat_pct > 100) g_bat_pct = 100;
+                    }
+                } else if (!strcmp(tv, "Mains")) {
+                    snprintf(tp, sizeof(tp), "/sys/class/power_supply/%.200s/online", de->d_name);
+                    char ob[32];
+                    if (read_line_file(tp, ob, sizeof(ob))) {
+                        mains_found = true;
+                        if (atoi(ob) != 0) g_ac_online = true;
+                    }
+                } else if (!strncmp(tv, "USB", 3)) {
+                    snprintf(tp, sizeof(tp), "/sys/class/power_supply/%.200s/online", de->d_name);
+                    char ob[32];
+                    if (read_line_file(tp, ob, sizeof(ob)) && atoi(ob) != 0)
+                        usb_online = true;
+                }
+            }
+            closedir(pd);
+            if (!mains_found && usb_online)
+                g_ac_online = true;
+        }
     }
 
     g_temp_c = -1;
-    for (int i = 0; i < 16; i++) {
-        char np[96], tp[96], name[64], val[32];
-        snprintf(np, sizeof(np), "/sys/class/hwmon/hwmon%d/name", i);
-        snprintf(tp, sizeof(tp), "/sys/class/hwmon/hwmon%d/temp1_input", i);
-        if (!read_line_file(np, name, sizeof(name)) || !read_line_file(tp, val, sizeof(val)))
-            continue;
-        int tc = (int)(strtol(val, NULL, 10) / 1000);
-        if (!strcmp(name, "k10temp") || !strcmp(name, "coretemp")) { g_temp_c = tc; break; }
-        if (g_temp_c < 0 && !strcmp(name, "acpitz")) g_temp_c = tc;
+    {
+        DIR *hd = opendir("/sys/class/hwmon");
+        if (hd) {
+            int fallback_c = -1;
+            struct dirent *de;
+            while ((de = readdir(hd)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                char np[320], tp[320], name[64], val[32];
+                snprintf(np, sizeof(np), "/sys/class/hwmon/%.63s/name", de->d_name);
+                snprintf(tp, sizeof(tp), "/sys/class/hwmon/%.63s/temp1_input", de->d_name);
+                if (!read_line_file(np, name, sizeof(name)) || !read_line_file(tp, val, sizeof(val)))
+                    continue;
+                int tc = (int)(strtol(val, NULL, 10) / 1000);
+                if (tc <= 0 || tc > 200) continue;
+                if (!strcmp(name, "k10temp") || !strcmp(name, "coretemp") ||
+                    !strcmp(name, "zenpower") || !strcmp(name, "cpu_thermal")) {
+                    g_temp_c = tc;
+                    break;
+                }
+                if (fallback_c < 0 && (!strcmp(name, "thinkpad") || !strcmp(name, "dell_smm") || !strcmp(name, "acpitz")))
+                    fallback_c = tc;
+            }
+            closedir(hd);
+            if (g_temp_c < 0 && fallback_c >= 0)
+                g_temp_c = fallback_c;
+        }
+        if (g_temp_c < 0) {
+            char val[32];
+            if (read_line_file("/sys/class/thermal/thermal_zone0/temp", val, sizeof(val))) {
+                int tc = (int)(strtol(val, NULL, 10) / 1000);
+                if (tc > 0 && tc < 200) g_temp_c = tc;
+            }
+        }
     }
 
     g_wifi_on = false;

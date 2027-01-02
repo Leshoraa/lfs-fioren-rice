@@ -1,2 +1,4 @@
+# Optional per-hardware quirk (AMD i2c_designware + Wacom/WDHT1F01 touchscreen; safe no-op if absent).
+# Prevents runtime PM hang on AMDI0010:01 / i2c-WDHT1F01:00.
 ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="AMDI0010:01", ATTR{power/control}="on"
 ACTION=="add|change", SUBSYSTEM=="i2c", KERNEL=="i2c-WDHT1F01:00", ATTR{power/control}="on"

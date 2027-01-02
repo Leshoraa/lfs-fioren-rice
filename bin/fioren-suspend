@@ -1,13 +1,15 @@
 #!/bin/sh
-# Root-only suspend helper invoked via doas with no arguments.
-# Hardened for AMD Cezanne s2idle (ASUS Vivobook):
-#   - Disables spurious PCIe/xHCI/Battery wakeup sources before sleep
+# Root-only suspend fallback helper invoked via doas with no arguments.
+# Note: install.sh and sync-to-system.sh replace /usr/local/sbin/fioren-suspend
+# with the compiled pure-C11 binary (fioren-hwctl/fioren-suspend.c) whenever cc is available.
+# Portable across Linux laptops & desktops (with automatic AMD s2idle hardening):
+#   - Dynamically disables spurious battery & AMD s2idle USB/HDA/PCIe wakeups on laptops
 #   - Releases the suspend lock immediately after waking so rapid back-to-back
 #     suspends are never silently skipped by a lingering post-resume sleep
 #   - Re-suspends automatically if woken spuriously while lid is still closed
 #     (when no external display is attached), preventing bag-overheat / drain
 #   - Restores power profile, CPU min_freq, charge threshold, kbd backlight,
-#     and fioren-numpad LED cleanly after resume
+#     and signals fioren-numpad cleanly after resume if running
 set -eu
 
 LOCK_DIR="/run/fioren-suspend.lock"
@@ -113,17 +115,37 @@ read_cpu_temp_c() {
 }
 
 restore_power_profile() {
-    # ASUS EC/WMI can reset throttle_thermal_policy or CPU boost across s2idle.
+    # Firmware/EC can reset platform_profile or CPU boost across s2idle.
     # Coordinate via shared flock with fioren-keeper so active thermal cooling
     # (/run/fioren-keeper/thermal-saved) is never overwritten back to performance/balanced.
     mkdir -p /run/fioren-keeper 2>/dev/null || true
+    _write_acpi_prof() {
+        want="$1"
+        if [ "$want" = "quiet" ] && [ -r /sys/firmware/acpi/platform_profile_choices ]; then
+            ch="$(cat /sys/firmware/acpi/platform_profile_choices 2>/dev/null || true)"
+            case " $ch " in
+                *" quiet "*) ;;
+                *" low-power "*) want="low-power" ;;
+            esac
+        fi
+        [ -w /sys/firmware/acpi/platform_profile ] && printf '%s\n' "$want" > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+    }
+    _write_boost() {
+        b="$1"
+        if [ -w /sys/devices/system/cpu/cpufreq/boost ]; then
+            printf '%s\n' "$b" > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+        elif [ -w /sys/devices/system/cpu/intel_pstate/no_turbo ]; then
+            [ "$b" = "1" ] && nt="0" || nt="1"
+            printf '%s\n' "$nt" > /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || true
+        fi
+    }
     _do_restore_profile() {
         if [ -e /run/fioren-keeper/thermal-saved ]; then
-            [ -w /sys/firmware/acpi/platform_profile ] && printf 'quiet\n' > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+            _write_acpi_prof "quiet"
             for ep in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
                 [ -w "$ep" ] && printf 'power\n' > "$ep" 2>/dev/null || true
             done
-            [ -w /sys/devices/system/cpu/cpufreq/boost ] && printf '0\n' > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+            _write_boost "0"
         elif [ -s /etc/fioren-power-profile ]; then
             prof="$(head -n 1 /etc/fioren-power-profile 2>/dev/null | tr -d ' \r\n' || true)"
             case "$prof" in
@@ -131,11 +153,11 @@ restore_power_profile() {
                 performance)           acpi_p="performance"; epp="performance"; boost="1" ;;
                 *)                     acpi_p="balanced"; epp="balance_performance"; boost="1" ;;
             esac
-            [ -w /sys/firmware/acpi/platform_profile ] && printf '%s\n' "$acpi_p" > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+            _write_acpi_prof "$acpi_p"
             for ep in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
                 [ -w "$ep" ] && printf '%s\n' "$epp" > "$ep" 2>/dev/null || true
             done
-            [ -w /sys/devices/system/cpu/cpufreq/boost ] && printf '%s\n' "$boost" > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+            _write_boost "$boost"
         fi
     }
     if command -v flock >/dev/null 2>&1; then
@@ -152,23 +174,64 @@ restore_power_profile() {
     done
 }
 
+is_laptop() {
+    for lf in /proc/acpi/button/lid/*/state; do
+        [ -e "$lf" ] && return 0
+    done
+    for ps in /sys/class/power_supply/*; do
+        [ -r "$ps/type" ] && [ "$(cat "$ps/type" 2>/dev/null)" = "Battery" ] || continue
+        case "$(basename "$ps")" in hid-*) continue ;; esac
+        [ -r "$ps/scope" ] && [ "$(cat "$ps/scope" 2>/dev/null)" = "Device" ] && continue
+        return 0
+    done
+    if [ -r /sys/class/dmi/id/chassis_type ]; then
+        case "$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)" in
+            8|9|10|11|14|30|31|32) return 0 ;;
+        esac
+    fi
+    return 1
+}
+
 disable_spurious_wakeups() {
+    is_laptop || return 0
     # Keep Power Button (PNP0C0C) and Lid Switch (PNP0C0D) enabled.
-    # Disable xHCI USB controllers, HD Audio, PCIe bridge GP17, and Battery ACPI
-    # wakeups that frequently cause spurious wakes in bags on AMD Cezanne s2idle.
-    for wp in \
-        /sys/bus/pci/devices/0000:03:00.3/power/wakeup \
-        /sys/bus/pci/devices/0000:03:00.4/power/wakeup \
-        /sys/bus/pci/devices/0000:03:00.6/power/wakeup \
-        /sys/bus/pci/devices/0000:00:08.1/power/wakeup \
-        /sys/bus/platform/devices/PNP0C0A:00/power/wakeup \
-        /sys/devices/pci0000:00/0000:00:14.3/PNP0C09:00/PNP0C0A:00/power/wakeup
-    do
+    # Disable battery wakeups on laptops and dynamic AMD s2idle USB/HDA/PCIe-bridge wakeups.
+    for wp in /sys/bus/platform/devices/PNP0C0A:*/power/wakeup /sys/class/power_supply/*/device/power/wakeup; do
         [ -w "$wp" ] && printf 'disabled\n' > "$wp" 2>/dev/null || true
     done
-    # Ensure GP17 in /proc/acpi/wakeup is disabled as well (toggle only if enabled).
-    if [ -w /proc/acpi/wakeup ] && grep -q '^GP17[[:space:]].*\*enabled' /proc/acpi/wakeup 2>/dev/null; then
-        printf 'GP17\n' > /proc/acpi/wakeup 2>/dev/null || true
+    if [ -r /sys/power/mem_sleep ] && grep -q '\[s2idle\]' /sys/power/mem_sleep 2>/dev/null; then
+        bridges=""
+        for dev in /sys/bus/pci/devices/*; do
+            [ -r "$dev/vendor" ] && [ -r "$dev/class" ] || continue
+            [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x1022" ] || continue
+            case "$(cat "$dev/class" 2>/dev/null)" in
+                0x0c03*|0x0403*)
+                    [ -w "$dev/power/wakeup" ] && printf 'disabled\n' > "$dev/power/wakeup" 2>/dev/null || true
+                    real="$(readlink -f "$dev" 2>/dev/null || true)"
+                    parent="$(dirname "$real")"
+                    pbdf="$(basename "$parent")"
+                    if [ -r "$parent/vendor" ] && [ -r "$parent/class" ] &&
+                       [ "$(cat "$parent/vendor" 2>/dev/null)" = "0x1022" ]; then
+                        case "$(cat "$parent/class" 2>/dev/null)" in
+                            0x0604*)
+                                [ -w "/sys/bus/pci/devices/$pbdf/power/wakeup" ] && \
+                                    printf 'disabled\n' > "/sys/bus/pci/devices/$pbdf/power/wakeup" 2>/dev/null || true
+                                case " $bridges " in
+                                    *" $pbdf "*) ;;
+                                    *) bridges="$bridges $pbdf" ;;
+                                esac
+                                ;;
+                        esac
+                    fi
+                    ;;
+            esac
+        done
+        if [ -n "$bridges" ] && [ -r /proc/acpi/wakeup ] && [ -w /proc/acpi/wakeup ]; then
+            for bdf in $bridges; do
+                adev="$(awk -v tgt="pci:$bdf" '$0 ~ tgt && $0 ~ /\*enabled/ { print $1; exit }' /proc/acpi/wakeup 2>/dev/null || true)"
+                [ -n "$adev" ] && printf '%s\n' "$adev" > /proc/acpi/wakeup 2>/dev/null || true
+            done
+        fi
     fi
 }
 
@@ -246,7 +309,7 @@ while [ "$attempt" -lt "$max_attempts" ]; do
     log_susp "RESUME attempt=$attempt wall=${wall_s}s hw_s0i3=${hw_s}s temp=${temp_c}C"
 
     # If lid reports closed and no external display is attached, wait 1.5s to
-    # debounce ASUS EC lid-state glitches, then re-verify before re-suspending.
+    # debounce laptop EC lid-state glitches, then re-verify before re-suspending.
     if ! has_external_display && lid_is_closed; then
         sleep 1.5
         if ! has_external_display && lid_is_closed; then

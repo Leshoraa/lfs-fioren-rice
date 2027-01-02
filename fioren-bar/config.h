@@ -301,8 +301,8 @@ static void cfg_set_defaults(void) {
     g_cfg.scroll_threshold = 8.0;
     g_cfg.weather_enabled = true;
     g_cfg.weather_interval_sec = 1800;
-    g_cfg.weather_lat = -7.7956;
-    g_cfg.weather_lon = 110.3695;
+    g_cfg.weather_lat = 0.0;
+    g_cfg.weather_lon = 0.0;
 }
 
 static char *cfg_trim(char *s) {

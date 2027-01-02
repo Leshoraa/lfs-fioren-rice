@@ -1,7 +1,7 @@
 CC       = cc
 PREFIX   = /usr
 PKGCFG   = pkg-config
-PKGS     = wayland-client cairo pangocairo pango gobject-2.0 gio-2.0 alsa xkbcommon
+PKGS     = wayland-client cairo pangocairo pango gobject-2.0 gio-2.0 alsa xkbcommon openssl
 CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter
 WSCAN   := $(shell $(PKGCFG) --variable=wayland_scanner wayland-scanner)
 WPROTO  := $(shell $(PKGCFG) --variable=pkgdatadir wayland-protocols)
@@ -59,7 +59,7 @@ gen/ext-data-control-v1-client-protocol.c: ext-data-control-v1.xml
 	@mkdir -p gen
 	$(WSCAN) private-code ext-data-control-v1.xml $@
 
-fioren-bar: fioren-bar.c config.h launcher.h notify.h control.h power.h wifi.h palette.h wallpaper.h clipboard.h stb_image.h proto.h $(GEN)
+fioren-bar: fioren-bar.c config.h launcher.h notify.h control.h power.h wifi.h palette.h wallpaper.h clipboard.h stb_image.h proto.h fioren_http.h $(GEN)
 	$(CC) $(CFLAGS) -I. -Igen $(shell $(PKGCFG) --cflags $(PKGS)) \
 		fioren-bar.c \
 		gen/wlr-layer-shell-unstable-v1-client-protocol.c \
