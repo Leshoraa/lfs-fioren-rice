@@ -215,6 +215,7 @@ HWCTL_WORK="$WORK_ROOT/fioren-hwctl-build"
 WIFICTL_WORK="$WORK_ROOT/fioren-wifictl-build"
 LOCK_WORK="$WORK_ROOT/fioren-lock-build"
 KEEPER_WORK="$WORK_ROOT/fioren-keeper-build"
+BATTOP_WORK="$WORK_ROOT/fioren-battop-build"
 
 # Detect whether native BLFS build dependencies are present; fall back to flake.nix on pure LFS.
 echo "[1/8] Checking target prerequisites"
@@ -284,7 +285,7 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/etc/pipewire/client.conf.d" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" "$TARGET/usr/local/libexec" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/share/thumbnailers" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-wifictl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/usr/src/fioren-keeper" "$TARGET/usr/src/fioren-falkon-autohide" "$TARGET/etc/init.d"
+    "$TARGET/usr/share/applications" "$TARGET/usr/share/thumbnailers" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-wifictl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/usr/src/fioren-keeper" "$TARGET/usr/src/fioren-battop" "$TARGET/usr/src/fioren-falkon-autohide" "$TARGET/etc/init.d"
 
 install -m 644 "$REPO/etc/asound.conf"                  "$TARGET/etc/asound.conf"
 install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local.conf"
@@ -468,6 +469,25 @@ if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/
     verify_ldd KEEPER /usr/local/bin/fioren-keeper
 else
     echo "WARN: cc/make missing in target; skipping fioren-keeper build"
+fi
+
+echo "[2f/8] Building & installing battop (pure C battery & power TUI)"
+cp -a "$REPO/fioren-battop"/{battop.c,Makefile} "$TARGET/usr/src/fioren-battop/"
+chown -R root:root "$TARGET/usr/src/fioren-battop"
+if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1'; then
+    rm -rf "$BATTOP_WORK"
+    mkdir -m 0700 -p "$BATTOP_WORK"
+    cp -a "$REPO/fioren-battop"/{battop.c,Makefile} "$BATTOP_WORK/"
+    run_in_target /bin/bash -c '
+    set -euo pipefail
+    cd "$1"
+    make clean && make
+    make PREFIX=/usr/local install
+    strip --strip-unneeded /usr/local/bin/battop 2>/dev/null || true
+    ' _ "$WORK_IN_TARGET/fioren-battop-build"
+    verify_ldd BATTOP /usr/local/bin/battop
+else
+    echo "WARN: cc/make missing in target; skipping battop build"
 fi
 
 echo "[3/8] Installing font & wallpapers"

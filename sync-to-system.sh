@@ -22,10 +22,12 @@ if [ -z "$TARGET_USER" ]; then
 fi
 
 echo "=== [1/6] Ensuring all native C components are freshly built ==="
-for d in fioren-keeper fioren-hwctl fioren-wifictl fioren-lock fioren-bar fioren-portal fioren-rec fioren-view; do
-    if [ ! -x "$REPO/$d/$d" ] && [ "$d" != "fioren-hwctl" ]; then
+for d in fioren-keeper fioren-battop fioren-hwctl fioren-wifictl fioren-lock fioren-bar fioren-portal fioren-rec fioren-view; do
+    if [ "$d" = "fioren-battop" ] && [ ! -x "$REPO/$d/battop" ]; then
         make -C "$REPO/$d" -j"$(nproc)"
     elif [ "$d" = "fioren-hwctl" ] && [ ! -x "$REPO/$d/fioren-hwctl" ]; then
+        make -C "$REPO/$d" -j"$(nproc)"
+    elif [ "$d" != "fioren-hwctl" ] && [ "$d" != "fioren-battop" ] && [ ! -x "$REPO/$d/$d" ]; then
         make -C "$REPO/$d" -j"$(nproc)"
     fi
 done
@@ -49,6 +51,7 @@ install_atomic 755 "$REPO/fioren-portal/fioren-portal"     /usr/bin/fioren-porta
 install_atomic 755 "$REPO/fioren-rec/fioren-rec"           /usr/bin/fioren-rec
 install_atomic 755 "$REPO/fioren-view/fioren-view"         /usr/bin/fioren-view
 install_atomic 755 "$REPO/fioren-keeper/fioren-keeper"     /usr/local/bin/fioren-keeper
+install_atomic 755 "$REPO/fioren-battop/battop"            /usr/local/bin/battop
 install_atomic 755 "$REPO/fioren-hwctl/fioren-hwctl"       /usr/local/bin/fioren-hwctl
 install_atomic 755 "$REPO/fioren-hwctl/fioren-brightness"  /usr/local/bin/brightness
 install_atomic 755 "$REPO/fioren-hwctl/fioren-volume"      /usr/local/bin/volume
@@ -69,7 +72,7 @@ install -m 755 "$REPO/bin/xdg-open"          /usr/local/bin/xdg-open
 install -m 755 "$REPO/bin/start-progressive" /usr/local/bin/start-progressive
 
 # Mirror sources into /usr/src
-install -d -m 755 /usr/src/{fioren-bar,fioren-view,fioren-rec,fioren-hwctl,fioren-wifictl,fioren-lock,fioren-portal,fioren-keeper,fioren-falkon-autohide}
+install -d -m 755 /usr/src/{fioren-bar,fioren-view,fioren-rec,fioren-hwctl,fioren-wifictl,fioren-lock,fioren-portal,fioren-keeper,fioren-battop,fioren-falkon-autohide}
 cp -a "$REPO/fioren-bar"/{fioren-bar.c,config.h,launcher.h,notify.h,control.h,power.h,wifi.h,palette.h,wallpaper.h,clipboard.h,stb_image.h,Makefile,proto.h,wlr-layer-shell-unstable-v1.xml,ext-data-control-v1.xml} /usr/src/fioren-bar/
 cp -a "$REPO/fioren-view"/{fioren-view.c,view_render.h,Makefile} /usr/src/fioren-view/
 cp -a "$REPO/fioren-rec"/{fioren-rec.c,Makefile,wlr-screencopy-unstable-v1.xml} /usr/src/fioren-rec/
@@ -78,6 +81,7 @@ cp -a "$REPO/fioren-wifictl"/{fioren-wifictl.c,Makefile} /usr/src/fioren-wifictl
 cp -a "$REPO/fioren-lock"/{fioren-lock.c,fioren-lock-auth.c,Makefile,wlr-output-power-management-unstable-v1.xml} /usr/src/fioren-lock/
 cp -a "$REPO/fioren-portal"/{fioren-portal.c,Makefile,org.freedesktop.portal.Desktop.service} /usr/src/fioren-portal/
 cp -a "$REPO/fioren-keeper"/{fioren-keeper.c,Makefile} /usr/src/fioren-keeper/
+cp -a "$REPO/fioren-battop"/{battop.c,Makefile} /usr/src/fioren-battop/
 cp -a "$REPO/falkon-autohide"/{fioren-falkon-autohide.cpp,Makefile} /usr/src/fioren-falkon-autohide/
 chown -R root:root /usr/src/fioren-*
 
@@ -140,7 +144,7 @@ done
 
 echo "=== [6/6] Post-deploy verification ==="
 for b in /usr/bin/progressive /usr/bin/fioren-bar /usr/bin/fioren-portal /usr/bin/fioren-rec /usr/bin/fioren-view \
-         /usr/local/bin/fioren-keeper /usr/local/bin/fioren-hwctl /usr/local/bin/brightness /usr/local/bin/volume \
+         /usr/local/bin/fioren-keeper /usr/local/bin/battop /usr/local/bin/fioren-hwctl /usr/local/bin/brightness /usr/local/bin/volume \
          /usr/local/bin/fioren-lock /usr/local/libexec/fioren-lock-auth /usr/local/sbin/fioren-numpad /usr/local/sbin/fioren-wifictl; do
     if ldd "$b" 2>&1 | grep -q "not found"; then
         echo "ERROR: broken shared library in $b" >&2

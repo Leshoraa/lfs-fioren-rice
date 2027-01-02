@@ -62,6 +62,7 @@ typedef enum {
     HIT_MEDIA_CARD,
     HIT_NET,
     HIT_BAT,
+    HIT_BAT_DRAWER,
     HIT_BL,
     HIT_PROFILE,
     HIT_LN_APPS,
@@ -578,6 +579,30 @@ static void spawn_argv_detached(char *const argv[]) {
         _exit(0);
     }
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+static void open_battery_monitor(void) {
+    char cand[384] = "";
+    const char *home = getenv("HOME");
+    if (access("/usr/local/bin/battop", X_OK) == 0) {
+        snprintf(cand, sizeof(cand), "/usr/local/bin/battop");
+    } else if (home && home[0]) {
+        snprintf(cand, sizeof(cand), "%s/.local/bin/battop", home);
+        if (access(cand, X_OK) != 0) {
+            snprintf(cand, sizeof(cand), "%s/.nix-profile/bin/battop", home);
+            if (access(cand, X_OK) != 0) cand[0] = '\0';
+        }
+    }
+    if (!cand[0] && access("/usr/bin/battop", X_OK) == 0)
+        snprintf(cand, sizeof(cand), "/usr/bin/battop");
+
+    if (cand[0]) {
+        char *const argv[] = { "underterm", "-T", "battop", "-e", cand, NULL };
+        spawn_argv_detached(argv);
+        return;
+    }
+    char *const argv[] = { "underterm", "-T", "btop", "-e", "btop", NULL };
+    spawn_argv_detached(argv);
 }
 
 /* Tracked abandoned children (e.g. setuid or slow-exiting helpers) reaped in main loop. */
@@ -3569,6 +3594,7 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
             Color dc = with_alpha(g_pal.fg, 0.78 * bat_e);
             double bx0 = x;
             double dx = x + bat_w;
+            double bat_click_w = bat_w;
             draw_layout_left_vcenter(cr, l_bat, x, cy, g_pal.fg);
             if (bat_e > 0.001) {
                 cairo_save(cr);
@@ -3578,6 +3604,8 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
                     dx += g_cfg.drawer_val_gap;
                     draw_layout_left_vcenter(cr, l_bat_d, dx, cy, dc);
                     dx += bat_dw;
+                    if (bat_e > 0.15)
+                        bat_click_w = (dx - bx0);
                 }
                 if (l_bl) {
                     dx += g_cfg.drawer_gap;
@@ -3605,8 +3633,11 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
                 }
                 cairo_restore(cr);
             }
+            /* HIT_BAT covers strictly the battery icon + percentage number; HIT_BAT_DRAWER keeps hover open across the drawer. */
             if (g_nhits < MAX_HITS)
-                g_hits[g_nhits++] = (HitBox){ bx0 - 4.0, 0, bat_mod_w + 8.0, hdr_h, HIT_BAT, 0 };
+                g_hits[g_nhits++] = (HitBox){ bx0 - 4.0, 0, bat_click_w + 8.0, hdr_h, HIT_BAT, 0 };
+            if (g_nhits < MAX_HITS)
+                g_hits[g_nhits++] = (HitBox){ bx0 - 4.0, 0, bat_mod_w + 8.0, hdr_h, HIT_BAT_DRAWER, 0 };
             x += bat_mod_w;
         }
 
@@ -3947,7 +3978,7 @@ static void update_hover(void) {
                                           h->kind == HIT_CC_MEDIA_TOGGLE ||
                                           h->kind == HIT_CC_MEDIA_NEXT))));
     bool new_net = (h && h->kind == HIT_NET);
-    bool new_bat = (h && (h->kind == HIT_BAT || h->kind == HIT_BL || h->kind == HIT_PROFILE));
+    bool new_bat = (h && (h->kind == HIT_BAT || h->kind == HIT_BAT_DRAWER || h->kind == HIT_BL || h->kind == HIT_PROFILE));
     if (new_ws != g_ws_hover) {
         g_ws_hover = new_ws;
         for (int i = 0; i < MAX_TAGS; i++)
@@ -4100,7 +4131,7 @@ static void ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint
         } else if (h->kind == HIT_PROFILE) {
             cycle_profile();
         } else if (h->kind == HIT_BAT) {
-            ipc_send_cmd("mode toggle\n");
+            open_battery_monitor();
         } else if (h->kind == HIT_LN_APPS) {
             ln_switch_mode(0);
         } else if (h->kind == HIT_LN_RUN) {
