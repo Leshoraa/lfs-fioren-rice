@@ -90,6 +90,7 @@ typedef struct OutputLock {
     struct wl_surface *surface;
     struct ext_session_lock_surface_v1 *lock_surface;
     struct wl_callback *frame_cb;
+    double frame_cb_ts;
     int w, h;
     bool configured;
     ShmBuf bufs[2];
@@ -126,7 +127,7 @@ static Theme g_theme;
 static char g_user[64] = "user";
 static char g_host[32] = "LFS";
 static char g_wp_path[512] = "";
-static char g_media[192] = "";
+static char g_media[256] = "";
 static char g_media_artist[96] = "";
 static char g_media_title[128] = "";
 static char g_media_art_url[512] = "";
@@ -207,6 +208,7 @@ static double g_caret_t0 = 0.0;
 static double g_last_orbit_draw = -100.0;
 static int g_last_min = -1;
 static bool g_dirty = true;
+static bool g_buf_starved = false;
 
 /* Cached Pango font descriptions / layouts inside password & media drawer */
 static void mark_all_static_dirty(void) {
@@ -680,7 +682,7 @@ static void lock_art_ensure(void) {
 
 static void refresh_media(void) {
     g_media_poll_ts = now_sec();
-    char prev_line[192], prev_art[512];
+    char prev_line[256], prev_art[512];
     bool prev_play = g_media_playing;
     snprintf(prev_line, sizeof(prev_line), "%s", g_media);
     snprintf(prev_art, sizeof(prev_art), "%s", g_media_art_url);
@@ -945,12 +947,30 @@ static bool fast_anim_active(double now) {
     if (g_unlocking) return true;
     if (now - g_start_ts < 0.36) return true;
     if (g_shake_ts > 0.0 && now - g_shake_ts < 0.48) return true;
-    if (g_media_anim_ts >= 0.0 || g_err_ts >= 0.0 || g_focus_ts >= 0.0) return true;
-    /* Only run high-rate caret/bullet animation briefly while typing; idle caret ticks at ~4 Hz. */
+    if (g_media_anim_ts >= 0.0 && now - g_media_anim_ts < 0.24) return true;
+    if (g_err_ts >= 0.0 && now - g_err_ts < 0.36) return true;
+    if (g_focus_ts >= 0.0 && now - g_focus_ts < 0.24) return true;
+    /* Only run high-rate caret/bullet animation briefly while typing; idle caret ticks at ~2 Hz. */
     if (g_pw_len > 0 && now - g_last_key_ts < 1.2) return true;
     for (int i = 0; i < MAX_SHOW_DOTS; i++)
         if (g_bullet_ts[i] > 0.0 && now - g_bullet_ts[i] < 0.24) return true;
     return false;
+}
+
+static bool any_pending_frame_cb(double now, bool expire_stale) {
+    bool any = false;
+    OutputLock *ol;
+    wl_list_for_each(ol, &g_outputs, link) {
+        if (!ol->frame_cb) continue;
+        if (expire_stale && ol->frame_cb_ts > 0.0 && now - ol->frame_cb_ts >= 0.25) {
+            wl_callback_destroy(ol->frame_cb);
+            ol->frame_cb = NULL;
+            ol->frame_cb_ts = 0.0;
+            continue;
+        }
+        any = true;
+    }
+    return any;
 }
 
 static void media_pill_rect(double *ox, double *oy, double *ow, double *oh) {
@@ -1515,6 +1535,10 @@ static void buf_release(void *data, struct wl_buffer *wl_buf) {
     (void)wl_buf;
     ShmBuf *b = data;
     b->busy = false;
+    if (g_buf_starved) {
+        g_buf_starved = false;
+        g_dirty = true;
+    }
 }
 static const struct wl_buffer_listener g_buf_listener = { .release = buf_release };
 
@@ -1564,7 +1588,10 @@ static void on_frame_done(void *data, struct wl_callback *cb, uint32_t t) {
     (void)t;
     OutputLock *ol = data;
     wl_callback_destroy(cb);
-    if (ol->frame_cb == cb) ol->frame_cb = NULL;
+    if (ol->frame_cb == cb) {
+        ol->frame_cb = NULL;
+        ol->frame_cb_ts = 0.0;
+    }
     if (fast_anim_active(now_sec())) g_dirty = true;
 }
 static const struct wl_callback_listener g_frame_cb_l = { .done = on_frame_done };
@@ -1588,7 +1615,10 @@ static void ensure_caches(OutputLock *ol) {
 static void render_output(OutputLock *ol, bool need_cb) {
     if (!ol->configured || !ol->lock_surface || ol->w <= 0 || ol->h <= 0) return;
     ShmBuf *b = acquire_buf(ol);
-    if (!b) return;
+    if (!b) {
+        g_buf_starved = true;
+        return;
+    }
 
     ensure_caches(ol);
 
@@ -1878,6 +1908,7 @@ static void render_output(OutputLock *ol, bool need_cb) {
 
     if (need_cb && !ol->frame_cb) {
         ol->frame_cb = wl_surface_frame(ol->surface);
+        ol->frame_cb_ts = now;
         wl_callback_add_listener(ol->frame_cb, &g_frame_cb_l, ol);
     }
     wl_surface_commit(ol->surface);
@@ -2009,6 +2040,7 @@ static void power_mode_cb(void *data, struct zwlr_output_power_v1 *p, uint32_t m
         if (ol && ol->frame_cb) {
             wl_callback_destroy(ol->frame_cb);
             ol->frame_cb = NULL;
+            ol->frame_cb_ts = 0.0;
         }
         refresh_sys_info(true);
         mark_all_static_dirty();
@@ -2047,6 +2079,7 @@ static void set_all_outputs_power(bool on) {
             /* Never leave a stale frame_cb hanging across DPMS-OFF / s2idle resume. */
             wl_callback_destroy(ol->frame_cb);
             ol->frame_cb = NULL;
+            ol->frame_cb_ts = 0.0;
         }
         if (ol->power) {
             zwlr_output_power_v1_set_mode(
@@ -2562,10 +2595,8 @@ int main(void) {
             g_dirty = true;
         }
 
-        bool any_cb = false;
-        wl_list_for_each(ol, &g_outputs, link)
-            if (ol->frame_cb) any_cb = true;
-
+        update_anims(now);
+        bool any_cb = !g_dpms_off && any_pending_frame_cb(now, true);
         bool fast = !g_dpms_off && fast_anim_active(now);
 
         if (!g_dpms_off && !g_unlocking && !fast && g_pw_len == 0 && !g_wrong &&
@@ -2576,13 +2607,12 @@ int main(void) {
         if (!g_dpms_off && g_dirty && (!fast || !any_cb)) {
             g_dirty = false;
             render_all();
-            any_cb = false;
-            wl_list_for_each(ol, &g_outputs, link)
-                if (ol->frame_cb) any_cb = true;
+            any_cb = any_pending_frame_cb(now_sec(), false);
         }
 
         /* Clean event/vsync sleep — 0% CPU when idle or DPMS-off. */
         int poll_ms = 5000;
+        bool caret_tick = false;
         if (g_dpms_off) {
             poll_ms = (g_media_art_pid > 0) ? 2000 : 60000;
         } else if (fast && any_cb) {
@@ -2591,7 +2621,7 @@ int main(void) {
             poll_ms = 16;
         } else if (g_pw_len > 0) {
             poll_ms = 500;
-            g_dirty = true;
+            caret_tick = true;
         } else if (tm) {
             int secs_left = 60 - tm->tm_sec;
             poll_ms = (secs_left > 0 ? secs_left : 1) * 1000 + 20;
@@ -2631,10 +2661,17 @@ int main(void) {
             }
         }
         if (wl_fatal) break;
-        /* If dispatching pending events dirtied UI, unlocked, or triggered DPMS, render now. */
-        if (!g_running || g_dpms_req_off || (!g_dpms_off && g_dirty)) {
-            wl_display_cancel_read(g_dpy);
-            continue;
+        /* If dispatching pending events unlocked, requested DPMS, or dirtied UI that can render now,
+         * loop immediately. Never skip poll() when fast && any_cb is blocking render (prevents livelock). */
+        {
+            double dnow = now_sec();
+            update_anims(dnow);
+            bool d_any_cb = !g_dpms_off && any_pending_frame_cb(dnow, true);
+            bool d_fast = !g_dpms_off && fast_anim_active(dnow);
+            if (!g_running || g_dpms_req_off || (!g_dpms_off && g_dirty && (!d_fast || !d_any_cb))) {
+                wl_display_cancel_read(g_dpy);
+                continue;
+            }
         }
         bool need_flush = false;
         if (wl_display_flush(g_dpy) < 0) {
@@ -2677,6 +2714,10 @@ int main(void) {
             }
         } else {
             wl_display_cancel_read(g_dpy);
+        }
+        if (caret_tick && g_pw_len > 0 && !g_dpms_off &&
+            (pr == 0 || now_sec() - g_last_orbit_draw >= 0.48)) {
+            g_dirty = true;
         }
     }
 

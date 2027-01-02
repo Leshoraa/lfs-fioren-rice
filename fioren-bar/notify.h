@@ -1293,13 +1293,22 @@ static bool nt_dock_has_drain(void) {
     return false;
 }
 
+static bool nt_dock_has_fast_drain(void) {
+    if (!g_cfg.dock_mode || !g_cfg.notify_drain_bar || g_ntoasts <= 0) return false;
+    for (int i = 0; i < g_ntoasts; i++) {
+        if (g_toasts[i].duration > 0.0 && g_toasts[i].duration <= 30.0)
+            return true;
+    }
+    return false;
+}
+
 static bool nt_dock_needs_frame(void) {
     if (!g_cfg.dock_mode) return false;
     if (g_dock_h_spr.active || g_dock_w_spr.active ||
         g_dock_a_spr.active || g_dock_ghost_a.active) return true;
     if (g_osd.active && fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05) return true;
-    /* Drain bar updates at 10 Hz via nt_poll_ms() instead of spinning at 60 FPS for up to 1h. */
-    return false;
+    /* Smooth vsync-paced drain bar for normal toasts (<=30s); longer toasts tick at 4 Hz. */
+    return nt_dock_has_fast_drain();
 }
 
 static int nt_poll_ms(void) {
@@ -1317,8 +1326,10 @@ static int nt_poll_ms(void) {
             if (ms > 500) ms = 500;
             return ms;
         }
+        if (nt_dock_has_fast_drain())
+            return 16;
         if (nt_dock_has_drain())
-            return 100;
+            return 250;
         if (g_ntoasts > 0) {
             int best = 500;
             for (int i = 0; i < g_ntoasts; i++) {
@@ -1399,7 +1410,12 @@ static void nt_tick_and_render(void) {
             for (int i = g_ntoasts - 1; i >= 0; i--) {
                 if (now >= g_toasts[i].expire_at) nt_remove_toast_at(i, 1);
             }
-            if (nt_dock_has_drain() && (now - g_nt_last_drain_draw) >= 0.095) {
+            if (nt_dock_has_fast_drain()) {
+                if (!g_frame_cb || now - g_last_render_ts >= 0.05) {
+                    g_nt_last_drain_draw = now;
+                    g_dirty = true;
+                }
+            } else if (nt_dock_has_drain() && (now - g_nt_last_drain_draw) >= 0.24) {
                 g_nt_last_drain_draw = now;
                 g_dirty = true;
             }

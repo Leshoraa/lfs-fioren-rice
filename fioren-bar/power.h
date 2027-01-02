@@ -51,6 +51,7 @@ static void pwr_exec(int idx) {
             "sleep 0.25; "
             "fi; "
             "pkill -USR1 -x fioren-lock 2>/dev/null || true; "
+            "sleep 0.15; "
             "fi; "
             "if command -v doas >/dev/null 2>&1 && doas -n /usr/local/sbin/fioren-suspend 2>/dev/null; then :; "
             "elif [ -w /sys/power/state ]; then "
