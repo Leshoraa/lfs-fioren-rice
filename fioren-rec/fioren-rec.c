@@ -1064,6 +1064,10 @@ static void sc_ready(void *data, struct zwlr_screencopy_frame_v1 *frame,
 
     int64_t min_step = (r->target_fps > 0) ? (1000000LL / r->target_fps - 2500LL) : 0;
     int idx = r->cap_idx;
+    if (idx < 0 || idx >= SLOT_COUNT) {
+        if (!atomic_load_explicit(&g_stop, memory_order_relaxed)) request_next_frame(r);
+        return;
+    }
     if (r->last_cap_pts_us < 0 || (pts_us - r->last_cap_pts_us) >= min_step) {
         r->last_cap_pts_us = pts_us;
         r->slots[idx].y_invert = r->cur_y_invert;
@@ -1093,9 +1097,10 @@ static void sc_failed(void *data, struct zwlr_screencopy_frame_v1 *frame) {
     if (r->cur_frame == frame) r->cur_frame = NULL;
     r->frame_pending = false;
     r->frame_copy_sent = false;
-    if (release_cap) {
+    if (release_cap && idx >= 0 && idx < SLOT_COUNT) {
         pthread_mutex_lock(&r->handoff_mtx);
         r->slot_busy[idx] = false;
+        r->cap_idx = -1;
         pthread_mutex_unlock(&r->handoff_mtx);
     }
     /* Exponential backoff + cap so DPMS/lock/unplug never triggers a 100% CPU IPC storm. */
@@ -1297,7 +1302,7 @@ static int wait_and_finish_child(pid_t child, const char *out_path, int target_f
             if (errno == EINTR) continue;
             break;
         }
-        struct timespec ts = { 0, 25000000 }; /* 25 ms */
+        struct timespec ts = { 0, 100000000 }; /* 100 ms; wakes immediately on SIGINT/SIGTERM EINTR */
         nanosleep(&ts, NULL);
     }
 
@@ -1697,7 +1702,9 @@ static int run_record(const char *opt_out, int fps, int crf, bool want_audio, bo
 
     double elapsed = (double)(mono_us() - t_wall_start) / 1e6;
     struct stat fst;
-    bool saved_ok = (!r.enc_failed && r.frames_encoded > 0 && stat(r.out_path, &fst) == 0 && fst.st_size > 0);
+    /* Preserve finalized partial recordings when frames were written even if a late
+     * error or resolution change stopped the encoder early. */
+    bool saved_ok = (r.frames_encoded > 0 && stat(r.out_path, &fst) == 0 && fst.st_size > 0);
     if (saved_ok) {
         const char *base = strrchr(r.out_path, '/');
         base = base ? base + 1 : r.out_path;

@@ -100,6 +100,9 @@ typedef struct {
     guint reg_id;
     guint watch_id;
     guint idle_id;
+    guint kill_id;
+    guint stdout_grace_id;
+    guint owner_watch_id;
     guint32 idle_code;
     GPid pid;
     int exit_status;
@@ -212,6 +215,18 @@ static void req_free(PortalReq *r) {
         g_source_remove(r->idle_id);
         r->idle_id = 0;
     }
+    if (r->kill_id) {
+        g_source_remove(r->kill_id);
+        r->kill_id = 0;
+    }
+    if (r->stdout_grace_id) {
+        g_source_remove(r->stdout_grace_id);
+        r->stdout_grace_id = 0;
+    }
+    if (r->owner_watch_id) {
+        g_bus_unwatch_name(r->owner_watch_id);
+        r->owner_watch_id = 0;
+    }
     if (r->watch_id) {
         g_source_remove(r->watch_id);
         r->watch_id = 0;
@@ -265,6 +280,30 @@ static void emit_response(PortalReq *r, guint32 code, char **uris, gsize nuris) 
     g_dbus_connection_flush(g_conn, NULL, NULL, NULL);
 }
 
+static gboolean on_kill_escalate(gpointer user_data) {
+    PortalReq *r = user_data;
+    r->kill_id = 0;
+    if (!r->finished && r->pid > 0)
+        kill(r->pid, SIGKILL);
+    return G_SOURCE_REMOVE;
+}
+
+static void cancel_picker_req(PortalReq *r) {
+    if (!r || r->closed) return;
+    r->closed = true;
+    if (!r->finished && r->pid > 0) {
+        kill(r->pid, SIGTERM);
+        if (!r->kill_id)
+            r->kill_id = g_timeout_add_seconds(2, on_kill_escalate, r);
+    }
+}
+
+static void on_req_owner_vanished(GDBusConnection *conn, const char *name, gpointer user_data) {
+    (void)conn; (void)name;
+    PortalReq *r = user_data;
+    cancel_picker_req(r);
+}
+
 static void on_req_method(GDBusConnection *conn, const char *sender, const char *path,
                           const char *iface, const char *method, GVariant *params,
                           GDBusMethodInvocation *inv, gpointer user_data) {
@@ -277,9 +316,7 @@ static void on_req_method(GDBusConnection *conn, const char *sender, const char 
                 inv, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED, "Not request owner");
             return;
         }
-        r->closed = true;
-        if (!r->finished && r->pid > 0)
-            kill(r->pid, SIGTERM);
+        cancel_picker_req(r);
         g_dbus_method_invocation_return_value(inv, NULL);
         return;
     }
@@ -342,13 +379,37 @@ static gboolean on_picker_stdout(GIOChannel *ch, GIOCondition cond, gpointer use
     return G_SOURCE_REMOVE;
 }
 
+static gboolean on_stdout_grace_timeout(gpointer user_data) {
+    PortalReq *r = user_data;
+    r->stdout_grace_id = 0;
+    if (r->finished) return G_SOURCE_REMOVE;
+    /* A grandchild inherited kdialog stdout: detach watch so PortalReq & idle exit never leak. */
+    if (r->stdout_watch) {
+        g_source_remove(r->stdout_watch);
+        r->stdout_watch = 0;
+    }
+    if (r->stdout_ch) {
+        g_io_channel_unref(r->stdout_ch);
+        r->stdout_ch = NULL;
+    }
+    r->stdout_done = true;
+    maybe_finish_picker(r);
+    return G_SOURCE_REMOVE;
+}
+
 static void on_child_exit(GPid pid, gint status, gpointer user_data) {
     PortalReq *r = user_data;
     r->watch_id = 0;
+    if (r->kill_id) {
+        g_source_remove(r->kill_id);
+        r->kill_id = 0;
+    }
     g_spawn_close_pid(pid);
     r->pid = 0;
     r->exit_status = status;
     r->child_done = true;
+    if (!r->stdout_done && !r->stdout_grace_id)
+        r->stdout_grace_id = g_timeout_add(500, on_stdout_grace_timeout, r);
     maybe_finish_picker(r);
 }
 
@@ -727,7 +788,7 @@ static void on_open_uri_method(GDBusConnection *conn, const char *sender, const 
         bool ok = false;
         GDBusMessage *msg = g_dbus_method_invocation_get_message(inv);
         GUnixFDList *fd_list = msg ? g_dbus_message_get_unix_fd_list(msg) : NULL;
-        if (fd_list && fd_idx >= 0) {
+        if (fd_list && fd_idx >= 0 && fd_idx < g_unix_fd_list_get_length(fd_list)) {
             int fd = g_unix_fd_list_get(fd_list, fd_idx, NULL);
             if (fd >= 0) {
                 char proc_link[64], target[PATH_MAX];
@@ -795,6 +856,7 @@ static void on_portal_method(GDBusConnection *conn, const char *sender, const ch
     bool is_kdialog = false;
     char *picker = find_file_picker(&is_kdialog);
     if (!picker) {
+        if (opts) g_variant_unref(opts);
         g_free(start_dir);
         g_free(save_name);
         g_dbus_method_invocation_return_error(
@@ -880,13 +942,16 @@ static void on_portal_method(GDBusConnection *conn, const char *sender, const ch
                                   NULL, NULL, &r->pid, NULL, &out_fd, NULL, &serr)) {
         g_clear_error(&serr);
         g_ptr_array_free(argv, TRUE);
-        emit_response(r, 2, NULL, 0);
-        req_free(r);
-        if (g_active_reqs > 0) g_active_reqs--;
-        schedule_idle_exit();
+        r->idle_code = 2;
+        r->idle_id = g_idle_add(emit_deferred_response_idle, r);
         return;
     }
     g_ptr_array_free(argv, TRUE);
+    if (r->sender && r->sender[0]) {
+        r->owner_watch_id = g_bus_watch_name_on_connection(
+            conn, r->sender, G_BUS_NAME_WATCHER_FLAGS_NONE,
+            NULL, on_req_owner_vanished, r, NULL);
+    }
     int fl = fcntl(out_fd, F_GETFL, 0);
     if (fl >= 0) fcntl(out_fd, F_SETFL, fl | O_NONBLOCK);
     r->stdout_ch = g_io_channel_unix_new(out_fd);

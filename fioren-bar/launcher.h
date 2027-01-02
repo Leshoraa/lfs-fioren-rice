@@ -138,20 +138,11 @@ static void ln_free_wp(void) {
     ln_drop_wp_surf();
 }
 
-static bool ln_has_name_lc(const char *lc) {
-    for (int i = 0; i < g_ln_nall; i++) {
-        if (!strcmp(g_ln_all[i].name_lc, lc))
-            return true;
-    }
-    return false;
-}
-
-static void ln_push_entry(const char *name, const char *exec, const char *icon,
-                          const char *tag, bool terminal) {
+static void ln_push_entry_raw(const char *name, const char *exec, const char *icon,
+                              const char *tag, bool terminal) {
     if (!name[0] || !exec[0]) return;
     char lc[96];
     ln_str_lower(name, lc, sizeof(lc));
-    if (ln_has_name_lc(lc)) return;
     if (g_ln_nall >= g_ln_cap) {
         int ncap = g_ln_cap ? g_ln_cap * 2 : 64;
         LnEntry *nb = realloc(g_ln_all, (size_t)ncap * sizeof(*nb));
@@ -168,9 +159,25 @@ static void ln_push_entry(const char *name, const char *exec, const char *icon,
     e->terminal = terminal;
 }
 
+static void ln_push_entry(const char *name, const char *exec, const char *icon,
+                          const char *tag, bool terminal) {
+    ln_push_entry_raw(name, exec, icon, tag, terminal);
+}
+
 static int ln_cmp_entry(const void *a, const void *b) {
     const LnEntry *ea = a, *eb = b;
     return strcmp(ea->name_lc, eb->name_lc);
+}
+
+static void ln_sort_and_dedup(void) {
+    if (g_ln_nall <= 1) return;
+    qsort(g_ln_all, (size_t)g_ln_nall, sizeof(*g_ln_all), ln_cmp_entry);
+    int w = 1;
+    for (int i = 1; i < g_ln_nall; i++) {
+        if (strcmp(g_ln_all[i].name_lc, g_ln_all[w - 1].name_lc) != 0)
+            g_ln_all[w++] = g_ln_all[i];
+    }
+    g_ln_nall = w;
 }
 
 static void ln_strip_field_codes(const char *src, char *dst, size_t cap) {
@@ -373,8 +380,7 @@ static void ln_scan_apps(void) {
         snprintf(buf, sizeof(buf), "%s/applications", tok);
         ln_scan_desktop_dir(buf);
     }
-    if (g_ln_nall > 1)
-        qsort(g_ln_all, (size_t)g_ln_nall, sizeof(*g_ln_all), ln_cmp_entry);
+    ln_sort_and_dedup();
     g_ln_cache_mode = 0;
     g_ln_cache_sig = sig;
 }
@@ -412,8 +418,7 @@ static void ln_scan_run(void) {
         }
         closedir(d);
     }
-    if (g_ln_nall > 1)
-        qsort(g_ln_all, (size_t)g_ln_nall, sizeof(*g_ln_all), ln_cmp_entry);
+    ln_sort_and_dedup();
     g_ln_cache_mode = 1;
     g_ln_cache_sig = sig;
 }
@@ -624,6 +629,41 @@ static uint32_t *ln_wp_load_cache(const char *path, int dw, int dh) {
     return px;
 }
 
+typedef struct { char name[128]; time_t mtime; } LnCacheEnt;
+static int ln_cache_cmp(const void *a, const void *b) {
+    const LnCacheEnt *ea = a, *eb = b;
+    return (ea->mtime < eb->mtime) ? -1 : (ea->mtime > eb->mtime ? 1 : 0);
+}
+
+static void ln_wp_prune_cache(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    LnCacheEnt ents[256];
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) && n < 256) {
+        if (strncmp(de->d_name, "ln_", 3) != 0) continue;
+        size_t nl = strlen(de->d_name);
+        if (nl < 7 || strcmp(de->d_name + nl - 4, ".raw") != 0) continue;
+        char fp[384];
+        snprintf(fp, sizeof(fp), "%s/%.120s", dir, de->d_name);
+        struct stat st;
+        if (lstat(fp, &st) == 0 && S_ISREG(st.st_mode)) {
+            snprintf(ents[n].name, sizeof(ents[n].name), "%.127s", de->d_name);
+            ents[n].mtime = st.st_mtime;
+            n++;
+        }
+    }
+    closedir(d);
+    if (n <= 48) return;
+    qsort(ents, (size_t)n, sizeof(ents[0]), ln_cache_cmp);
+    for (int i = 0; i < n - 48; i++) {
+        char fp[384];
+        snprintf(fp, sizeof(fp), "%.250s/%.127s", dir, ents[i].name);
+        unlink(fp);
+    }
+}
+
 static void ln_wp_save_cache(const char *path, int dw, int dh, const uint32_t *px) {
     struct stat st;
     if (stat(path, &st) != 0) return;
@@ -648,6 +688,7 @@ static void ln_wp_save_cache(const char *path, int dw, int dh, const uint32_t *p
     if (fclose(f) != 0) ok = false;
     if (ok) {
         if (rename(tmp, cp) != 0) unlink(tmp);
+        else ln_wp_prune_cache(dir);
     } else {
         unlink(tmp);
     }
@@ -655,6 +696,11 @@ static void ln_wp_save_cache(const char *path, int dw, int dh, const uint32_t *p
 
 static uint32_t *ln_wp_decode_resize(const char *path, int dw, int dh) {
     int iw = 0, ih = 0, comp = 0;
+    if (!stbi_info(path, &iw, &ih, &comp) ||
+        iw <= 0 || ih <= 0 || iw > 16384 || ih > 16384 ||
+        (uint64_t)iw * (uint64_t)ih > 67108864ULL) {
+        return NULL;
+    }
     unsigned char *px = stbi_load(path, &iw, &ih, &comp, 4);
     if (!px || iw <= 0 || ih <= 0) {
         if (px) stbi_image_free(px);
@@ -1117,10 +1163,8 @@ static bool ln_is_chromium_app(const char *cmd) {
                 size_t nr = fread(buf, 1, cap, f);
                 buf[nr] = 0;
                 bool hit = (memmem(buf, nr, "NIXOS_OZONE_WL", 14) != NULL) ||
-                           (memmem(buf, nr, "ozone-platform", 14) != NULL) ||
-                           (memmem(buf, nr, "chrome-sandbox", 14) != NULL) ||
-                           (memmem(buf, nr, "electron", 8) != NULL) ||
-                           (memmem(buf, nr, "chromium", 8) != NULL);
+                           (memmem(buf, nr, "--ozone-platform", 16) != NULL) ||
+                           (memmem(buf, nr, "chrome-sandbox", 14) != NULL);
                 free(buf);
                 fclose(f);
                 if (hit) return true;
@@ -1143,32 +1187,94 @@ static bool ln_is_chromium_app(const char *cmd) {
     return false;
 }
 
-static void ln_launch_selected(void) {
-    char cmd[512] = "";
-    bool is_term = false;
-    if (g_ln_nfilt > 0 && g_ln_sel >= 0 && g_ln_sel < g_ln_nfilt) {
-        const LnEntry *e = &g_ln_all[g_ln_filt[g_ln_sel]];
-        is_term = e->terminal;
-        if (e->terminal)
-            snprintf(cmd, sizeof(cmd), "underterm -e %s", e->exec);
-        else
-            snprintf(cmd, sizeof(cmd), "%s", e->exec);
-    } else if (g_ln_mode == 1 && g_ln_query[0]) {
-        snprintf(cmd, sizeof(cmd), "%s", g_ln_query);
-    }
-    if (cmd[0]) {
-        if (!is_term && ln_is_chromium_app(cmd)) {
-            if (!strstr(cmd, "--ozone-platform")) {
-                size_t len = strlen(cmd);
-                snprintf(cmd + len, sizeof(cmd) - len, " --ozone-platform-hint=auto");
+/* Parse a Desktop Entry Exec= line into argv[] without invoking /bin/sh -c. */
+static int ln_parse_exec_argv(const char *cmd, char *storage, size_t stor_cap,
+                              char *argv[], int max_args) {
+    int argc = 0;
+    size_t out = 0;
+    const char *p = cmd;
+    while (*p && argc + 1 < max_args) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        if (out + 1 >= stor_cap) break;
+        argv[argc++] = storage + out;
+        char q = 0;
+        while (*p) {
+            if (!q && (*p == ' ' || *p == '\t')) break;
+            if (!q && (*p == '"' || *p == '\'')) { q = *p++; continue; }
+            if (q && *p == q) { q = 0; p++; continue; }
+            if (*p == '\\' && q != '\'' && p[1]) {
+                p++;
+                if (out + 1 < stor_cap) storage[out++] = *p++;
+                continue;
             }
-            if (access("/proc/self/ns/user", F_OK) != 0 && !strstr(cmd, "--no-sandbox")) {
-                size_t len = strlen(cmd);
-                snprintf(cmd + len, sizeof(cmd) - len, " --no-sandbox");
-            }
+            if (out + 1 < stor_cap) storage[out++] = *p++;
+            else p++;
         }
+        if (out < stor_cap) storage[out++] = 0;
+    }
+    argv[argc] = NULL;
+    return argc;
+}
+
+static bool ln_argv_has_prefix(char *const argv[], int argc, const char *pref) {
+    size_t plen = strlen(pref);
+    for (int i = 1; i < argc; i++) {
+        if (strncmp(argv[i], pref, plen) == 0) return true;
+    }
+    return false;
+}
+
+static void ln_launch_selected(void) {
+    char stor[1024];
+    char *argv[64];
+    int argc = 0;
+    bool is_term = false;
+    bool from_entry = false;
+    const LnEntry *ent = NULL;
+
+    if (g_ln_nfilt > 0 && g_ln_sel >= 0 && g_ln_sel < g_ln_nfilt) {
+        ent = &g_ln_all[g_ln_filt[g_ln_sel]];
+        is_term = ent->terminal;
+        from_entry = true;
+        if (is_term) {
+            argv[argc++] = "underterm";
+            argv[argc++] = "-e";
+        }
+        if (g_ln_mode == 1) {
+            /* Run-mode entry from $PATH: exec raw filename directly (zero shell parsing). */
+            snprintf(stor, sizeof(stor), "%s", ent->exec);
+            argv[argc++] = stor;
+            argv[argc] = NULL;
+        } else {
+            int n = ln_parse_exec_argv(ent->exec, stor, sizeof(stor), argv + argc, 60 - argc);
+            argc += n;
+            argv[argc] = NULL;
+        }
+    } else if (g_ln_mode == 1 && g_ln_query[0]) {
+        /* Explicit user command in Run mode: use shell only when shell metacharacters are present. */
+        if (strpbrk(g_ln_query, "|&;<>()$`") != NULL) {
+            char qcopy[256];
+            snprintf(qcopy, sizeof(qcopy), "%s", g_ln_query);
+            ln_close();
+            spawn_cmd(qcopy);
+            return;
+        }
+        argc = ln_parse_exec_argv(g_ln_query, stor, sizeof(stor), argv, 60);
+    }
+
+    if (argc > 0 && argv[0] && argv[0][0]) {
+        if (!is_term && ln_is_chromium_app(argv[0])) {
+            if (!ln_argv_has_prefix(argv, argc, "--ozone-platform") && argc < 61)
+                argv[argc++] = "--ozone-platform-hint=auto";
+            if (access("/proc/self/ns/user", F_OK) != 0 &&
+                !ln_argv_has_prefix(argv, argc, "--no-sandbox") && argc < 62)
+                argv[argc++] = "--no-sandbox";
+            argv[argc] = NULL;
+        }
+        (void)from_entry;
         ln_close();
-        spawn_cmd(cmd);
+        spawn_argv_detached(argv);
     }
 }
 

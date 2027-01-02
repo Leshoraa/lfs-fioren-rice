@@ -145,9 +145,47 @@ launch_scheme_from_desktop() {
             ' "$df" 2>/dev/null; then
                 exec_line="$(sed -n 's/^Exec=//p' "$df" | head -n 1)"
                 [ -n "$exec_line" ] || continue
-                # Parse Exec= token-by-token safely without eval, replacing %u/%U/%f/%F.
+                # Parse Exec= safely: disable globbing, and use Python shlex when quotes/escapes exist
+                # so paths containing spaces are preserved without eval.
+                case "$exec_line" in
+                    *\"*|*\'*|*\\*)
+                        if command -v python3 >/dev/null 2>&1; then
+                            python3 - "$exec_line" "$uri" "${HOME:-}" <<'PYEOF'
+import os, shlex, subprocess, sys
+exec_line, uri, home = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    parts = shlex.split(exec_line)
+except ValueError:
+    sys.exit(1)
+if not parts:
+    sys.exit(1)
+cmd_bin = parts[0]
+if not cmd_bin.startswith("/") and home:
+    cand = os.path.join(home, ".local", "bin", cmd_bin)
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        cmd_bin = cand
+out = [cmd_bin]
+inserted = False
+for a in parts[1:]:
+    if a in ("%u", "%U", "%f", "%F"):
+        out.append(uri)
+        inserted = True
+    elif a in ("%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"):
+        continue
+    else:
+        out.append(a)
+if not inserted:
+    out.append(uri)
+subprocess.Popen(out, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+PYEOF
+                            exit 0
+                        fi
+                        ;;
+                esac
+                set -f
                 # shellcheck disable=SC2086
                 set -- $exec_line
+                set +f
                 cmd_bin="${1:-}"
                 [ -n "$cmd_bin" ] || continue
                 shift

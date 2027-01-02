@@ -202,6 +202,8 @@ def read_wpa_config():
         sm = re.search(r'^\s*ssid="((?:[^"\\]|\\.)*)"', body, re.M)
         if sm:
             ssid = unescape_wpa_ssid(sm.group(1))
+            if ssid in blocks and blocks[ssid] != full:
+                opaque.append(blocks[ssid])
             blocks[ssid] = full
         else:
             opaque.append(full)
@@ -434,10 +436,12 @@ def apply_wifi_connect(iface, ssid):
                         if current_ssid(iface) == ssid:
                             associated = True
                             break
+                    # Always re-enable backup saved networks (even on failed/timed-out connect)
+                    # so auto-reconnect survives suspend/roaming.
+                    for other in all_ids:
+                        if other != nid:
+                            wpa_cli(iface, "enable_network", other, timeout=3)
                     if associated:
-                        for other in all_ids:
-                            if other != nid:
-                                wpa_cli(iface, "enable_network", other, timeout=3)
                         wpa_cli(iface, "save_config", timeout=4)
 
     if not used_live:

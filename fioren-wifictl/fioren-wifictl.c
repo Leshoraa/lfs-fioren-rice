@@ -346,14 +346,15 @@ static bool valid_eap_method(const char *s) {
                  !strcasecmp(s, "TLS") || !strcasecmp(s, "PWD"));
 }
 
-static bool valid_ca_cert_path(const char *p) {
+static bool valid_ca_cert_path(const char *p, char *resolved_out, size_t out_cap) {
+    if (resolved_out && out_cap > 0) resolved_out[0] = 0;
     if (!p || p[0] != '/') return false;
     if (strstr(p, "..") != NULL) return false;
     for (const unsigned char *c = (const unsigned char *)p; *c; c++) {
         if (*c < 0x20 || *c == 0x7f) return false;
     }
-    /* Resolve symlinks first so a user symlink (e.g. /tmp/x.pem -> /etc/shadow)
-     * can never point wpa_supplicant at sensitive root-readable files. */
+    /* Resolve symlinks first AND return the canonical path so callers pass the
+     * resolved trusted path (eliminating TOCTOU symlink swaps to /etc/shadow). */
     char resolved[PATH_MAX];
     if (!realpath(p, resolved)) return false;
     bool good_dir = (!strncmp(resolved, "/etc/ssl/certs/", 15) ||
@@ -361,7 +362,27 @@ static bool valid_ca_cert_path(const char *p) {
                      !strncmp(resolved, "/etc/ca-certificates/", 21));
     if (!good_dir) return false;
     struct stat st;
-    return lstat(resolved, &st) == 0 && S_ISREG(st.st_mode);
+    if (lstat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (resolved_out && out_cap > 0) {
+        if (strlen(resolved) >= out_cap) return false;
+        snprintf(resolved_out, out_cap, "%s", resolved);
+    }
+    return true;
+}
+
+static void sanitize_portal_url(const char *raw, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!raw || !raw[0]) return;
+    if (strncasecmp(raw, "http://", 7) != 0 && strncasecmp(raw, "https://", 8) != 0)
+        return;
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)raw; *p && n + 1 < cap; p++) {
+        if (*p <= 0x20 || *p >= 0x7f || *p == '\'' || *p == '"' || *p == '`' || *p == '\\')
+            return;
+        out[n++] = (char)*p;
+    }
+    out[n] = 0;
 }
 
 static void exec_sys_bin(char *const argv[]) {
@@ -520,6 +541,40 @@ static void detect_wifi_label(const char *iface, char *out, size_t cap) {
     snprintf(p, sizeof(p), "/sys/class/net/%s/device/subsystem_device", iface);
     if (read_line_trimmed(p, sdev, sizeof(sdev))) strip_hex_prefix(sdev);
 
+    char cache_path[160] = "";
+    char hw_sig[160] = "";
+    snprintf(hw_sig, sizeof(hw_sig), "%s:%s:%s:%s", ven, dev, sven, sdev);
+    if (ensure_run_dir()) {
+        snprintf(cache_path, sizeof(cache_path), RUN_DIR "/hwlabel.%.31s", iface);
+        int cfd = open(cache_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (cfd >= 0) {
+            struct stat st;
+            if (fstat(cfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid()) {
+                FILE *cf = fdopen(cfd, "r");
+                if (cf) {
+                    char sig_line[160] = "", lbl_line[256] = "";
+                    bool ok = (fgets(sig_line, sizeof(sig_line), cf) != NULL &&
+                               fgets(lbl_line, sizeof(lbl_line), cf) != NULL);
+                    fclose(cf);
+                    if (ok) {
+                        size_t sn = strlen(sig_line);
+                        while (sn > 0 && (sig_line[sn - 1] == '\n' || sig_line[sn - 1] == '\r')) sig_line[--sn] = 0;
+                        size_t ln = strlen(lbl_line);
+                        while (ln > 0 && (lbl_line[ln - 1] == '\n' || lbl_line[ln - 1] == '\r')) lbl_line[--ln] = 0;
+                        if (strcmp(sig_line, hw_sig) == 0 && lbl_line[0]) {
+                            snprintf(out, cap, "%s", lbl_line);
+                            return;
+                        }
+                    }
+                } else {
+                    close(cfd);
+                }
+            } else {
+                close(cfd);
+            }
+        }
+    }
+
     char model[160] = "", sub_model[160] = "";
     FILE *pf = fopen("/usr/share/hwdata/pci.ids", "r");
     if (pf) {
@@ -546,8 +601,8 @@ static void detect_wifi_label(const char *iface, char *out, size_t cap) {
                 }
             } else if (in_dev && line[1] == '\t' && sven[0] && sdev[0]) {
                 char *q = line + 2;
-                char pair[32];
-                snprintf(pair, sizeof(pair), "%s %s", sven, sdev);
+                char pair[68];
+                snprintf(pair, sizeof(pair), "%.31s %.31s", sven, sdev);
                 size_t plen = strlen(pair);
                 if (strncmp(q, pair, plen) == 0 && q[plen] == ' ') {
                     q += plen;
@@ -565,24 +620,32 @@ static void detect_wifi_label(const char *iface, char *out, size_t cap) {
     const char *best = sub_model[0] ? sub_model : model;
     if (best[0]) {
         snprintf(out, cap, "%s \u00b7 %s", iface, best);
-        return;
-    }
-    snprintf(p, sizeof(p), "/sys/class/net/%s/device/uevent", iface);
-    FILE *uf = fopen(p, "r");
-    if (uf) {
-        char line[256];
-        while (fgets(line, sizeof(line), uf)) {
-            if (strncmp(line, "DRIVER=", 7) == 0) {
-                snprintf(drv, sizeof(drv), "%.63s", line + 7);
-                size_t n = strlen(drv);
-                while (n > 0 && (drv[n - 1] == '\n' || drv[n - 1] == '\r')) drv[--n] = 0;
-                break;
+    } else {
+        snprintf(p, sizeof(p), "/sys/class/net/%s/device/uevent", iface);
+        FILE *uf = fopen(p, "r");
+        if (uf) {
+            char line[256];
+            while (fgets(line, sizeof(line), uf)) {
+                if (strncmp(line, "DRIVER=", 7) == 0) {
+                    snprintf(drv, sizeof(drv), "%.63s", line + 7);
+                    size_t n = strlen(drv);
+                    while (n > 0 && (drv[n - 1] == '\n' || drv[n - 1] == '\r')) drv[--n] = 0;
+                    break;
+                }
             }
+            fclose(uf);
         }
-        fclose(uf);
+        if (drv[0]) snprintf(out, cap, "%s \u00b7 %s", iface, drv);
+        else snprintf(out, cap, "%s", iface);
     }
-    if (drv[0]) snprintf(out, cap, "%s \u00b7 %s", iface, drv);
-    else snprintf(out, cap, "%s", iface);
+    if (cache_path[0] && out[0]) {
+        char tmp[192];
+        FILE *cf = open_atomic_tmp(cache_path, tmp, sizeof(tmp), 0600);
+        if (cf) {
+            fprintf(cf, "%s\n%s\n", hw_sig, out);
+            close_and_rename_tmp(cf, tmp, cache_path);
+        }
+    }
 }
 
 static const char *detect_rfkill(const char *iface) {
@@ -763,6 +826,26 @@ static bool wpa_open(WpaCtrl *wc, const char *iface) {
     struct sockaddr_un loc;
     memset(&loc, 0, sizeof(loc));
     loc.sun_family = AF_UNIX;
+    /* Sweep stale ctrl.<pid>.sock left behind by crashed runs. */
+    {
+        DIR *cd = opendir(RUN_DIR);
+        if (cd) {
+            struct dirent *de;
+            while ((de = readdir(cd))) {
+                long old_pid = 0;
+                char tail = 0;
+                if (sscanf(de->d_name, "ctrl.%ld.sock%c", &old_pid, &tail) == 1 &&
+                    old_pid > 1 && old_pid != (long)getpid()) {
+                    if (kill((pid_t)old_pid, 0) < 0 && errno == ESRCH) {
+                        char sp[320];
+                        snprintf(sp, sizeof(sp), RUN_DIR "/%.255s", de->d_name);
+                        unlink(sp);
+                    }
+                }
+            }
+            closedir(cd);
+        }
+    }
     snprintf(wc->local_path, sizeof(wc->local_path), RUN_DIR "/ctrl.%ld.sock", (long)getpid());
     snprintf(loc.sun_path, sizeof(loc.sun_path), "%s", wc->local_path);
     unlink(wc->local_path);
@@ -943,8 +1026,15 @@ static NetMeta *meta_find(const char *ssid, bool create) {
     for (int i = 0; i < g_nmeta; i++) {
         if (strcmp(g_meta[i].ssid, ssid) == 0) return &g_meta[i];
     }
-    if (!create || g_nmeta >= MAX_META) return NULL;
-    NetMeta *m = &g_meta[g_nmeta++];
+    if (!create) return NULL;
+    NetMeta *m = NULL;
+    if (g_nmeta < MAX_META) {
+        m = &g_meta[g_nmeta++];
+    } else {
+        /* Evict oldest entry instead of permanently saturating MAX_META=64 over months. */
+        memmove(&g_meta[0], &g_meta[1], sizeof(g_meta[0]) * (MAX_META - 1));
+        m = &g_meta[MAX_META - 1];
+    }
     memset(m, 0, sizeof(*m));
     snprintf(m->ssid, sizeof(m->ssid), "%.64s", ssid);
     m->autoconnect = 1;
@@ -1191,10 +1281,12 @@ static int http_probe_host_sync(const char *host, const char *path, char *redir_
                 while (*v == ' ' || *v == '\t') v++;
                 char *e = v;
                 while (*e && *e != '\r' && *e != '\n') e++;
+                char raw_loc[256];
                 size_t len = (size_t)(e - v);
-                if (len >= rcap) len = rcap - 1;
-                memcpy(redir_url, v, len);
-                redir_url[len] = 0;
+                if (len >= sizeof(raw_loc)) len = sizeof(raw_loc) - 1;
+                memcpy(raw_loc, v, len);
+                raw_loc[len] = 0;
+                sanitize_portal_url(raw_loc, redir_url, rcap);
                 break;
             }
         }
@@ -1338,8 +1430,10 @@ static void do_probe_internal(const char *iface, const char *active_ssid, Runtim
             else restore_resolv();
         }
     } else if (rc == 1) {
+        char clean_opt114[256] = "";
+        sanitize_portal_url(opt114, clean_opt114, sizeof(clean_opt114));
         snprintf(rs->portal_state, sizeof(rs->portal_state), "portal");
-        if (opt114[0]) snprintf(rs->portal_url, sizeof(rs->portal_url), "%.255s", opt114);
+        if (clean_opt114[0]) snprintf(rs->portal_url, sizeof(rs->portal_url), "%.255s", clean_opt114);
         else if (url[0]) snprintf(rs->portal_url, sizeof(rs->portal_url), "%.255s", url);
         else snprintf(rs->portal_url, sizeof(rs->portal_url), "http://neverssl.com");
 
@@ -1355,8 +1449,11 @@ static void do_probe_internal(const char *iface, const char *active_ssid, Runtim
             }
         }
     } else if (opt114[0]) {
+        char clean_opt114[256] = "";
+        sanitize_portal_url(opt114, clean_opt114, sizeof(clean_opt114));
         snprintf(rs->portal_state, sizeof(rs->portal_state), "portal");
-        snprintf(rs->portal_url, sizeof(rs->portal_url), "%.255s", opt114);
+        snprintf(rs->portal_url, sizeof(rs->portal_url), "%.255s",
+                 clean_opt114[0] ? clean_opt114 : "http://neverssl.com");
     } else {
         snprintf(rs->portal_state, sizeof(rs->portal_state), "no_internet");
         rs->portal_url[0] = 0;
@@ -1517,7 +1614,17 @@ static int cmd_status(void) {
     rt_load(&rs);
     bool rs_dirty = false;
     if (strcmp(state, "COMPLETED") != 0 || !ssid[0]) {
-        /* Clear stale portal_state once disconnected so reconnects probe cleanly. */
+        /* Clear stale portal_state & dns_bypass once disconnected so reconnects/resume stay clean. */
+        if (rs.dns_bypass) {
+            int lfd = acquire_op_lock(300);
+            if (lfd >= 0) {
+                restore_resolv();
+                rs.dns_bypass = 0;
+                rs.custom_dns[0] = 0;
+                rs_dirty = true;
+                release_op_lock(lfd);
+            }
+        }
         if (strcmp(rs.portal_state, "unknown") != 0 || rs.portal_url[0] || rs.last_ssid[0]) {
             snprintf(rs.portal_state, sizeof(rs.portal_state), "unknown");
             rs.portal_url[0] = 0;
@@ -1525,8 +1632,17 @@ static int cmd_status(void) {
             rs_dirty = true;
         }
     } else {
-        /* Reset cached portal/error state whenever the active SSID changed externally (e.g. wifi-tui or roam). */
+        /* Reset cached portal/error/dns_bypass state whenever the active SSID changed externally (e.g. wifi-tui, roam, or resume). */
         if (strcmp(rs.last_ssid, ssid) != 0) {
+            if (rs.dns_bypass) {
+                int lfd = acquire_op_lock(300);
+                if (lfd >= 0) {
+                    restore_resolv();
+                    rs.dns_bypass = 0;
+                    rs.custom_dns[0] = 0;
+                    release_op_lock(lfd);
+                }
+            }
             snprintf(rs.last_ssid, sizeof(rs.last_ssid), "%.64s", ssid);
             snprintf(rs.portal_state, sizeof(rs.portal_state), "unknown");
             rs.portal_url[0] = 0;
@@ -1915,7 +2031,7 @@ static void apply_band_pref(WpaCtrl *wc, int id, const char *bp) {
         wpa_set(wc, id, "freq_list",
                 "5955 5975 5995 6015 6035 6055 6075 6095 6115 6135 6155 6175 6195 6215 6235 6255");
     } else {
-        wpa_set(wc, id, "freq_list", "");
+        wpa_set(wc, id, "freq_list", "NULL");
     }
 }
 
@@ -2162,13 +2278,15 @@ static int cmd_connect(void) {
                 }
             }
             if (is_new || q.has_ca_mode || q.ca_path[0]) {
+                char resolved_ca[256] = "";
                 if (!strcasecmp(q.ca_mode, "system")) {
                     if (access(CA_BUNDLE, R_OK) == 0)
                         wpa_set_quoted(&wc, id, "ca_cert", CA_BUNDLE);
-                } else if (!strcasecmp(q.ca_mode, "file") && valid_ca_cert_path(q.ca_path)) {
-                    wpa_set_quoted(&wc, id, "ca_cert", q.ca_path);
+                } else if (!strcasecmp(q.ca_mode, "file") &&
+                           valid_ca_cert_path(q.ca_path, resolved_ca, sizeof(resolved_ca))) {
+                    wpa_set_quoted(&wc, id, "ca_cert", resolved_ca);
                 } else if (!strcasecmp(q.ca_mode, "trust_any")) {
-                    wpa_set(&wc, id, "ca_cert", "");
+                    wpa_set(&wc, id, "ca_cert", "NULL");
                 }
             }
             if (q.domain_match[0]) {
@@ -2230,6 +2348,12 @@ static int cmd_connect(void) {
 
     RuntimeState rs;
     rt_load(&rs);
+    /* Clear stale hotel captive-portal DNS bypass when switching networks or reconnecting. */
+    if (rs.dns_bypass && (!rs.last_ssid[0] || strcmp(rs.last_ssid, q.ssid) != 0)) {
+        rs.dns_bypass = 0;
+        rs.custom_dns[0] = 0;
+        restore_resolv();
+    }
     snprintf(rs.last_err, sizeof(rs.last_err), "none");
     rs.last_err_detail[0] = 0;
     snprintf(rs.portal_state, sizeof(rs.portal_state), "unknown");
@@ -2237,8 +2361,10 @@ static int cmd_connect(void) {
     snprintf(rs.last_ssid, sizeof(rs.last_ssid), "%.64s", q.ssid);
     rt_save(&rs);
 
+    bool created_meta = false;
     if (q.ssid[0]) {
         meta_load();
+        created_meta = (meta_find(q.ssid, false) == NULL);
         NetMeta *m = meta_find(q.ssid, true);
         if (m) {
             if (is_new || q.has_hidden) m->hidden = q.hidden;
@@ -2250,7 +2376,9 @@ static int cmd_connect(void) {
             if (q.gw[0] && valid_ipv4(q.gw)) snprintf(m->gw, sizeof(m->gw), "%s", q.gw);
             if (q.dns[0]) snprintf(m->dns, sizeof(m->dns), "%s", q.dns);
             if (is_new || q.has_ca_mode) snprintf(m->ca_mode, sizeof(m->ca_mode), "%s", q.ca_mode);
-            if (q.ca_path[0] && valid_ca_cert_path(q.ca_path)) snprintf(m->ca_path, sizeof(m->ca_path), "%s", q.ca_path);
+            char resolved_ca[256] = "";
+            if (q.ca_path[0] && valid_ca_cert_path(q.ca_path, resolved_ca, sizeof(resolved_ca)))
+                snprintf(m->ca_path, sizeof(m->ca_path), "%s", resolved_ca);
             meta_save();
         }
     }
@@ -2380,10 +2508,23 @@ static int cmd_connect(void) {
         reenable_autoconnect_networks(&wc, id);
         wpa_req_ev(&wc, "SAVE_CONFIG", rep, sizeof(rep), 1500, ev_buf, sizeof(ev_buf));
     } else if (failed && strcmp(rs.last_err, "cert_err") == 0) {
+        reenable_autoconnect_networks(&wc, -1);
         wpa_req_ev(&wc, "SAVE_CONFIG", rep, sizeof(rep), 1500, ev_buf, sizeof(ev_buf));
-    } else if (is_new && failed && strcmp(rs.last_err, "wrong_key") == 0) {
-        snprintf(cmd, sizeof(cmd), "REMOVE_NETWORK %d", id);
-        wpa_req_ev(&wc, cmd, rep, sizeof(rep), 1000, ev_buf, sizeof(ev_buf));
+    } else {
+        /* Always re-enable saved autoconnect networks after ANY failed/timed-out SELECT_NETWORK
+         * so post-suspend / roaming auto-reconnect is never left disabled=1 in wpa_supplicant. */
+        if (is_new && failed && strcmp(rs.last_err, "wrong_key") == 0) {
+            snprintf(cmd, sizeof(cmd), "REMOVE_NETWORK %d", id);
+            wpa_req_ev(&wc, cmd, rep, sizeof(rep), 1000, ev_buf, sizeof(ev_buf));
+            if (created_meta && q.ssid[0]) {
+                meta_load();
+                for (int mi = 0; mi < g_nmeta; mi++) {
+                    if (strcmp(g_meta[mi].ssid, q.ssid) == 0) { g_meta[mi].ssid[0] = 0; break; }
+                }
+                meta_save();
+            }
+        }
+        reenable_autoconnect_networks(&wc, -1);
     }
 
     wpa_req(&wc, "DETACH", rep, sizeof(rep), 500);

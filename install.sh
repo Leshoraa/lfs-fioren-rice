@@ -214,6 +214,7 @@ FLAKE_WORK="$WORK_ROOT/fioren-flake"
 HWCTL_WORK="$WORK_ROOT/fioren-hwctl-build"
 WIFICTL_WORK="$WORK_ROOT/fioren-wifictl-build"
 LOCK_WORK="$WORK_ROOT/fioren-lock-build"
+KEEPER_WORK="$WORK_ROOT/fioren-keeper-build"
 
 # Detect whether native BLFS build dependencies are present; fall back to flake.nix on pure LFS.
 echo "[1/8] Checking target prerequisites"
@@ -283,7 +284,7 @@ install -d -m 755 "$TARGET/etc/nix" "$TARGET/etc/profile.d" "$TARGET/etc/local.d
     "$TARGET/etc/pipewire/client.conf.d" \
     "$TARGET/usr/local/bin" "$TARGET/usr/local/sbin" "$TARGET/usr/local/libexec" \
     "$TARGET/usr/share/fonts/noto" "$TARGET/usr/share/wallpapers/Walls" \
-    "$TARGET/usr/share/applications" "$TARGET/usr/share/thumbnailers" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-wifictl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/usr/src/fioren-falkon-autohide" "$TARGET/etc/init.d"
+    "$TARGET/usr/share/applications" "$TARGET/usr/share/thumbnailers" "$TARGET/usr/src/fioren-bar" "$TARGET/usr/src/fioren-view" "$TARGET/usr/src/fioren-rec" "$TARGET/usr/src/fioren-hwctl" "$TARGET/usr/src/fioren-wifictl" "$TARGET/usr/src/fioren-lock" "$TARGET/usr/src/fioren-portal" "$TARGET/usr/src/fioren-keeper" "$TARGET/usr/src/fioren-falkon-autohide" "$TARGET/etc/init.d"
 
 install -m 644 "$REPO/etc/asound.conf"                  "$TARGET/etc/asound.conf"
 install -m 644 "$REPO/etc/fonts/local.conf"             "$TARGET/etc/fonts/local.conf"
@@ -376,7 +377,6 @@ if [ -e "$TARGET/etc/init.d/earlyoom" ] && [ -d "$TARGET/etc/runlevels/default" 
 fi
 
 install -m 755 "$REPO/bin/start-progressive" "$TARGET/usr/local/bin/start-progressive"
-install -m 755 "$REPO/bin/fioren-keeper"     "$TARGET/usr/local/bin/fioren-keeper"
 install -m 755 "$REPO/bin/fioren-shot"       "$TARGET/usr/local/bin/fioren-shot"
 install -m 755 "$REPO/bin/brightness"        "$TARGET/usr/local/bin/brightness"
 install -m 755 "$REPO/bin/volume"            "$TARGET/usr/local/bin/volume"
@@ -449,6 +449,25 @@ if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/
     verify_ldd LOCK /usr/local/bin/fioren-lock /usr/local/libexec/fioren-lock-auth
 else
     echo "WARN: Wayland/Cairo/XKB dev packages missing in target; skipping fioren-lock build"
+fi
+
+echo "[2e/8] Building & installing fioren-keeper (pure C)"
+cp -a "$REPO/fioren-keeper"/{fioren-keeper.c,Makefile} "$TARGET/usr/src/fioren-keeper/"
+chown -R root:root "$TARGET/usr/src/fioren-keeper"
+if run_in_target /bin/sh -c 'command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1'; then
+    rm -rf "$KEEPER_WORK"
+    mkdir -m 0700 -p "$KEEPER_WORK"
+    cp -a "$REPO/fioren-keeper"/{fioren-keeper.c,Makefile} "$KEEPER_WORK/"
+    run_in_target /bin/bash -c '
+    set -euo pipefail
+    cd "$1"
+    make clean && make
+    make PREFIX=/usr/local install
+    strip --strip-unneeded /usr/local/bin/fioren-keeper 2>/dev/null || true
+    ' _ "$WORK_IN_TARGET/fioren-keeper-build"
+    verify_ldd KEEPER /usr/local/bin/fioren-keeper
+else
+    echo "WARN: cc/make missing in target; skipping fioren-keeper build"
 fi
 
 echo "[3/8] Installing font & wallpapers"

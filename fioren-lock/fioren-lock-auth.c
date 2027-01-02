@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <pwd.h>
 #include <shadow.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +34,25 @@
 static void wipe(void *p, size_t n) {
     volatile unsigned char *v = (volatile unsigned char *)p;
     while (n--) *v++ = 0;
+}
+
+static void sleep_400ms_uninterruptible(void) {
+    struct timespec req = { 0, 400000000L }, rem = { 0, 0 };
+    while (nanosleep(&req, &rem) < 0 && errno == EINTR)
+        req = rem;
+}
+
+static void sanitize_stdio(void) {
+    for (int fd = 0; fd <= 2; fd++) {
+        if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) {
+            int dn = open("/dev/null", O_RDWR);
+            if (dn < 0) _exit(1);
+            if (dn != fd) {
+                dup2(dn, fd);
+                close(dn);
+            }
+        }
+    }
 }
 
 static bool ct_eq(const char *a, const char *b) {
@@ -86,6 +106,16 @@ int main(int argc, char **argv) {
     if (argc != 1) return 1;
 
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    umask(0077);
+    sanitize_stdio();
+
+    /* Block terminal/termination signals so PTY SIGINT/SIGQUIT cannot abort the 400ms delay. */
+    signal(SIGINT, SIG_IGN);
+    signal(SIGQUIT, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGTSTP, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
 
     uid_t uid = getuid();
     struct passwd *pw = getpwuid(uid);
@@ -115,13 +145,13 @@ int main(int argc, char **argv) {
         openlog("fioren-lock-auth", LOG_PID, LOG_AUTHPRIV);
         syslog(LOG_ERR, "failed to acquire auth lock for uid=%lu", (unsigned long)uid);
         closelog();
-        usleep(400000);
+        sleep_400ms_uninterruptible();
         return 1;
     }
 
     if (len == 0) {
         wipe(pass, sizeof(pass));
-        usleep(400000);
+        sleep_400ms_uninterruptible();
         if (lock_fd >= 0) close(lock_fd);
         return 1;
     }
@@ -147,7 +177,7 @@ int main(int argc, char **argv) {
         syslog(LOG_WARNING, "authentication failed for uid=%lu user=%s",
                (unsigned long)uid, pw->pw_name);
         closelog();
-        usleep(400000);
+        sleep_400ms_uninterruptible();
         if (lock_fd >= 0) close(lock_fd);
         return 1;
     }

@@ -272,6 +272,12 @@ static void clip_classify_text(const char *s, size_t len, char *tag, size_t tcap
 static uint32_t *clip_decode_cover(const unsigned char *data, size_t len,
                                    int dw, int dh, uint32_t *out_iw, uint32_t *out_ih) {
     int iw = 0, ih = 0, comp = 0;
+    /* Guard against decompression / image-bomb OOM before allocating full RGBA buffer. */
+    if (!stbi_info_from_memory(data, (int)len, &iw, &ih, &comp) ||
+        iw <= 0 || ih <= 0 || iw > 8192 || ih > 8192 ||
+        (uint64_t)iw * (uint64_t)ih > 33554432ULL) {
+        return NULL;
+    }
     unsigned char *src = stbi_load_from_memory(data, (int)len, &iw, &ih, &comp, 4);
     if (!src || iw <= 0 || ih <= 0) {
         if (src) stbi_image_free(src);
@@ -354,8 +360,10 @@ static void clip_save_thumb(const char *dir, uint32_t id, const uint32_t *px) {
 static uint32_t *clip_load_thumb_file(const char *dir, uint32_t id) {
     char p[512];
     clip_thumb_path(dir, id, p, sizeof(p));
-    FILE *f = fopen(p, "rb");
-    if (!f) return NULL;
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return NULL; }
     ClipThumbHdr hdr;
     size_t npx = (size_t)CLIP_THUMB_W * (size_t)CLIP_THUMB_H;
     uint32_t *px = NULL;
@@ -728,8 +736,17 @@ static void clip_store_bytes(const char *dir, uint32_t max_items, const char *mi
         ClipItem *it = &g_clip_items[g_clip_count++];
         memset(it, 0, sizeof(*it));
         it->m = m;
-        it->thumb_px = thumb;
-        it->thumb_tried = (thumb != NULL);
+        /* Only keep decoded thumbnail in RAM while clipboard panel is actively open. */
+        if (g_ln_open && g_ln_mode == 3) {
+            it->thumb_px = thumb;
+            it->thumb_tried = (thumb != NULL);
+            thumb = NULL;
+        } else {
+            free(thumb);
+            thumb = NULL;
+            it->thumb_px = NULL;
+            it->thumb_tried = false;
+        }
         clip_sort_locked();
         g_clip_gen++;
         clip_save_index_locked(dir);
@@ -756,9 +773,13 @@ static void *clip_recv_thread(void *arg) {
     }
 
     struct pollfd pfd = { .fd = job->fd, .events = POLLIN };
+    double deadline = anim_now_sec() + 10.0;
     bool ok = true;
     while (len < CLIP_MAX_BYTES) {
-        int pr = poll(&pfd, 1, 2000);
+        double rem_s = deadline - anim_now_sec();
+        if (rem_s <= 0.0) { ok = false; break; }
+        int wait_ms = rem_s < 2.0 ? (int)(rem_s * 1000.0) + 1 : 2000;
+        int pr = poll(&pfd, 1, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             ok = false;
@@ -787,6 +808,12 @@ static void *clip_recv_thread(void *arg) {
         }
         len += (size_t)r;
     }
+    if (ok && len == CLIP_MAX_BYTES) {
+        /* Reject oversized payloads rather than silently storing truncated/corrupted data. */
+        unsigned char extra;
+        if (poll(&pfd, 1, 50) > 0 && read(job->fd, &extra, 1) > 0)
+            ok = false;
+    }
     close(job->fd);
 
     if (ok && len > 0) {
@@ -806,16 +833,22 @@ static void *clip_send_thread(void *arg) {
     ClipSendJob *job = arg;
     int fl = fcntl(job->fd, F_GETFL, 0);
     if (fl >= 0) fcntl(job->fd, F_SETFL, fl | O_NONBLOCK);
-    FILE *f = fopen(job->path, "rb");
+    int rfd = open(job->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    FILE *f = (rfd >= 0) ? fdopen(rfd, "rb") : NULL;
+    if (!f && rfd >= 0) close(rfd);
     if (f) {
         unsigned char buf[16384];
         size_t n;
         bool aborted = false;
+        double deadline = anim_now_sec() + 10.0;
         while (!aborted && (n = fread(buf, 1, sizeof(buf), f)) > 0) {
             size_t off = 0;
             while (off < n) {
+                double rem_s = deadline - anim_now_sec();
+                if (rem_s <= 0.0) { aborted = true; break; }
+                int wait_ms = rem_s < 3.0 ? (int)(rem_s * 1000.0) + 1 : 3000;
                 struct pollfd pfd = { .fd = job->fd, .events = POLLOUT };
-                int pr = poll(&pfd, 1, 3000);
+                int pr = poll(&pfd, 1, wait_ms);
                 if (pr < 0) {
                     if (errno == EINTR) continue;
                     aborted = true;
@@ -848,7 +881,7 @@ static void *clip_send_thread(void *arg) {
 static void clip_src_send(void *data, struct ext_data_control_source_v1 *src,
                           const char *mime, int32_t fd) {
     (void)data; (void)src; (void)mime;
-    if (!g_clip_src_path[0]) { close(fd); return; }
+    if (!g_clip_src_path[0] || atomic_load(&g_clip_active_threads) >= 4) { close(fd); return; }
     ClipSendJob *job = malloc(sizeof(*job));
     if (!job) { close(fd); return; }
     job->fd = fd;
@@ -937,7 +970,7 @@ static void clip_dev_selection(void *data, struct ext_data_control_device_v1 *de
     else if (oi->has_utf8) chosen = "text/plain;charset=utf-8";
     else if (oi->has_plain) chosen = "text/plain";
 
-    if (chosen) {
+    if (chosen && atomic_load(&g_clip_active_threads) < 4) {
         int fds[2];
         if (pipe2(fds, O_CLOEXEC) == 0) {
             ext_data_control_offer_v1_receive(offer, chosen, fds[1]);
@@ -1160,15 +1193,21 @@ static void clip_open_preview(void) {
 
     char dp[512];
     clip_item_path(clip_dir(), m.id, dp, sizeof(dp));
-    FILE *f = fopen(dp, "rb");
-    if (!f) return;
+    int pfd = open(dp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    FILE *f = (pfd >= 0) ? fdopen(pfd, "rb") : NULL;
+    if (!f) { if (pfd >= 0) close(pfd); return; }
 
     if (m.kind == CLIP_IMAGE) {
         size_t sz = (size_t)(m.size > CLIP_MAX_BYTES ? CLIP_MAX_BYTES : m.size);
         unsigned char *raw = malloc(sz);
         if (raw && fread(raw, 1, sz, f) == sz) {
             int iw = 0, ih = 0, comp = 0;
-            unsigned char *rgba = stbi_load_from_memory(raw, (int)sz, &iw, &ih, &comp, 4);
+            unsigned char *rgba = NULL;
+            if (stbi_info_from_memory(raw, (int)sz, &iw, &ih, &comp) &&
+                iw > 0 && ih > 0 && iw <= 8192 && ih <= 8192 &&
+                (uint64_t)iw * (uint64_t)ih <= 33554432ULL) {
+                rgba = stbi_load_from_memory(raw, (int)sz, &iw, &ih, &comp, 4);
+            }
             if (rgba && iw > 0 && ih > 0 && iw <= 32767 && ih <= 32767) {
                 /* Cap preview surface to 1280px so 4K/8K clipboard images don't stall or eat ~90 MB. */
                 int dw = iw, dh = ih;

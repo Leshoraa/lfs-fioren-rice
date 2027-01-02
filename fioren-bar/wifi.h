@@ -221,8 +221,15 @@ static bool wf_step_val(double *cur, double target, double rate, double dt) {
     return true;
 }
 
+static void wf_wipe_secrets(void) {
+    explicit_bzero(g_wf.f_psk, sizeof(g_wf.f_psk));
+    explicit_bzero(g_wf.f_pass, sizeof(g_wf.f_pass));
+    explicit_bzero(g_wf.err_pw, sizeof(g_wf.err_pw));
+}
+
 static void wf_set_view(WfView v, int dir) {
     if (g_wf.view == v) return;
+    if (v == WF_VIEW_LIST) wf_wipe_secrets();
     g_wf.view = v;
     g_wf.view_anim_t0 = anim_now_sec();
     g_wf.view_anim_dir = dir;
@@ -233,7 +240,16 @@ static void wf_set_view(WfView v, int dir) {
 }
 
 static void wf_on_hover(HitBox *h) {
-    if (!g_ln_open || g_ln_mode != 6) return;
+    if (!g_ln_open || g_ln_mode != 6) {
+        if (g_wf.f_psk[0] || g_wf.f_pass[0] || g_wf.err_pw[0])
+            wf_wipe_secrets();
+        return;
+    }
+
+    if (g_wf.scanning && g_wf.job[0].fd < 0 && g_wf.job[1].fd < 0) {
+        g_wf.scanning = false;
+        g_dirty = true;
+    }
     int nr = -1, ns = -1, nq = -1;
     if (h) {
         if (h->kind == HIT_WF_ROW) nr = h->arg;
@@ -832,6 +848,12 @@ static void wf_parse_list(const char *buf) {
     free(copy);
     if (g_wf.sel >= g_wf.nnets) g_wf.sel = g_wf.nnets > 0 ? g_wf.nnets - 1 : 0;
     if (g_wf.saved_sel >= g_wf.nsaved) g_wf.saved_sel = g_wf.nsaved > 0 ? g_wf.nsaved - 1 : 0;
+    int max_sc = g_wf.nnets > 6 ? g_wf.nnets - 6 : 0;
+    if (g_wf.scroll > max_sc) g_wf.scroll = max_sc;
+    if (g_wf.scroll < 0) g_wf.scroll = 0;
+    int max_ssc = g_wf.nsaved > 5 ? g_wf.nsaved - 5 : 0;
+    if (g_wf.saved_scroll > max_ssc) g_wf.saved_scroll = max_ssc;
+    if (g_wf.saved_scroll < 0) g_wf.saved_scroll = 0;
 }
 
 static void wf_handle_action_line(const char *line) {
@@ -1202,7 +1224,16 @@ static void wf_tick(void) {
         }
     }
 
-    if (!g_ln_open || g_ln_mode != 6) return;
+    if (!g_ln_open || g_ln_mode != 6) {
+        if (g_wf.f_psk[0] || g_wf.f_pass[0] || g_wf.err_pw[0])
+            wf_wipe_secrets();
+        return;
+    }
+
+    if (g_wf.scanning && g_wf.job[0].fd < 0 && g_wf.job[1].fd < 0) {
+        g_wf.scanning = false;
+        g_dirty = true;
+    }
 
     if (g_wf.recheck_idx < 3 && now >= g_wf.recheck_at[g_wf.recheck_idx]) {
         g_wf.recheck_idx++;
@@ -1223,7 +1254,10 @@ static void wf_tick(void) {
 
 static void wf_on_open(void) {
     wf_detect_hw_local();
-    if (!g_wf.ssid[0] && g_cc_wifi_ssid[0]) {
+    if (!g_wf.ssid[0] && g_net.type == 1 && g_cc_wifi_ssid[0] &&
+        strcmp(g_cc_wifi_ssid, "Offline") != 0 &&
+        strcmp(g_cc_wifi_ssid, "Ethernet") != 0 &&
+        strcmp(g_cc_wifi_ssid, "Connected") != 0) {
         snprintf(g_wf.ssid, sizeof(g_wf.ssid), "%.64s", g_cc_wifi_ssid);
         snprintf(g_wf.state, sizeof(g_wf.state), "COMPLETED");
     }
@@ -1239,9 +1273,8 @@ static void wf_on_open(void) {
     g_wf.focus_field = 0;
     g_wf.status_msg[0] = 0;
     g_wf.last_poll_ts = anim_now_sec();
-    g_wf.scanning = true;
     wf_refresh_all();
-    wf_spawn(1, 5, "scan", NULL, NULL);
+    g_wf.scanning = wf_spawn(1, 5, "scan", NULL, NULL);
 }
 
 static WfSaved *wf_find_saved(const char *ssid) {
@@ -1335,7 +1368,7 @@ static void wf_submit_connect(void) {
     snprintf(g_wf.target_ssid, sizeof(g_wf.target_ssid), "%.64s", g_wf.f_ssid);
     snprintf(g_wf.status_msg, sizeof(g_wf.status_msg), "Connecting...");
     wf_spawn(1, 3, "connect", NULL, kv);
-    memset(kv, 0, sizeof(kv));
+    explicit_bzero(kv, sizeof(kv));
     g_dirty = true;
 }
 

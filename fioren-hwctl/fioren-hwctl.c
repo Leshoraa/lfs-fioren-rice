@@ -19,11 +19,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -112,37 +114,35 @@ static bool debounce_ok(const char *tag, long long cooldown_ms) {
         snprintf(path, sizeof(path), "/tmp/.fioren-hwctl-%s.%lu", tag, (unsigned long)getuid());
 
     long long now = mono_ms();
-    int rfd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (rfd >= 0) {
-        struct stat st;
-        if (fstat(rfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid()) {
-            char buf[64];
-            ssize_t n = read(rfd, buf, sizeof(buf) - 1);
-            if (n > 0) {
-                buf[n] = '\0';
-                char *end = NULL;
-                long long prev = strtoll(buf, &end, 10);
-                if (end != buf && now >= prev && (now - prev) < cooldown_ms) {
-                    close(rfd);
-                    return false;
-                }
-            }
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return true;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        close(fd);
+        return true;
+    }
+    while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+
+    char rbuf[64];
+    ssize_t rn = read(fd, rbuf, sizeof(rbuf) - 1);
+    if (rn > 0) {
+        rbuf[rn] = '\0';
+        char *end = NULL;
+        long long prev = strtoll(rbuf, &end, 10);
+        if (end != rbuf && now >= prev && (now - prev) < cooldown_ms) {
+            close(fd);
+            return false;
         }
-        close(rfd);
     }
 
-    char buf[64];
-    int n = snprintf(buf, sizeof(buf), "%lld\n", now);
-    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd >= 0) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
-            ftruncate(fd, 0) == 0 && n > 0 && n < (int)sizeof(buf)) {
-            ssize_t w = write(fd, buf, (size_t)n);
-            (void)w;
-        }
-        close(fd);
+    char wbuf[64];
+    int n = snprintf(wbuf, sizeof(wbuf), "%lld\n", now);
+    if (lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0 && n > 0 && n < (int)sizeof(wbuf)) {
+        ssize_t w = write(fd, wbuf, (size_t)n);
+        (void)w;
     }
+    close(fd);
     return true;
 }
 
@@ -161,11 +161,11 @@ static void notify_osd(const char *sync_id, const char *icon, const char *title,
         return;
     }
     if (setsid() >= 0) {
-        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
+            if (devnull != STDIN_FILENO) dup2(devnull, STDIN_FILENO);
+            if (devnull != STDOUT_FILENO) dup2(devnull, STDOUT_FILENO);
+            if (devnull != STDERR_FILENO) dup2(devnull, STDERR_FILENO);
             if (devnull > 2)
                 close(devnull);
         }
@@ -328,7 +328,18 @@ static bool progressive_touch_ipc(const char *op, char *out, size_t out_cap) {
     }
     close(pfd[1]);
     size_t used = 0;
+    long long deadline = mono_ms() + 2000;
+    bool timed_out = false;
     while (used + 1 < out_cap) {
+        long long rem = deadline - mono_ms();
+        if (rem <= 0) { timed_out = true; break; }
+        struct pollfd p = { .fd = pfd[0], .events = POLLIN };
+        int pr = poll(&p, 1, (int)rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) { timed_out = true; break; }
         ssize_t n = read(pfd[0], out + used, out_cap - 1 - used);
         if (n < 0) {
             if (errno == EINTR)
@@ -341,10 +352,12 @@ static bool progressive_touch_ipc(const char *op, char *out, size_t out_cap) {
     }
     out[used] = '\0';
     close(pfd[0]);
+    if (timed_out)
+        kill(pid, SIGTERM);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
         ;
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0 && strstr(out, "\"ok\":true") != NULL;
+    return !timed_out && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strstr(out, "\"ok\":true") != NULL;
 }
 
 static int cmd_touch(int argc, char **argv) {

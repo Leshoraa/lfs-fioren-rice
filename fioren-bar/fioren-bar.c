@@ -225,6 +225,7 @@ static struct wl_registry *g_reg = NULL;
 static struct wl_compositor *g_comp = NULL;
 static struct wl_shm *g_shm = NULL;
 static struct wl_seat *g_seat = NULL;
+static uint32_t g_seat_ver = 0;
 static struct wl_pointer *g_ptr = NULL;
 static struct zwlr_layer_shell_v1 *g_layer_shell = NULL;
 static uint32_t g_layer_shell_ver = 0;
@@ -236,6 +237,8 @@ static struct wl_surface *g_surface = NULL;
 static struct zwlr_layer_surface_v1 *g_layer = NULL;
 static bool g_layer_overlay = false;
 static bool g_configured = false;
+static bool g_layer_need_recreate = false;
+static double g_layer_recreate_at = 0.0;
 static int g_cur_w = 0, g_cur_h = 0;
 static int g_excl_h = 0;
 static int g_output_scale = 1;
@@ -391,7 +394,7 @@ static double g_last_render_ts = 0.0;
 static int g_ipc_fd = -1;
 static char g_ipc_buf[16384];
 static size_t g_ipc_len = 0;
-static time_t g_ipc_retry_at = 0;
+static double g_ipc_retry_at = 0.0;
 
 /* Bar data */
 static TagInfo g_tags[MAX_TAGS];
@@ -426,20 +429,20 @@ static int g_pctl_fd = -1;
 static pid_t g_pctl_pid = -1;
 static char g_pctl_buf[2048];
 static size_t g_pctl_len = 0;
-static time_t g_pctl_retry_at = 0;
+static double g_pctl_retry_at = 0.0;
 static int g_cava_fd = -1;
 static pid_t g_cava_pid = -1;
 static char g_cava_conf[128] = "";
 static char g_cava_buf[512];
 static size_t g_cava_len = 0;
-static time_t g_cava_retry_at = 0;
+static double g_cava_retry_at = 0.0;
 static NetState g_net;
 static BatState g_bat;
 static BacklightState g_bl;
 static TempState g_temp;
 static ProfileState g_prof;
 static char g_weather[32] = "";
-static time_t g_weather_next = 0;
+static double g_weather_next = 0.0;
 static HitBox g_hits[MAX_HITS];
 static int g_nhits = 0;
 
@@ -577,6 +580,34 @@ static void spawn_argv_detached(char *const argv[]) {
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
+/* Tracked abandoned children (e.g. setuid or slow-exiting helpers) reaped in main loop. */
+static pid_t g_abandoned_pids[64];
+static int g_n_abandoned_pids = 0;
+
+static void reap_abandoned_children(void) {
+    int out = 0;
+    for (int i = 0; i < g_n_abandoned_pids; i++) {
+        pid_t p = g_abandoned_pids[i];
+        if (p <= 0) continue;
+        int st = 0;
+        if (waitpid(p, &st, WNOHANG) == 0)
+            g_abandoned_pids[out++] = p;
+    }
+    g_n_abandoned_pids = out;
+}
+
+static void track_abandoned_child(pid_t pid) {
+    if (pid <= 0) return;
+    reap_abandoned_children();
+    if (g_n_abandoned_pids < (int)(sizeof(g_abandoned_pids) / sizeof(g_abandoned_pids[0])))
+        g_abandoned_pids[g_n_abandoned_pids++] = pid;
+}
+
+static void sleep_ms_eintr(long ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L }, rem = { 0, 0 };
+    while (nanosleep(&ts, &rem) < 0 && errno == EINTR) ts = rem;
+}
+
 /* Reap a tracked child process with bounded escalation so stops never leak zombies or hang. */
 static void reap_child_bounded(pid_t pid) {
     if (pid <= 0) return;
@@ -584,22 +615,25 @@ static void reap_child_bounded(pid_t pid) {
     pid_t wr = waitpid(pid, &st, WNOHANG);
     if (wr == pid || (wr < 0 && errno == ECHILD)) return;
     if (kill(pid, SIGTERM) < 0 && errno == EPERM) {
-        /* Privileged child (e.g. setuid helper): cannot signal, never block Wayland thread. */
+        /* Privileged child (e.g. setuid helper): cannot signal, reap asynchronously later. */
+        track_abandoned_child(pid);
         return;
     }
     for (int i = 0; i < 10; i++) {
         wr = waitpid(pid, &st, WNOHANG);
         if (wr == pid || (wr < 0 && errno == ECHILD)) return;
-        struct timespec ts = { 0, 5000000 }; /* 5 ms */
-        nanosleep(&ts, NULL);
+        sleep_ms_eintr(5);
     }
-    if (kill(pid, SIGKILL) < 0 && errno == EPERM) return;
-    for (int i = 0; i < 40; i++) {
+    if (kill(pid, SIGKILL) < 0 && errno == EPERM) {
+        track_abandoned_child(pid);
+        return;
+    }
+    for (int i = 0; i < 20; i++) {
         wr = waitpid(pid, &st, WNOHANG);
         if (wr == pid || (wr < 0 && errno == ECHILD)) return;
-        struct timespec ts = { 0, 5000000 }; /* 5 ms */
-        nanosleep(&ts, NULL);
+        sleep_ms_eintr(5);
     }
+    track_abandoned_child(pid);
 }
 
 /* Run an argument vector directly (no shell) and capture stdout up to timeout_ms. */
@@ -925,9 +959,9 @@ static void read_weather_cache(void) {
 
 static void maybe_refresh_weather(void) {
     if (!g_cfg.weather_enabled || g_net.type == 0) return;
-    time_t now = time(NULL);
+    double now = anim_now_sec();
     if (now < g_weather_next) return;
-    g_weather_next = now + g_cfg.weather_interval_sec;
+    g_weather_next = now + (double)g_cfg.weather_interval_sec;
     char wp[256], lat_s[32], lon_s[32];
     weather_cache_path(wp, sizeof(wp));
     snprintf(lat_s, sizeof(lat_s), "%.4f", g_cfg.weather_lat);
@@ -1105,7 +1139,7 @@ static snd_mixer_t *g_alsa_mx = NULL;
 static snd_mixer_elem_t *g_alsa_elem = NULL;
 static snd_mixer_elem_t *g_alsa_pcm_elem = NULL;
 static snd_mixer_elem_t *g_alsa_cap_elem = NULL;
-static time_t g_alsa_retry_at = 0;
+static double g_alsa_retry_at = 0.0;
 
 static void alsa_close(void) {
     if (g_alsa_mx) {
@@ -1240,7 +1274,7 @@ static bool alsa_read_state(void) {
 
 static bool alsa_open(void) {
     if (g_alsa_mx) return true;
-    time_t now = time(NULL);
+    double now = anim_now_sec();
     if (now < g_alsa_retry_at) return false;
 
     const char *names[] = { "Master", "Speaker", "PCM", NULL };
@@ -1348,7 +1382,8 @@ static void save_audio_state(void) {
 }
 
 static void save_backlight_state(int pct) {
-    if (pct < 1) pct = 1;
+    /* Ignore transient 0% reads during DPMS-off / s2idle resume. */
+    if (pct <= 0) return;
     if (pct > 100) pct = 100;
     char buf[16];
     snprintf(buf, sizeof(buf), "%d", pct);
@@ -1411,7 +1446,7 @@ static void alsa_handle_events(void) {
     bool old_muted = g_sound.muted, old_mm = g_sound.mic_muted;
     if (snd_mixer_handle_events(g_alsa_mx) < 0 || !alsa_read_state()) {
         alsa_close();
-        g_alsa_retry_at = time(NULL) + 2;
+        g_alsa_retry_at = anim_now_sec() + 2.0;
         return;
     }
     if (g_sound.vol != old_vol || g_sound.muted != old_muted) {
@@ -1663,17 +1698,32 @@ static void truncate_utf8_cp(const char *src, char *dst, size_t dst_cap, int max
 }
 
 static bool has_audio_daemon_sock(const char **out_method) {
+    static double cached_ts = -10.0;
+    static bool cached_ok = false;
+    static const char *cached_method = NULL;
+    double now = anim_now_sec();
+    if (now - cached_ts < 3.0) {
+        if (cached_ok && out_method) *out_method = cached_method;
+        return cached_ok;
+    }
+    cached_ts = now;
+    cached_ok = false;
+    cached_method = NULL;
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (!rt || !rt[0]) return false;
     char p[256];
     snprintf(p, sizeof(p), "%s/pipewire-0", rt);
     if (access(p, F_OK) == 0) {
-        if (out_method) *out_method = "pipewire";
+        cached_ok = true;
+        cached_method = "pipewire";
+        if (out_method) *out_method = cached_method;
         return true;
     }
     snprintf(p, sizeof(p), "%s/pulse/native", rt);
     if (access(p, F_OK) == 0) {
-        if (out_method) *out_method = "pulse";
+        cached_ok = true;
+        cached_method = "pulse";
+        if (out_method) *out_method = cached_method;
         return true;
     }
     return false;
@@ -1714,6 +1764,8 @@ static bool cmd_in_path(const char *cmd, char *out, size_t cap) {
     return false;
 }
 
+static bool bar_panel_open(void);
+
 static void cava_sync(void) {
     /* Fast path: zero syscalls on every main-loop iteration when no media is active. */
     if (!g_media.active && g_cava_fd < 0 && !g_cava_live && !g_cava_show)
@@ -1723,10 +1775,12 @@ static void cava_sync(void) {
         g_has_cava = cmd_in_path("cava", NULL, 0) ? 1 : 0;
     const char *method = NULL;
     bool has_sock = (g_has_cava == 1) && has_audio_daemon_sock(&method);
+    bool want_live = (g_media.active && g_media.playing && has_sock &&
+                      !g_sound.muted && !bar_panel_open());
 
-    if (g_media.active && g_media.playing && has_sock) {
+    if (want_live) {
         g_cava_show = true;
-        if (g_cava_fd >= 0 || time(NULL) < g_cava_retry_at)
+        if (g_cava_fd >= 0 || anim_now_sec() < g_cava_retry_at)
             return;
         char cname[64];
         snprintf(cname, sizeof(cname), "fioren-bar-cava-%ld.conf", (long)getpid());
@@ -1736,7 +1790,7 @@ static void cava_sync(void) {
         if (!cf) {
             if (cfd >= 0) close(cfd);
             g_cava_conf[0] = 0;
-            g_cava_retry_at = time(NULL) + 10;
+            g_cava_retry_at = anim_now_sec() + 10.0;
             return;
         }
         /* Exact Arch WaybarCava2.sh config (10 stereo bars folded to 9) */
@@ -1762,7 +1816,7 @@ static void cava_sync(void) {
         if (pipe2(pfd, O_CLOEXEC) < 0) {
             unlink(g_cava_conf);
             g_cava_conf[0] = 0;
-            g_cava_retry_at = time(NULL) + 10;
+            g_cava_retry_at = anim_now_sec() + 10.0;
             return;
         }
         pid_t pid = fork();
@@ -1786,7 +1840,7 @@ static void cava_sync(void) {
             close(pfd[0]);
             unlink(g_cava_conf);
             g_cava_conf[0] = 0;
-            g_cava_retry_at = time(NULL) + 10;
+            g_cava_retry_at = anim_now_sec() + 10.0;
             return;
         }
         fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL, 0) | O_NONBLOCK);
@@ -1798,7 +1852,7 @@ static void cava_sync(void) {
     } else {
         if (g_cava_fd >= 0 || g_cava_live)
             cava_stop();
-        bool want_flat = (g_media.active && g_media.paused && has_sock);
+        bool want_flat = (g_media.active && (g_media.paused || g_sound.muted || bar_panel_open()) && has_sock);
         if (g_cava_show != want_flat) {
             g_cava_show = want_flat;
             memset(g_cava_bars, 0, sizeof(g_cava_bars));
@@ -1807,7 +1861,6 @@ static void cava_sync(void) {
     }
 }
 
-static bool bar_panel_open(void);
 static void cava_read(void) {
     if (g_cava_fd < 0) return;
     bool changed = false;
@@ -1820,14 +1873,14 @@ static void cava_read(void) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             cava_stop();
             g_cava_show = false;
-            g_cava_retry_at = time(NULL) + 10;
+            g_cava_retry_at = anim_now_sec() + 10.0;
             g_dirty = true;
             return;
         }
         if (n == 0) {
             cava_stop();
             g_cava_show = false;
-            g_cava_retry_at = time(NULL) + 10;
+            g_cava_retry_at = anim_now_sec() + 10.0;
             g_dirty = true;
             return;
         }
@@ -1907,16 +1960,16 @@ static void pctl_stop(void) {
 }
 
 static void pctl_connect(void) {
-    if (g_pctl_fd >= 0 || time(NULL) < g_pctl_retry_at)
+    if (g_pctl_fd >= 0 || anim_now_sec() < g_pctl_retry_at)
         return;
     char pctl_bin[256] = "";
     if (!cmd_in_path("playerctl", pctl_bin, sizeof(pctl_bin))) {
-        g_pctl_retry_at = time(NULL) + 15;
+        g_pctl_retry_at = anim_now_sec() + 15.0;
         return;
     }
     int pfd[2];
     if (pipe2(pfd, O_CLOEXEC) < 0) {
-        g_pctl_retry_at = time(NULL) + 5;
+        g_pctl_retry_at = anim_now_sec() + 5.0;
         return;
     }
     pid_t pid = fork();
@@ -1940,7 +1993,7 @@ static void pctl_connect(void) {
     close(pfd[1]);
     if (pid < 0) {
         close(pfd[0]);
-        g_pctl_retry_at = time(NULL) + 5;
+        g_pctl_retry_at = anim_now_sec() + 5.0;
         return;
     }
     fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL, 0) | O_NONBLOCK);
@@ -2002,7 +2055,7 @@ static void pctl_read(void) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             pctl_stop();
-            g_pctl_retry_at = time(NULL) + 5;
+            g_pctl_retry_at = anim_now_sec() + 5.0;
             memset(&g_media, 0, sizeof(g_media));
             cava_sync();
             g_dirty = true;
@@ -2010,7 +2063,7 @@ static void pctl_read(void) {
         }
         if (n == 0) {
             pctl_stop();
-            g_pctl_retry_at = time(NULL) + 5;
+            g_pctl_retry_at = anim_now_sec() + 5.0;
             memset(&g_media, 0, sizeof(g_media));
             cava_sync();
             g_dirty = true;
@@ -2056,7 +2109,7 @@ static void ipc_disconnect(void) {
         g_ipc_fd = -1;
     }
     g_ipc_len = 0;
-    g_ipc_retry_at = time(NULL) + 2;
+    g_ipc_retry_at = anim_now_sec() + 2.0;
 }
 
 static void ipc_send_cmd(const char *cmd) {
@@ -2065,13 +2118,13 @@ static void ipc_send_cmd(const char *cmd) {
     if (g_ipc_fd >= 0) {
         size_t off = 0;
         int tries = 0;
-        while (off < len && tries < 40) {
+        while (off < len && tries < 10) {
             ssize_t n = send(g_ipc_fd, cmd + off, len - off, MSG_NOSIGNAL);
             if (n > 0) { off += (size_t)n; continue; }
             if (n < 0 && errno == EINTR) continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 struct pollfd p = { .fd = g_ipc_fd, .events = POLLOUT };
-                if (poll(&p, 1, 25) > 0) { tries++; continue; }
+                if (poll(&p, 1, 15) > 0) { tries++; continue; }
             }
             ipc_disconnect();
             break;
@@ -2086,13 +2139,13 @@ static void ipc_send_cmd(const char *cmd) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, path, sizeof(addr.sun_path));
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
         ssize_t ignored = write(fd, cmd, len);
         (void)ignored;
         char tmp[512];
         struct pollfd p = { .fd = fd, .events = POLLIN };
-        if (poll(&p, 1, 250) > 0) {
+        if (poll(&p, 1, 120) > 0) {
             ssize_t rn = read(fd, tmp, sizeof(tmp) - 1);
             if (rn > 0) {
                 tmp[rn] = 0;
@@ -2106,7 +2159,7 @@ static void ipc_send_cmd(const char *cmd) {
 
 static void ipc_connect_watch(void) {
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
-    if (g_ipc_fd >= 0 || time(NULL) < g_ipc_retry_at)
+    if (g_ipc_fd >= 0 || anim_now_sec() < g_ipc_retry_at)
         return;
     if (pipc_socket_path(path, sizeof(path), NULL) < 0)
         return;
@@ -2115,16 +2168,16 @@ static void ipc_connect_watch(void) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, path, sizeof(addr.sun_path));
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         close(fd);
-        g_ipc_retry_at = time(NULL) + 2;
+        g_ipc_retry_at = anim_now_sec() + 2.0;
         return;
     }
     const char *req = "watch tag rootimage mode\n";
     if (write(fd, req, strlen(req)) < 0) {
         close(fd);
-        g_ipc_retry_at = time(NULL) + 2;
+        g_ipc_retry_at = anim_now_sec() + 2.0;
         return;
     }
     g_ipc_fd = fd;
@@ -2631,16 +2684,18 @@ static void media_seek_apply(double ptr_x, bool commit) {
 }
 
 static int media_card_poll_ms(void) {
-    if (g_media_hover || !g_media_card_want || g_media_hover_leave_ts <= 0.0)
+    if (g_media_hover || g_media_seek_dragging || !g_media_card_want || g_media_hover_leave_ts <= 0.0)
         return 10000;
     double rem = 0.18 - (anim_now_sec() - g_media_hover_leave_ts);
-    if (rem <= 0.0) return 1;
+    if (rem <= 0.0) return 16;
     int ms = (int)ceil(rem * 1000.0);
-    return ms < 1 ? 1 : (ms > 1000 ? 1000 : ms);
+    return ms < 16 ? 16 : (ms > 1000 ? 1000 : ms);
 }
 
 static void media_card_tick(void) {
     double now = anim_now_sec();
+    if (g_media_hover_leave_ts > 0.0 && (now - g_media_hover_leave_ts) >= 0.18)
+        g_media_hover_leave_ts = 0.0;
     bool dock_busy = g_cfg.dock_mode && (nt_dock_has_active_content() || nt_dock_has_ghost());
     bool want = g_media.active && !bar_panel_open() && !dock_busy &&
                 (g_media_hover || g_media_seek_dragging ||
@@ -3967,6 +4022,11 @@ static void ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial, struc
     nt_clear_ptr_surface(surface);
     if (nt_is_toast_surface(surface)) return;
     g_ptr_x = g_ptr_y = -1;
+    g_cc_drag_slider = -1;
+    if (g_media_seek_dragging) {
+        g_media_seek_dragging = false;
+        media_seek_apply(g_media_seek_last_x, true);
+    }
     update_hover();
 }
 
@@ -4234,15 +4294,22 @@ static void seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
         g_ptr = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(g_ptr, &g_ptr_listener, NULL);
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && g_ptr) {
-        wl_pointer_destroy(g_ptr);
+        if (g_seat_ver >= 3) wl_pointer_release(g_ptr);
+        else wl_pointer_destroy(g_ptr);
         g_ptr = NULL;
+        g_media_seek_dragging = false;
+        g_media_hover = false;
+        g_media_hover_leave_ts = 0.0;
+        g_cc_drag_slider = -1;
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !g_kbd) {
         g_kbd = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(g_kbd, &g_kbd_listener, NULL);
     } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && g_kbd) {
-        wl_keyboard_destroy(g_kbd);
+        if (g_seat_ver >= 3) wl_keyboard_release(g_kbd);
+        else wl_keyboard_destroy(g_kbd);
         g_kbd = NULL;
+        g_kbd_rep_key = 0;
     }
 }
 
@@ -4310,13 +4377,44 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surf,
 
 static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surf) {
     (void)data; (void)surf;
-    g_running = 0;
+    /* Output resets / hotplug / s2idle resume can close a layer surface.
+     * Re-attach smoothly instead of killing the long-running bar daemon. */
+    if (g_frame_cb) { wl_callback_destroy(g_frame_cb); g_frame_cb = NULL; }
+    if (g_layer) { zwlr_layer_surface_v1_destroy(g_layer); g_layer = NULL; }
+    g_configured = false;
+    g_layer_overlay = false;
+    g_cur_w = g_cur_h = 0;
+    g_layer_need_recreate = true;
+    g_layer_recreate_at = anim_now_sec() + 0.25;
 }
 
 static const struct zwlr_layer_surface_v1_listener g_layer_listener = {
     .configure = layer_configure,
     .closed = layer_closed,
 };
+
+static bool bar_create_layer_surface(void) {
+    if (!g_layer_shell || !g_surface) return false;
+    if (g_layer) { zwlr_layer_surface_v1_destroy(g_layer); g_layer = NULL; }
+    g_layer = zwlr_layer_shell_v1_get_layer_surface(
+        g_layer_shell, g_surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "fioren-bar");
+    if (!g_layer) return false;
+    double init_sc = bar_ui_scale();
+    int init_excl = (int)lround(g_cfg.bar_height * init_sc);
+    zwlr_layer_surface_v1_set_anchor(g_layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP);
+    zwlr_layer_surface_v1_set_margin(g_layer, (int)lround(g_cfg.margin_top * init_sc),
+                                     (int)lround(g_cfg.margin_lr * init_sc), 0,
+                                     (int)lround(g_cfg.margin_lr * init_sc));
+    zwlr_layer_surface_v1_set_size(g_layer, (uint32_t)lround(160 * init_sc), (uint32_t)init_excl);
+    zwlr_layer_surface_v1_set_exclusive_zone(g_layer, init_excl);
+    g_excl_h = init_excl;
+    g_layer_overlay = false;
+    zwlr_layer_surface_v1_set_keyboard_interactivity(g_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    zwlr_layer_surface_v1_add_listener(g_layer, &g_layer_listener, NULL);
+    wl_surface_commit(g_surface);
+    g_layer_need_recreate = false;
+    return true;
+}
 
 static void frac_preferred_scale(void *d, struct wp_fractional_scale_v1 *fs, uint32_t scale120) {
     (void)d; (void)fs;
@@ -4344,7 +4442,8 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
     else if (!strcmp(iface, wl_shm_interface.name))
         g_shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     else if (!strcmp(iface, wl_seat_interface.name)) {
-        g_seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5);
+        g_seat_ver = ver < 5 ? ver : 5;
+        g_seat = wl_registry_bind(reg, name, &wl_seat_interface, g_seat_ver);
         wl_seat_add_listener(g_seat, &g_seat_listener, NULL);
     } else if (!strcmp(iface, wl_output_interface.name)) {
         if (g_noutputs < MAX_WL_OUTPUTS) {
@@ -4352,6 +4451,7 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
             if (out) {
                 g_outputs[g_noutputs++] = (BarOutput){ .name = name, .out = out, .scale = 1 };
                 wl_output_add_listener(out, &g_output_listener, NULL);
+                if (g_layer_need_recreate) g_layer_recreate_at = 0.0;
             }
         }
     } else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) {
@@ -4441,20 +4541,10 @@ int main(void) {
         g_frac_obj = wp_fractional_scale_manager_v1_get_fractional_scale(g_frac_mgr, g_surface);
         wp_fractional_scale_v1_add_listener(g_frac_obj, &g_frac_listener, NULL);
     }
-    g_layer = zwlr_layer_shell_v1_get_layer_surface(
-        g_layer_shell, g_surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "fioren-bar");
-    double init_sc = bar_ui_scale();
-    int init_excl = (int)lround(g_cfg.bar_height * init_sc);
-    zwlr_layer_surface_v1_set_anchor(g_layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP);
-    zwlr_layer_surface_v1_set_margin(g_layer, (int)lround(g_cfg.margin_top * init_sc),
-                                     (int)lround(g_cfg.margin_lr * init_sc), 0,
-                                     (int)lround(g_cfg.margin_lr * init_sc));
-    zwlr_layer_surface_v1_set_size(g_layer, (uint32_t)lround(160 * init_sc), (uint32_t)init_excl);
-    zwlr_layer_surface_v1_set_exclusive_zone(g_layer, init_excl);
-    g_excl_h = init_excl;
-    zwlr_layer_surface_v1_set_keyboard_interactivity(g_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-    zwlr_layer_surface_v1_add_listener(g_layer, &g_layer_listener, NULL);
-    wl_surface_commit(g_surface);
+    if (!bar_create_layer_surface()) {
+        fprintf(stderr, "fioren-bar: failed to create layer surface\n");
+        return 1;
+    }
     wl_display_roundtrip(g_dpy);
     clip_try_init_wl();
 
@@ -4465,13 +4555,20 @@ int main(void) {
 
     int wl_fd = wl_display_get_fd(g_dpy);
     int last_min = -1;
-    time_t last_sys = time(NULL);
-    double last_fast = anim_now_sec();
-    double last_cfg = last_fast;
+    double last_sys = anim_now_sec();
+    double last_bat_poll = last_sys;
+    double last_temp_poll = last_sys;
+    double last_fast = last_sys;
+    double last_cfg = last_sys;
 
     while (g_running) {
+        reap_abandoned_children();
         double now_mono = anim_now_sec();
-        if (now_mono - last_cfg >= 0.5) {
+        if (g_layer_need_recreate && g_noutputs > 0 && now_mono >= g_layer_recreate_at) {
+            if (!bar_create_layer_surface())
+                g_layer_recreate_at = now_mono + 1.0;
+        }
+        if (now_mono - last_cfg >= 2.0) {
             last_cfg = now_mono;
             if (cfg_files_changed() || pal_sources_changed()) g_reload = 1;
         }
@@ -4580,9 +4677,9 @@ int main(void) {
             update_profile();
             update_rec_state();
             if (old_bl != g_bl.pct) {
-                save_backlight_state(g_bl.pct);
+                if (g_bl.pct > 0) save_backlight_state(g_bl.pct);
                 if (g_bat_hover) g_dirty = true;
-                osd_show_brightness(g_bl.pct);
+                if (g_bl.pct > 0) osd_show_brightness(g_bl.pct);
             }
             if (strcmp(old_pf, g_prof.name) != 0) {
                 if (g_bat_hover) g_dirty = true;
@@ -4597,8 +4694,9 @@ int main(void) {
             last_min = tm->tm_min;
             g_dirty = true;
         }
-        if (now - last_sys >= g_cfg.sys_poll_sec) {
-            last_sys = now;
+        double sys_interval = g_cfg.sys_poll_sec > 0 ? (double)g_cfg.sys_poll_sec : 2.0;
+        if (now_mono - last_sys >= sys_interval) {
+            last_sys = now_mono;
             int old_pct = g_net.pct, old_nt = g_net.type, old_bc = g_bat.cap;
             int old_tc = g_temp.temp_c;
             char old_bs[24], old_sp[48], old_wt[32];
@@ -4606,8 +4704,18 @@ int main(void) {
             snprintf(old_sp, sizeof(old_sp), "%s", g_net.speed);
             snprintf(old_wt, sizeof(old_wt), "%s", g_weather);
             update_net();
-            update_battery();
-            update_temp();
+            /* Throttle ACPI EC battery reads to 10s when idle (2s when hovered or low). */
+            double bat_iv = (g_bat_hover || (g_bat.present && g_bat.cap <= 22)) ? sys_interval : 10.0;
+            if (now_mono - last_bat_poll >= bat_iv) {
+                last_bat_poll = now_mono;
+                update_battery();
+            }
+            /* Only read hwmon temperature when battery drawer is hovered (or every 15s). */
+            double temp_iv = g_bat_hover ? sys_interval : 15.0;
+            if (now_mono - last_temp_poll >= temp_iv) {
+                last_temp_poll = now_mono;
+                update_temp();
+            }
             cc_tick_charge_soak();
             {
                 static bool bat_low_sent = false, bat_crit_sent = false;
@@ -4628,20 +4736,20 @@ int main(void) {
                     }
                 }
                 if (g_bat.present) {
-                    bool was_chg = (!strcmp(old_bs, "Charging") || !strcmp(old_bs, "Full"));
-                    bool now_chg = (!strcmp(g_bat.status, "Charging") || !strcmp(g_bat.status, "Full"));
+                    bool was_ac = (!strcmp(old_bs, "Charging") || !strcmp(old_bs, "Full") || !strcmp(old_bs, "Not charging"));
+                    bool now_ac = (!strcmp(g_bat.status, "Charging") || !strcmp(g_bat.status, "Full") || !strcmp(g_bat.status, "Not charging"));
                     char bb[96];
-                    if (now_chg) {
+                    if (now_ac) {
                         bat_low_sent = false;
                         bat_crit_sent = false;
-                        if (!was_chg) {
+                        if (!was_ac) {
                             snprintf(bb, sizeof(bb), "Battery at %d%%", g_bat.cap);
                             nt_push_internal("Battery", !strcmp(g_bat.status, "Full") ? "Battery Full" : "Charger Connected", bb, 0, 3500);
                         } else if (strcmp(old_bs, "Full") != 0 && !strcmp(g_bat.status, "Full")) {
                             nt_push_internal("Battery", "Battery Full", "100% charged", 0, 4000);
                         }
                     } else {
-                        if (was_chg) {
+                        if (was_ac) {
                             snprintf(bb, sizeof(bb), "%d%% remaining", g_bat.cap);
                             nt_push_internal("Battery", "On Battery", bb, 0, 3500);
                         }
@@ -4732,10 +4840,13 @@ int main(void) {
             nfds += n_alsa;
         }
 
-        int idle_ms = g_cfg.fast_poll_ms < 500 ? 500 : g_cfg.fast_poll_ms;
+        int idle_ms = (g_bat_hover || g_net_hover || g_sound_hover || g_media_hover)
+                    ? (g_cfg.fast_poll_ms < 500 ? 500 : g_cfg.fast_poll_ms)
+                    : 2000;
         int poll_ms = g_frame_cb ? 50
-                    : (bar_needs_continuous_redraw() ? 8
-                    : (g_ln_open ? (g_kbd_rep_key ? 15 : g_cfg.fast_poll_ms) : idle_ms));
+                    : (bar_needs_continuous_redraw() ? 16
+                    : (g_ln_open ? (g_kbd_rep_key ? 16 : 250) : idle_ms));
+        if (g_layer_need_recreate && poll_ms > 250) poll_ms = 250;
         int np = nt_poll_ms();
         if (np < poll_ms) poll_ms = np;
         int csp = cc_split_poll_ms();
@@ -4790,10 +4901,10 @@ int main(void) {
             unsigned short rev = 0;
             if (alsa_bad || snd_mixer_poll_descriptors_revents(g_alsa_mx, &fds[idx_alsa], (unsigned int)n_alsa, &rev) < 0) {
                 alsa_close();
-                g_alsa_retry_at = time(NULL) + 2;
+                g_alsa_retry_at = anim_now_sec() + 2.0;
             } else if (rev & (POLLERR | POLLHUP)) {
                 alsa_close();
-                g_alsa_retry_at = time(NULL) + 2;
+                g_alsa_retry_at = anim_now_sec() + 2.0;
             } else if (rev & POLLIN) {
                 alsa_handle_events();
             }
@@ -4803,9 +4914,9 @@ int main(void) {
     /* Stop all worker threads and subprocesses BEFORE closing g_nt_pipe in nt_stop(). */
     wp_free_all();
     for (int i = 0; i < 40 && (atomic_load(&g_ln_wp_active_threads) > 0 ||
-                               atomic_load(&g_wp_active_threads) > 0); i++) {
-        struct timespec ts = { 0, 5000000 }; /* 5 ms */
-        nanosleep(&ts, NULL);
+                               atomic_load(&g_wp_active_threads) > 0 ||
+                               atomic_load(&g_pal_papirus_busy) > 0); i++) {
+        sleep_ms_eintr(5);
     }
     clip_shutdown();
     wf_job_stop(0);
@@ -4825,7 +4936,7 @@ int main(void) {
     if (g_xkb_state) xkb_state_unref(g_xkb_state);
     if (g_xkb_keymap) xkb_keymap_unref(g_xkb_keymap);
     if (g_xkb_ctx) xkb_context_unref(g_xkb_ctx);
-    if (g_kbd) wl_keyboard_destroy(g_kbd);
+    if (g_kbd) { if (g_seat_ver >= 3) wl_keyboard_release(g_kbd); else wl_keyboard_destroy(g_kbd); }
     if (g_layer) zwlr_layer_surface_v1_destroy(g_layer);
     if (g_frac_obj) wp_fractional_scale_v1_destroy(g_frac_obj);
     if (g_viewport) wp_viewport_destroy(g_viewport);
@@ -4837,8 +4948,8 @@ int main(void) {
     if (g_msurf) cairo_surface_destroy(g_msurf);
     if (g_frame_cb) wl_callback_destroy(g_frame_cb);
     if (g_surface) wl_surface_destroy(g_surface);
-    if (g_ptr) wl_pointer_destroy(g_ptr);
-    if (g_seat) wl_seat_destroy(g_seat);
+    if (g_ptr) { if (g_seat_ver >= 3) wl_pointer_release(g_ptr); else wl_pointer_destroy(g_ptr); }
+    if (g_seat) { if (g_seat_ver >= 5) wl_seat_release(g_seat); else wl_seat_destroy(g_seat); }
     if (g_layer_shell) zwlr_layer_shell_v1_destroy(g_layer_shell);
     if (g_shm) wl_shm_destroy(g_shm);
     if (g_comp) wl_compositor_destroy(g_comp);

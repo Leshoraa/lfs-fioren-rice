@@ -1,9 +1,11 @@
 #!/sbin/openrc-run
 description="ASUS Touchpad NumberPad 2.0 daemon (pure C)"
+supervisor="supervise-daemon"
 command="/usr/local/sbin/fioren-numpad"
 command_args="${FIOREN_NUMPAD_ARGS:---start-off}"
-command_background=true
 pidfile="/run/fioren-numpad.pid"
+respawn_delay=5
+respawn_max=0
 
 depend() {
     after udev udev-trigger localmount

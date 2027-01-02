@@ -29,6 +29,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -65,7 +66,10 @@ static const int UX3402ZA_KEYS[ROWS][COLS] = {
 };
 
 static volatile sig_atomic_t g_stop = 0;
-static volatile sig_atomic_t g_sig_action = 0; /* 1=off, 2=on, 3=resync */
+#define SIG_FLAG_OFF    1u
+#define SIG_FLAG_ON     2u
+#define SIG_FLAG_RESYNC 4u
+static _Atomic unsigned int g_sig_flags = 0;
 static int g_sig_pipe[2] = { -1, -1 };
 
 static bool g_start_on = false;
@@ -107,11 +111,11 @@ static void on_signal(int sig) {
     if (sig == SIGINT || sig == SIGTERM)
         g_stop = 1;
     else if (sig == SIGUSR1)
-        g_sig_action = 1;
+        atomic_fetch_or(&g_sig_flags, SIG_FLAG_OFF);
     else if (sig == SIGUSR2)
-        g_sig_action = 2;
+        atomic_fetch_or(&g_sig_flags, SIG_FLAG_ON);
     else if (sig == SIGHUP)
-        g_sig_action = 3;
+        atomic_fetch_or(&g_sig_flags, SIG_FLAG_RESYNC);
     if (g_sig_pipe[1] >= 0) {
         char b = 1;
         ssize_t w = write(g_sig_pipe[1], &b, 1);
@@ -278,10 +282,22 @@ static bool led_send_i2c(const State *st, uint8_t val) {
     return true;
 }
 
+static bool hidraw_matches_i2c_bus(const char *hidraw_path, int bus) {
+    if (!hidraw_path || strncmp(hidraw_path, "/dev/hidraw", 11) != 0 || bus < 0)
+        return false;
+    char link_path[PATH_MAX], real_path[PATH_MAX], needle[32];
+    snprintf(link_path, sizeof(link_path), "/sys/class/hidraw/%s/device", hidraw_path + 5);
+    if (!realpath(link_path, real_path))
+        return false;
+    snprintf(needle, sizeof(needle), "/i2c-%d/i2c-", bus);
+    return strstr(real_path, needle) != NULL &&
+           (strstr(real_path, "ASUE") != NULL || strstr(real_path, "ELAN") != NULL);
+}
+
 static void set_numpad_led(State *st, bool on) {
     uint8_t val = on ? BRIGHT_VAL[g_bright_idx] : 0x00;
-    /* Refresh hidraw path in case device re-enumerated */
-    if (st->hidraw_path[0] == '\0' || access(st->hidraw_path, F_OK) != 0)
+    /* Always verify hidraw identity so post-resume minor shifts never hit the wrong HID device. */
+    if (!hidraw_matches_i2c_bus(st->hidraw_path, st->i2c_bus))
         find_hidraw_for_i2c_bus(st->i2c_bus, st->hidraw_path, sizeof(st->hidraw_path));
     if (led_send_hidraw(st, val))
         return;
@@ -326,8 +342,17 @@ static void emit(int fd, uint16_t type, uint16_t code, int32_t value) {
     ev.type = type;
     ev.code = code;
     ev.value = value;
-    ssize_t w = write(fd, &ev, sizeof(ev));
-    (void)w;
+    for (int tries = 0; tries < 5; tries++) {
+        ssize_t w = write(fd, &ev, sizeof(ev));
+        if (w == (ssize_t)sizeof(ev)) return;
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd p = { .fd = fd, .events = POLLOUT };
+            poll(&p, 1, 2);
+            continue;
+        }
+        break;
+    }
 }
 
 static void emit_key(int fd, int code, bool down) {
@@ -699,9 +724,12 @@ static int open_control_socket(void) {
 }
 
 static void handle_client(State *st) {
-    /* Bounded non-blocking accept + short poll timeout so a stalled video-group
-     * client can never freeze this single-threaded root touchpad daemon. */
-    for (int served = 0; served < 16; served++) {
+    /* Bounded non-blocking accept + tight total budget so a stalled video-group
+     * client can never starve touchpad input or shutdown signals. */
+    long long total_deadline = mono_ms() + 100;
+    for (int served = 0; served < 8 && !g_stop; served++) {
+        if (mono_ms() >= total_deadline)
+            return;
         int cfd = accept4(st->sock_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (cfd < 0) {
             if (errno == EINTR)
@@ -710,8 +738,9 @@ static void handle_client(State *st) {
         }
         char buf[64];
         size_t got = 0;
-        long long deadline = mono_ms() + 150;
-        while (got + 1 < sizeof(buf)) {
+        long long deadline = mono_ms() + 40;
+        if (deadline > total_deadline) deadline = total_deadline;
+        while (got + 1 < sizeof(buf) && !g_stop) {
             long long rem = deadline - mono_ms();
             if (rem <= 0)
                 break;
@@ -845,20 +874,30 @@ int main(int argc, char **argv) {
     else if (st.tp_fd >= 0)
         set_numpad_led(&st, false);
 
+    int retry_ms = 500;
     while (!g_stop) {
-        if (g_sig_action != 0) {
-            int act = g_sig_action;
-            g_sig_action = 0;
-            if (act == 1)
-                set_numpad_active(&st, false, false);
-            else if (act == 2)
-                set_numpad_active(&st, true, false);
-            else if (act == 3 && st.tp_fd >= 0)
+        unsigned int flags = atomic_exchange(&g_sig_flags, 0);
+        if (flags & SIG_FLAG_OFF)
+            set_numpad_active(&st, false, false);
+        if (flags & SIG_FLAG_ON)
+            set_numpad_active(&st, true, false);
+        if (flags & SIG_FLAG_RESYNC) {
+            /* Post-resume resync: release any stuck key/finger slots, re-verify hidraw, re-apply LED. */
+            if (st.active_key) {
+                emit_key(st.uinput_fd, st.active_key, false);
+                st.active_key = 0;
+            }
+            reset_slots(&st);
+            st.ignore_until_lift = false;
+            st.hidraw_path[0] = '\0';
+            if (st.tp_fd >= 0) {
+                find_hidraw_for_i2c_bus(st.i2c_bus, st.hidraw_path, sizeof(st.hidraw_path));
                 set_numpad_led(&st, st.numlock);
+            }
         }
 
         if (st.tp_fd < 0) {
-            /* Keep serving control socket and signal wakeups while waiting for touchpad to reappear */
+            /* Keep serving control socket and signal wakeups while backing off touchpad retries. */
             struct pollfd pfds[2];
             int npfds = 0;
             int sock_idx = -1, sig_idx = -1;
@@ -874,20 +913,26 @@ int main(int argc, char **argv) {
                 pfds[npfds].events = POLLIN;
                 npfds++;
             }
-            poll(pfds, (nfds_t)npfds, 500);
+            poll(pfds, (nfds_t)npfds, retry_ms);
             if (sig_idx >= 0 && (pfds[sig_idx].revents & POLLIN)) {
                 char drain[32];
                 while (read(g_sig_pipe[0], drain, sizeof(drain)) > 0) {}
+                retry_ms = 500;
             }
             if (sock_idx >= 0 && (pfds[sock_idx].revents & POLLIN))
                 handle_client(&st);
             if (!g_stop && open_touchpad(&st)) {
+                retry_ms = 500;
                 if (st.numlock)
                     set_grab(&st, true);
                 set_numpad_led(&st, st.numlock);
+            } else if (retry_ms < 5000) {
+                retry_ms *= 2;
+                if (retry_ms > 5000) retry_ms = 5000;
             }
             continue;
         }
+        retry_ms = 500;
 
         struct pollfd pfds[3];
         int npfds = 0;

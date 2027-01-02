@@ -140,20 +140,21 @@ int main(int argc, char **argv) {
         printf("%d%%\n", cur_pct);
         return 0;
     }
-    if (delta < 0 && cur <= 0)
+    if (delta < 0 && cur <= 1)
         return 0;
     int tgt = cur_pct + delta;
     if (tgt < 1) tgt = 1;
     if (tgt > 100) tgt = 100;
-    if (tgt == cur_pct && cur > 0) return 0;
     long nv = (long)lround((double)tgt * (double)mx / 100.0);
     if (nv < 1) nv = 1;
     if (nv > mx) nv = mx;
-    if (nv == cur) {
-        nv = cur + (delta > 0 ? 1 : -1);
-        if (nv < 1) nv = 1;
-        if (nv > mx) nv = mx;
+    /* Guarantee strict monotonicity: down never jumps up (even when cur rounds to 0%), up never drops. */
+    if (delta < 0 && nv >= cur) {
+        nv = (cur > 1) ? cur - 1 : 1;
+    } else if (delta > 0 && nv <= cur) {
+        nv = (cur < mx) ? cur + 1 : mx;
     }
+    if (nv == cur) return 0;
     if (!write_long_file(bp, nv)) {
         fprintf(stderr, "fioren-brightness: failed writing %s (%s)\n", bp, strerror(errno));
         return 1;

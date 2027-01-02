@@ -423,7 +423,7 @@ static void cc_refresh_state(bool force) {
     cc_refresh_bt();
     cc_refresh_boost();
     cc_refresh_charge();
-    if (!g_cc_wifi_ssid[0] || g_net.type != 1)
+    if (force || !g_cc_wifi_ssid[0] || g_net.type != 1)
         cc_refresh_ssid();
 }
 
@@ -497,11 +497,13 @@ static int cc_split_poll_ms(void) {
     if (!g_ln_open || g_ln_mode != 4 || g_cc_split_active == 0) return 60000;
     double dt = anim_now_sec() - g_cc_split_t0;
     double hold_end = CC_SPLIT_ANIM_OPEN + CC_SPLIT_ANIM_HOLD;
+    double total = hold_end + CC_SPLIT_ANIM_CLOSE;
+    if (dt >= total) return 60000;
     if (dt >= CC_SPLIT_ANIM_OPEN && dt < hold_end) {
         int ms = (int)ceil((hold_end - dt) * 1000.0);
-        return ms < 8 ? 8 : ms;
+        return ms < 16 ? 16 : ms;
     }
-    return 8;
+    return 16;
 }
 
 static void cc_toggle_boost(void) {

@@ -87,20 +87,64 @@ apply_charge_limit() {
     done
 }
 
+read_cpu_temp_c() {
+    # Prefer k10temp/coretemp/zenpower hwmon over thermal_zone0 (which often reads 0C right after s2idle).
+    best=0
+    for nf in /sys/class/hwmon/hwmon*/name; do
+        [ -r "$nf" ] || continue
+        nm="$(cat "$nf" 2>/dev/null || true)"
+        case "$nm" in
+            k10temp|coretemp|zenpower)
+                hd="${nf%/name}"
+                for tf in "$hd"/temp*_input; do
+                    [ -r "$tf" ] || continue
+                    mv="$(cat "$tf" 2>/dev/null || echo 0)"
+                    c=$(( ${mv:-0} / 1000 ))
+                    [ "$c" -gt "$best" ] && best="$c"
+                done
+                ;;
+        esac
+    done
+    if [ "$best" -eq 0 ] && [ -r /sys/class/thermal/thermal_zone0/temp ]; then
+        mv="$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)"
+        best=$(( ${mv:-0} / 1000 ))
+    fi
+    printf '%s\n' "$best"
+}
+
 restore_power_profile() {
     # ASUS EC/WMI can reset throttle_thermal_policy or CPU boost across s2idle.
-    if [ -s /etc/fioren-power-profile ]; then
-        prof="$(head -n 1 /etc/fioren-power-profile 2>/dev/null | tr -d ' \r\n' || true)"
-        case "$prof" in
-            quiet|low-power|power) acpi_p="quiet"; epp="power"; boost="0" ;;
-            performance)           acpi_p="performance"; epp="performance"; boost="1" ;;
-            *)                     acpi_p="balanced"; epp="balance_performance"; boost="1" ;;
-        esac
-        [ -w /sys/firmware/acpi/platform_profile ] && printf '%s\n' "$acpi_p" > /sys/firmware/acpi/platform_profile 2>/dev/null || true
-        for ep in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
-            [ -w "$ep" ] && printf '%s\n' "$epp" > "$ep" 2>/dev/null || true
-        done
-        [ -w /sys/devices/system/cpu/cpufreq/boost ] && printf '%s\n' "$boost" > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+    # Coordinate via shared flock with fioren-keeper so active thermal cooling
+    # (/run/fioren-keeper/thermal-saved) is never overwritten back to performance/balanced.
+    mkdir -p /run/fioren-keeper 2>/dev/null || true
+    _do_restore_profile() {
+        if [ -e /run/fioren-keeper/thermal-saved ]; then
+            [ -w /sys/firmware/acpi/platform_profile ] && printf 'quiet\n' > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+            for ep in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+                [ -w "$ep" ] && printf 'power\n' > "$ep" 2>/dev/null || true
+            done
+            [ -w /sys/devices/system/cpu/cpufreq/boost ] && printf '0\n' > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+        elif [ -s /etc/fioren-power-profile ]; then
+            prof="$(head -n 1 /etc/fioren-power-profile 2>/dev/null | tr -d ' \r\n' || true)"
+            case "$prof" in
+                quiet|low-power|power) acpi_p="quiet"; epp="power"; boost="0" ;;
+                performance)           acpi_p="performance"; epp="performance"; boost="1" ;;
+                *)                     acpi_p="balanced"; epp="balance_performance"; boost="1" ;;
+            esac
+            [ -w /sys/firmware/acpi/platform_profile ] && printf '%s\n' "$acpi_p" > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+            for ep in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+                [ -w "$ep" ] && printf '%s\n' "$epp" > "$ep" 2>/dev/null || true
+            done
+            [ -w /sys/devices/system/cpu/cpufreq/boost ] && printf '%s\n' "$boost" > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+        fi
+    }
+    if command -v flock >/dev/null 2>&1; then
+        (
+            flock -w 2 9 || true
+            _do_restore_profile
+        ) 9>/run/fioren-keeper/power.lock 2>/dev/null || _do_restore_profile
+    else
+        _do_restore_profile
     fi
     for c in /sys/devices/system/cpu/cpu*/cpufreq; do
         [ -r "$c/cpuinfo_min_freq" ] && [ -w "$c/scaling_min_freq" ] || continue
@@ -198,8 +242,7 @@ while [ "$attempt" -lt "$max_attempts" ]; do
     wall_s=$((t_end - t_start))
     hw_us="$(cat /sys/power/suspend_stats/last_hw_sleep 2>/dev/null || echo 0)"
     hw_s=$(( ${hw_us:-0} / 1000000 ))
-    temp_c="$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)"
-    temp_c=$(( ${temp_c:-0} / 1000 ))
+    temp_c="$(read_cpu_temp_c)"
     log_susp "RESUME attempt=$attempt wall=${wall_s}s hw_s0i3=${hw_s}s temp=${temp_c}C"
 
     # If lid reports closed and no external display is attached, wait 1.5s to

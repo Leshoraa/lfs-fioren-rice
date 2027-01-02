@@ -1409,8 +1409,12 @@ static void copy_path_clip(void) {
         setsid();
         pid_t p2 = fork();
         if (p2 == 0) {
-            if (pfd[0] != STDIN_FILENO) dup2(pfd[0], STDIN_FILENO);
-            if (pfd[0] != STDIN_FILENO) close(pfd[0]);
+            if (pfd[0] == STDIN_FILENO) {
+                fcntl(STDIN_FILENO, F_SETFD, 0);
+            } else {
+                dup2(pfd[0], STDIN_FILENO);
+                close(pfd[0]);
+            }
             close(pfd[1]);
             int dn = open("/dev/null", O_WRONLY);
             if (dn >= 0) {
@@ -1888,10 +1892,18 @@ static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !g_ptr) {
         g_ptr = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(g_ptr, &g_ptr_listener, NULL);
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && g_ptr) {
+        wl_pointer_destroy(g_ptr);
+        g_ptr = NULL;
+        g_seek_drag = false;
+        g_vol_drag = false;
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !g_kbd) {
         g_kbd = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(g_kbd, &g_kbd_listener, NULL);
+    } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && g_kbd) {
+        wl_keyboard_destroy(g_kbd);
+        g_kbd = NULL;
     }
 }
 static void seat_name(void *d, struct wl_seat *s, const char *n) { (void)d;(void)s;(void)n; }
@@ -2110,7 +2122,7 @@ int main(int argc, char **argv) {
             g_dirty = true;
         }
         if (g_st.toast_on && t >= g_toast_until) { g_st.toast_on = false; g_dirty = true; }
-        if (t - last_pal >= 0.5) {
+        if (t - last_pal >= 2.0) {
             last_pal = t;
             char tpath[512];
             v_resolve_theme_colors(tpath, sizeof(tpath));
@@ -2131,7 +2143,9 @@ int main(int argc, char **argv) {
             else { wl_display_cancel_read(g_dpy); break; }
         }
 
-        int timeout = (g_st.is_video && g_st.playing) ? 8 : (fabs(g_st.hud_alpha - target_a) > 0.01 ? 16 : 250);
+        bool hud_fading = fabs(g_st.hud_alpha - target_a) > 0.01;
+        int timeout = (g_st.is_video && g_st.playing) ? 16
+                    : (hud_fading ? 16 : (g_st.toast_on || (!keep_hud && g_st.hud_active) ? 250 : 2000));
         struct pollfd pfds[2] = {
             { .fd = wl_display_get_fd(g_dpy), .events = (short)(POLLIN | (need_flush ? POLLOUT : 0)) },
             { .fd = g_wake_fd[0], .events = POLLIN },

@@ -201,10 +201,8 @@ static double g_focus_from = 0.0;
 static double g_focus_ts = -100.0;
 static bool g_focus_want = false;
 static double g_bullet_ts[MAX_SHOW_DOTS];
-static double g_orbit_nudge = 0.0;
-static double g_orbit_nudge_from = 0.0;
-static double g_orbit_nudge_target = 0.0;
-static double g_orbit_nudge_ts = -100.0;
+static int g_sig_pipe[2] = { -1, -1 };
+static time_t g_last_wall_ts = 0;
 static double g_caret_t0 = 0.0;
 static double g_last_orbit_draw = -100.0;
 static int g_last_min = -1;
@@ -517,6 +515,11 @@ static cairo_surface_t *lock_decode_square_art(const char *path) {
     if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024)
         return NULL;
     int iw = 0, ih = 0, comp = 0;
+    if (!stbi_info(path, &iw, &ih, &comp) ||
+        iw <= 0 || ih <= 0 || iw > 8192 || ih > 8192 ||
+        (uint64_t)iw * (uint64_t)ih > 33554432ULL) {
+        return NULL;
+    }
     unsigned char *src = stbi_load(path, &iw, &ih, &comp, 4);
     if (!src || iw <= 0 || ih <= 0 || iw > 8192 || ih > 8192) {
         if (src) stbi_image_free(src);
@@ -899,22 +902,6 @@ static void update_anims(double now) {
         if (dt >= dur) { g_focus_anim = ft; g_focus_ts = -100.0; }
         else g_focus_anim = g_focus_from + (ft - g_focus_from) * ease_out_cubic(dt / dur);
     }
-
-    if (g_orbit_nudge_ts < 0.0) {
-        g_orbit_nudge = g_orbit_nudge_target;
-    } else {
-        double dt = now - g_orbit_nudge_ts;
-        if (dt >= 0.65) { g_orbit_nudge = g_orbit_nudge_target; g_orbit_nudge_ts = -100.0; }
-        else g_orbit_nudge = g_orbit_nudge_from + (g_orbit_nudge_target - g_orbit_nudge_from) * ease_out_cubic(dt / 0.65);
-    }
-}
-
-static void nudge_orbit(double delta) {
-    double now = now_sec();
-    update_anims(now);
-    g_orbit_nudge_from = g_orbit_nudge;
-    g_orbit_nudge_target += delta;
-    g_orbit_nudge_ts = now;
 }
 
 static void set_media_want(bool want) {
@@ -925,7 +912,6 @@ static void set_media_want(bool want) {
     g_media_anim_from = g_media_anim;
     g_media_anim_ts = now;
     if (want) refresh_media();
-    nudge_orbit(want ? 0.14 : -0.05);
     g_dirty = true;
 }
 
@@ -939,7 +925,6 @@ static void set_err_state(bool on) {
     if (on) {
         g_wrong_ts = now;
         g_shake_ts = now;
-        nudge_orbit(-0.18);
     }
     g_dirty = true;
 }
@@ -1230,32 +1215,38 @@ static cairo_surface_t *build_bg_surface(const char *wp_path, int W, int H) {
         if (str_ends_jpg_ci(wp_path))
             raw = load_jpeg_fast_rgba(wp_path, W, H, &iw, &ih);
         if (!raw) {
-            raw = stbi_load(wp_path, &iw, &ih, &ic, 4);
-            from_stbi = (raw != NULL);
+            if (stbi_info(wp_path, &iw, &ih, &ic) &&
+                iw > 0 && ih > 0 && iw <= 16384 && ih <= 16384 &&
+                (uint64_t)iw * (uint64_t)ih <= 67108864ULL) {
+                raw = stbi_load(wp_path, &iw, &ih, &ic, 4);
+                from_stbi = (raw != NULL);
+            }
         }
         if (raw && iw > 0 && ih > 0) {
             cairo_surface_t *src = cairo_image_surface_create(CAIRO_FORMAT_RGB24, iw, ih);
-            uint8_t *sd = cairo_image_surface_get_data(src);
-            int ss = cairo_image_surface_get_stride(src);
-            for (int y = 0; y < ih; y++) {
-                const unsigned char *sp = raw + (size_t)y * (size_t)iw * 4;
-                uint32_t *dp = (uint32_t *)(sd + (size_t)y * (size_t)ss);
-                for (int x = 0; x < iw; x++)
-                    dp[x] = (0xFFu << 24) | ((uint32_t)sp[x * 4] << 16) |
-                            ((uint32_t)sp[x * 4 + 1] << 8) | sp[x * 4 + 2];
+            uint8_t *sd = (cairo_surface_status(src) == CAIRO_STATUS_SUCCESS)
+                          ? cairo_image_surface_get_data(src) : NULL;
+            int ss = sd ? cairo_image_surface_get_stride(src) : 0;
+            if (sd && ss > 0) {
+                for (int y = 0; y < ih; y++) {
+                    const unsigned char *sp = raw + (size_t)y * (size_t)iw * 4;
+                    uint32_t *dp = (uint32_t *)(sd + (size_t)y * (size_t)ss);
+                    for (int x = 0; x < iw; x++)
+                        dp[x] = (0xFFu << 24) | ((uint32_t)sp[x * 4] << 16) |
+                                ((uint32_t)sp[x * 4 + 1] << 8) | sp[x * 4 + 2];
+                }
+                cairo_surface_mark_dirty(src);
+                double s = fmax((double)W / iw, (double)H / ih);
+                cairo_save(cr);
+                cairo_translate(cr, (W - iw * s) * 0.5, (H - ih * s) * 0.5);
+                cairo_scale(cr, s, s);
+                cairo_set_source_surface(cr, src, 0, 0);
+                cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+                cairo_paint(cr);
+                cairo_restore(cr);
             }
-            cairo_surface_mark_dirty(src);
             if (from_stbi) stbi_image_free(raw);
             else free(raw);
-
-            double s = fmax((double)W / iw, (double)H / ih);
-            cairo_save(cr);
-            cairo_translate(cr, (W - iw * s) * 0.5, (H - ih * s) * 0.5);
-            cairo_scale(cr, s, s);
-            cairo_set_source_surface(cr, src, 0, 0);
-            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
-            cairo_paint(cr);
-            cairo_restore(cr);
             cairo_surface_destroy(src);
 
             /* Natural Horizon bottom scrim — upper 65% of wallpaper stays razor-sharp */
@@ -1606,10 +1597,6 @@ static void render_output(OutputLock *ol, bool need_cb) {
         g_first_frame_pending = false;
         g_start_ts = now;
         g_caret_t0 = now;
-        g_orbit_nudge_from = -0.22;
-        g_orbit_nudge = -0.22;
-        g_orbit_nudge_target = 0.0;
-        g_orbit_nudge_ts = now;
     }
     update_anims(now);
 
@@ -1930,8 +1917,16 @@ static bool verify_password(void) {
         _exit(127);
     }
     close(pfd[0]);
-    (void)!write(pfd[1], g_pw, g_pw_len);
-    (void)!write(pfd[1], "\n", 1);
+    /* EINTR-safe full write so SIGUSR1 can never truncate password sent to helper. */
+    size_t woff = 0;
+    while (woff < g_pw_len) {
+        ssize_t nw = write(pfd[1], g_pw + woff, g_pw_len - woff);
+        if (nw < 0) { if (errno == EINTR) continue; break; }
+        if (nw == 0) break;
+        woff += (size_t)nw;
+    }
+    char nl = '\n';
+    while (write(pfd[1], &nl, 1) < 0 && errno == EINTR) {}
     close(pfd[1]);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) ;
@@ -1994,12 +1989,31 @@ static void kb_repeat_info(void *data, struct wl_keyboard *kb, int32_t rate, int
 }
 
 static void on_sigusr1(int sig) {
+    int saved = errno;
     (void)sig;
     g_dpms_req_off = 1;
+    if (g_sig_pipe[1] >= 0) {
+        char b = 1;
+        ssize_t w = write(g_sig_pipe[1], &b, 1);
+        (void)w;
+    }
+    errno = saved;
 }
 
 static void power_mode_cb(void *data, struct zwlr_output_power_v1 *p, uint32_t mode) {
-    (void)data; (void)p; (void)mode;
+    OutputLock *ol = data;
+    (void)p;
+    if (mode == ZWLR_OUTPUT_POWER_V1_MODE_ON && g_dpms_off) {
+        g_dpms_off = false;
+        g_last_input_ts = now_sec();
+        if (ol && ol->frame_cb) {
+            wl_callback_destroy(ol->frame_cb);
+            ol->frame_cb = NULL;
+        }
+        refresh_sys_info(true);
+        mark_all_static_dirty();
+        g_dirty = true;
+    }
 }
 
 static void power_failed_cb(void *data, struct zwlr_output_power_v1 *p) {
@@ -2029,6 +2043,11 @@ static void set_all_outputs_power(bool on) {
     OutputLock *ol;
     wl_list_for_each(ol, &g_outputs, link) {
         if (!ol->power) output_attach_power(ol);
+        if (!on && ol->frame_cb) {
+            /* Never leave a stale frame_cb hanging across DPMS-OFF / s2idle resume. */
+            wl_callback_destroy(ol->frame_cb);
+            ol->frame_cb = NULL;
+        }
         if (ol->power) {
             zwlr_output_power_v1_set_mode(
                 ol->power,
@@ -2107,7 +2126,6 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
             g_exit_code = 0;
             g_unlocking = true;
             g_unlock_ts = now_sec();
-            nudge_orbit(0.42);
             g_dirty = true;
         } else {
             int dots = count_utf8_cp(g_pw, g_pw_len);
@@ -2133,7 +2151,6 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
             g_wrong_dots = 0;
             set_err_state(false);
             sync_focus_state();
-            nudge_orbit(0.028);
             g_dirty = true;
         }
         wipe_mem(u8, sizeof(u8));
@@ -2235,7 +2252,6 @@ static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32
     else if (btn == 2) spawn_playerctl("next");
     else return;
     g_media_recheck_ts = now_sec() + 0.14;
-    nudge_orbit(btn == 0 ? -0.09 : 0.09);
     g_dirty = true;
 }
 static void ptr_axis(void *data, struct wl_pointer *p, uint32_t time_ms, uint32_t axis, wl_fixed_t val) {
@@ -2392,7 +2408,14 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
         wl_output_add_listener(ol->output, &g_out_l, ol);
         wl_list_insert(&g_outputs, &ol->link);
         output_attach_power(ol);
-        if (g_lock) output_lock_create_surface(ol);
+        if (g_lock) {
+            output_lock_create_surface(ol);
+            if (g_dpms_off && g_power_mgr) {
+                output_attach_power(ol);
+                if (ol->power)
+                    zwlr_output_power_v1_set_mode(ol->power, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+            }
+        }
     }
 }
 
@@ -2412,7 +2435,15 @@ static const struct wl_registry_listener g_reg_l = {
 };
 
 int main(void) {
+    /* Never die on stray termination signals while holding ext-session-lock-v1
+     * (dying before unlock permanently locks the Wayland session). */
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGUSR2, SIG_IGN);
+    if (pipe2(g_sig_pipe, O_CLOEXEC | O_NONBLOCK) != 0)
+        g_sig_pipe[0] = g_sig_pipe[1] = -1;
     {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
@@ -2473,10 +2504,7 @@ int main(void) {
     g_start_ts = now_sec();
     g_last_input_ts = g_start_ts;
     g_caret_t0 = g_start_ts;
-    g_orbit_nudge_from = -0.22;
-    g_orbit_nudge = -0.22;
-    g_orbit_nudge_target = 0.0;
-    g_orbit_nudge_ts = g_start_ts;
+    g_last_wall_ts = time(NULL);
     g_first_frame_pending = true;
 
     g_lock = ext_session_lock_manager_v1_lock(g_lock_mgr);
@@ -2504,6 +2532,15 @@ int main(void) {
         }
         if (g_wrong && now - g_wrong_ts >= 2.6)
             set_err_state(false);
+        /* Always tick media-art child watchdog/reaper even when drawer is closed or DPMS off. */
+        if (g_media_art_pid > 0)
+            lock_art_ensure();
+        /* Auto-clear stale partial password after 30s idle so DPMS-off is never permanently blocked. */
+        if (g_pw_len > 0 && !g_unlocking && (now - g_last_input_ts >= 30.0)) {
+            clear_pw();
+            sync_focus_state();
+            g_dirty = true;
+        }
         if (!g_dpms_off) {
             if (g_media_recheck_ts > 0.0 && now >= g_media_recheck_ts) {
                 g_media_recheck_ts = -100.0;
@@ -2515,9 +2552,12 @@ int main(void) {
             }
         }
         time_t tt = time(NULL);
-        struct tm *tm = localtime(&tt);
-        if (!g_dpms_off && tm && tm->tm_min != g_last_min) {
-            refresh_sys_info(false);
+        struct tm tm_buf;
+        struct tm *tm = localtime_r(&tt, &tm_buf);
+        bool wall_jumped = (g_last_wall_ts > 0 && llabs((long long)(tt - g_last_wall_ts)) > 90);
+        g_last_wall_ts = tt;
+        if (!g_dpms_off && ((tm && tm->tm_min != g_last_min) || wall_jumped)) {
+            refresh_sys_info(wall_jumped);
             mark_all_static_dirty();
             g_dirty = true;
         }
@@ -2544,19 +2584,20 @@ int main(void) {
         /* Clean event/vsync sleep — 0% CPU when idle or DPMS-off. */
         int poll_ms = 5000;
         if (g_dpms_off) {
-            poll_ms = 60000;
+            poll_ms = (g_media_art_pid > 0) ? 2000 : 60000;
         } else if (fast && any_cb) {
             poll_ms = 250;
         } else if (fast) {
             poll_ms = 16;
         } else if (g_pw_len > 0) {
-            poll_ms = 250;
+            poll_ms = 500;
             g_dirty = true;
         } else if (tm) {
             int secs_left = 60 - tm->tm_sec;
             poll_ms = (secs_left > 0 ? secs_left : 1) * 1000 + 20;
             if (poll_ms > 60000) poll_ms = 60000;
         }
+        if (g_media_art_pid > 0 && poll_ms > 2000) poll_ms = 2000;
         if (!g_dpms_off && !g_unlocking && !fast && g_pw_len == 0 && !g_wrong && g_power_mgr) {
             int rem = (int)((DPMS_IDLE_SEC - (now - g_last_input_ts)) * 1000.0) + 50;
             if (rem < 50) rem = 50;
@@ -2590,30 +2631,57 @@ int main(void) {
             }
         }
         if (wl_fatal) break;
-        if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) {
+        /* If dispatching pending events dirtied UI, unlocked, or triggered DPMS, render now. */
+        if (!g_running || g_dpms_req_off || (!g_dpms_off && g_dirty)) {
             wl_display_cancel_read(g_dpy);
-            break;
+            continue;
         }
-        struct pollfd pfd = { .fd = wfd, .events = POLLIN };
-        int pr = poll(&pfd, 1, poll_ms);
+        bool need_flush = false;
+        if (wl_display_flush(g_dpy) < 0) {
+            if (errno == EAGAIN) {
+                need_flush = true;
+            } else {
+                wl_display_cancel_read(g_dpy);
+                break;
+            }
+        }
+        struct pollfd pfds[2];
+        int npfds = 0;
+        pfds[npfds++] = (struct pollfd){ .fd = wfd, .events = (short)(POLLIN | (need_flush ? POLLOUT : 0)) };
+        int sig_idx = -1;
+        if (g_sig_pipe[0] >= 0) {
+            sig_idx = npfds;
+            pfds[npfds++] = (struct pollfd){ .fd = g_sig_pipe[0], .events = POLLIN };
+        }
+        int pr = poll(pfds, (nfds_t)npfds, poll_ms);
         if (pr < 0) {
             wl_display_cancel_read(g_dpy);
             if (errno != EINTR) break;
         } else if (pr > 0) {
-            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            if (sig_idx >= 0 && (pfds[sig_idx].revents & POLLIN)) {
+                char drain[32];
+                while (read(g_sig_pipe[0], drain, sizeof(drain)) > 0) {}
+            }
+            if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                 wl_display_cancel_read(g_dpy);
                 break;
             }
-            if (pfd.revents & POLLIN) {
+            if (pfds[0].revents & POLLIN) {
                 if (wl_display_read_events(g_dpy) < 0) break;
                 if (wl_display_dispatch_pending(g_dpy) < 0) break;
             } else {
                 wl_display_cancel_read(g_dpy);
             }
+            if (pfds[0].revents & POLLOUT) {
+                if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN) break;
+            }
         } else {
             wl_display_cancel_read(g_dpy);
         }
     }
+
+    if (g_sig_pipe[0] >= 0) { close(g_sig_pipe[0]); g_sig_pipe[0] = -1; }
+    if (g_sig_pipe[1] >= 0) { close(g_sig_pipe[1]); g_sig_pipe[1] = -1; }
 
     clear_pw();
     lock_art_free();

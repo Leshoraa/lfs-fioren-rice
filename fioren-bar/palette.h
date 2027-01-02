@@ -543,8 +543,62 @@ static void pal_sync_qt6ct(PalRGB bg, PalRGB fg, PalRGB accent, const PalRGB ans
     }
 }
 
+typedef struct {
+    char root[448];
+    char tpl_root[480];
+    char stamp_path[480];
+    char h_acc[8], h_dark[8], h_glyph[8], h_paper[8];
+    char stamp[64];
+} PalPapirusJob;
+
+static _Atomic int g_pal_papirus_busy = 0;
+
+static void *pal_sync_papirus_thread(void *arg) {
+    PalPapirusJob *j = (PalPapirusJob *)arg;
+    static const char *const sizes[] = { "16x16", "22x22", "48x48" };
+    char *buf = malloc(32768);
+    if (buf) {
+        for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+            char sdir[512], ddir[512];
+            snprintf(sdir, sizeof(sdir), "%s/%s", j->tpl_root, sizes[si]);
+            snprintf(ddir, sizeof(ddir), "%s/%s/places", j->root, sizes[si]);
+            DIR *dir = opendir(sdir);
+            if (!dir) continue;
+            struct dirent *de;
+            while ((de = readdir(dir)) != NULL) {
+                const char *name = de->d_name;
+                size_t nlen = strlen(name);
+                if (nlen < 5 || strcmp(name + nlen - 4, ".svg") != 0) continue;
+                char spath[768], dpath[768];
+                if (snprintf(spath, sizeof(spath), "%s/%s", sdir, name) >= (int)sizeof(spath)) continue;
+                if (snprintf(dpath, sizeof(dpath), "%s/%s", ddir, name) >= (int)sizeof(dpath)) continue;
+                int fd = open(spath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (fd < 0) continue;
+                ssize_t nr = read(fd, buf, 32767);
+                close(fd);
+                if (nr <= 0 || nr >= 32767) continue;
+                buf[nr] = 0;
+                for (ssize_t i = 0; i + 7 <= nr; i++) {
+                    if (buf[i] != '#') continue;
+                    if (!strncasecmp(buf + i, "#8e8e8e", 7))      { memcpy(buf + i, j->h_acc, 7);   i += 6; }
+                    else if (!strncasecmp(buf + i, "#727272", 7)) { memcpy(buf + i, j->h_dark, 7);  i += 6; }
+                    else if (!strncasecmp(buf + i, "#323232", 7)) { memcpy(buf + i, j->h_glyph, 7); i += 6; }
+                    else if (!strncasecmp(buf + i, "#e4e4e4", 7)) { memcpy(buf + i, j->h_paper, 7); i += 6; }
+                }
+                pal_write_atomic(dpath, buf);
+            }
+            closedir(dir);
+        }
+        pal_write_atomic(j->stamp_path, j->stamp);
+        free(buf);
+    }
+    free(j);
+    atomic_store(&g_pal_papirus_busy, 0);
+    return NULL;
+}
+
 /* Recolor the 155 lightweight SVG templates in ~/.local/share/icons/Papirus-Fioren/.tpl
- * to the current wallpaper primary (accent) color. Skips completely if unchanged (~0 ms). */
+ * asynchronously so wallpaper switching never blocks the Wayland UI thread. */
 static void pal_sync_papirus_fioren(PalRGB bg, PalRGB fg, PalRGB accent) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) return;
@@ -580,40 +634,28 @@ static void pal_sync_papirus_fioren(PalRGB bg, PalRGB fg, PalRGB accent) {
         if (got == sn && memcmp(old_stamp, stamp, (size_t)sn) == 0) return;
     }
 
-    static const char *const sizes[] = { "16x16", "22x22", "48x48" };
-    char buf[32768];
-    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
-        char sdir[512], ddir[512];
-        snprintf(sdir, sizeof(sdir), "%s/%s", tpl_root, sizes[si]);
-        snprintf(ddir, sizeof(ddir), "%s/%s/places", root, sizes[si]);
-        DIR *dir = opendir(sdir);
-        if (!dir) continue;
-        struct dirent *de;
-        while ((de = readdir(dir)) != NULL) {
-            const char *name = de->d_name;
-            size_t nlen = strlen(name);
-            if (nlen < 5 || strcmp(name + nlen - 4, ".svg") != 0) continue;
-            char spath[768], dpath[768];
-            if (snprintf(spath, sizeof(spath), "%s/%s", sdir, name) >= (int)sizeof(spath)) continue;
-            if (snprintf(dpath, sizeof(dpath), "%s/%s", ddir, name) >= (int)sizeof(dpath)) continue;
-            int fd = open(spath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-            if (fd < 0) continue;
-            ssize_t nr = read(fd, buf, sizeof(buf) - 1);
-            close(fd);
-            if (nr <= 0 || nr >= (ssize_t)sizeof(buf) - 1) continue;
-            buf[nr] = 0;
-            for (ssize_t i = 0; i + 7 <= nr; i++) {
-                if (buf[i] != '#') continue;
-                if (!strncasecmp(buf + i, "#8e8e8e", 7))      { memcpy(buf + i, h_acc, 7);   i += 6; }
-                else if (!strncasecmp(buf + i, "#727272", 7)) { memcpy(buf + i, h_dark, 7);  i += 6; }
-                else if (!strncasecmp(buf + i, "#323232", 7)) { memcpy(buf + i, h_glyph, 7); i += 6; }
-                else if (!strncasecmp(buf + i, "#e4e4e4", 7)) { memcpy(buf + i, h_paper, 7); i += 6; }
-            }
-            pal_write_atomic(dpath, buf);
-        }
-        closedir(dir);
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&g_pal_papirus_busy, &expected, 1))
+        return;
+    PalPapirusJob *j = malloc(sizeof(*j));
+    if (!j) { atomic_store(&g_pal_papirus_busy, 0); return; }
+    snprintf(j->root, sizeof(j->root), "%s", root);
+    snprintf(j->tpl_root, sizeof(j->tpl_root), "%s", tpl_root);
+    snprintf(j->stamp_path, sizeof(j->stamp_path), "%s", stamp_path);
+    memcpy(j->h_acc, h_acc, sizeof(j->h_acc));
+    memcpy(j->h_dark, h_dark, sizeof(j->h_dark));
+    memcpy(j->h_glyph, h_glyph, sizeof(j->h_glyph));
+    memcpy(j->h_paper, h_paper, sizeof(j->h_paper));
+    memcpy(j->stamp, stamp, sizeof(j->stamp));
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, pal_sync_papirus_thread, j) != 0) {
+        free(j);
+        atomic_store(&g_pal_papirus_busy, 0);
     }
-    pal_write_atomic(stamp_path, stamp);
+    pthread_attr_destroy(&attr);
 }
 
 /* Keep ~/.config/falkon/start.html synced to the wallpaper palette when Falkon is set up.

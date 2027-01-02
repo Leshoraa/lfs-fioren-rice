@@ -155,6 +155,11 @@ static void wp_save_thumb_cache(const char *img_path, int64_t fsize, int64_t fmt
 
 static uint32_t *wp_decode_thumb(const char *path) {
     int iw = 0, ih = 0, comp = 0;
+    if (!stbi_info(path, &iw, &ih, &comp) ||
+        iw <= 0 || ih <= 0 || iw > 16384 || ih > 16384 ||
+        (uint64_t)iw * (uint64_t)ih > 67108864ULL) {
+        return NULL;
+    }
     unsigned char *src = stbi_load(path, &iw, &ih, &comp, 4);
     if (!src || iw <= 0 || ih <= 0) {
         if (src) stbi_image_free(src);

@@ -9,11 +9,13 @@
 #define _GNU_SOURCE
 #include <alsa/asoundlib.h>
 #include <math.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static bool read_line_small(const char *path, char *buf, size_t cap) {
@@ -51,11 +53,20 @@ static void exec_wpctl(char *const argv[]) {
 
 static void spawn_unmute_pw(void) {
     if (!has_pipewire_sock()) return;
+    /* Double-fork so init/subreaper adopts wpctl and fioren-volume never leaves a zombie. */
     pid_t pid = fork();
     if (pid == 0) {
-        char *const args[] = { "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0", NULL };
-        exec_wpctl(args);
-        _exit(127);
+        pid_t gpid = fork();
+        if (gpid == 0) {
+            char *const args[] = { "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0", NULL };
+            exec_wpctl(args);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (pid > 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0) {}
     }
 }
 

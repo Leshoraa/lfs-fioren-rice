@@ -1,9 +1,13 @@
 #!/sbin/openrc-run
-description="Fioren LFS System Maintainer (thermal, RAM, logs, tmpfs, Nix GC, TRIM)"
+description="Fioren LFS System Maintainer (pure-C thermal, RAM/zram, logs, tmpfs, SNTP, watchdog, Nix GC, TRIM)"
+supervisor="supervise-daemon"
 command="/usr/local/bin/fioren-keeper"
 command_args="daemon"
-command_background=true
 pidfile="/run/fioren-keeper.pid"
+respawn_delay=5
+respawn_max=0
+supervise_daemon_args="--oom-score-adj -800"
+extra_started_commands="reload"
 
 depend() {
     need localmount
@@ -13,4 +17,10 @@ depend() {
 
 start_pre() {
     checkpath --directory --mode 0755 /run/fioren-keeper /var/lib/fioren-keeper
+}
+
+reload() {
+    ebegin "Reloading fioren-keeper configuration"
+    supervise-daemon "${RC_SVCNAME}" --signal HUP --pidfile "${pidfile}"
+    eend $?
 }

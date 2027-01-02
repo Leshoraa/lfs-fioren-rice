@@ -630,7 +630,7 @@ def main():
             "wp_async_cb(int fd, uint32_t mask, void *data)\n"
             "{\n"
             "\tchar drain[64];\n"
-            "\tWpResult res;\n"
+            "\tWpResult res = {0};\n"
             "\tbool have = false;\n"
             "\tstruct wlr_buffer *nb;\n\n"
             "\t(void)mask;\n"
@@ -1649,7 +1649,23 @@ def main():
          '\t\tm->uni->p.orbit_speed = cfg.orbit_speed;\n'
          '\t\tm->uni->layout_dirty = true;\n'
          '\t}\n'
-         '\tuni_step(m->uni, dt);'),
+         '\tif (!m->occluded || m->tag_anim || m->attach_probe || cam_moving(&m->cam) ||\n'
+         '\t\t\t(fan_spin_active && m == selmon) || m->fan_rpm > 0.0)\n'
+         '\t\tuni_step(m->uni, dt);'),
+        (
+            "\tfor (i = 0; i < m->uni->n && !more; i++)\n"
+            "\t\tif (body_active(m->uni, m->uni->bodies[i]))\n"
+            "\t\t\tmore = true;\n"
+            "\tif (world_place_clients(m, now))\n"
+            "\t\tmore = true;",
+            "\tif (world_place_clients(m, now))\n"
+            "\t\tmore = true;\n"
+            "\tif (!m->occluded || m->tag_anim) {\n"
+            "\t\tfor (i = 0; i < m->uni->n && !more; i++)\n"
+            "\t\t\tif (body_active(m->uni, m->uni->bodies[i]))\n"
+            "\t\t\t\tmore = true;\n"
+            "\t}"
+        ),
     ])
 
     # 2b. tags.h: clear smooth zoom/fan state across switches, idle inhibitor, disabled-monitor migration
@@ -1785,6 +1801,19 @@ def main():
             "\tm->lock_surface = lock_surface;"
         ),
         (
+            "\tfocusclient(focustop(selmon), 0);\n"
+            "\tmotionnotify(0, NULL, 0, 0, 0, 0);",
+            "\tfocusclient(focustop(selmon), 0);\n"
+            "\tmotionnotify(0, NULL, 0, 0, 0, 0);\n"
+            "\t{\n"
+            "\t\tMonitor *um;\n\n"
+            "\t\twl_list_for_each(um, &mons, link) {\n"
+            "\t\t\tif (um->wlr_output && um->wlr_output->enabled)\n"
+            "\t\t\t\twlr_output_schedule_frame(um->wlr_output);\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        (
             "destroy:\n\twl_list_remove(&lock->new_surface.link);",
             "destroy:\n"
             "\t{\n"
@@ -1881,6 +1910,16 @@ def main():
             "\t\t\t\twlr_scene_node_set_position(&scene_tree->node, m->m.x, m->m.y);\n"
             "\t\t\twlr_session_lock_surface_v1_configure(m->lock_surface, m->m.width, m->m.height);\n"
             "\t\t}"
+        ),
+        (
+            "\tmore = world_frame(m, now, dt);\n"
+            "\tfades_frame(m, now, &more);",
+            "\tif (locked) {\n"
+            "\t\tmore = false;\n"
+            "\t} else {\n"
+            "\t\tmore = world_frame(m, now, dt);\n"
+            "\t\tfades_frame(m, now, &more);\n"
+            "\t}"
         ),
         (
             "\t\twl_list_for_each(c, &clients, link) {\n\t\t\tif (!c->mon && client_surface(c)->mapped) {",
@@ -4169,6 +4208,11 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             "\t\texecl(\"/bin/sh\", \"/bin/sh\", \"-c\", cmd, (char *)NULL);\n"
             "\t\t_exit(127);\n"
             "\t}"
+        ),
+        (
+            "\tspawn_cmd(\"systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE\");",
+            "\tif (access(\"/run/systemd/system\", F_OK) == 0)\n"
+            "\t\tspawn_cmd(\"systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE\");"
         ),
         (
             "\tset_activation_env();\n"

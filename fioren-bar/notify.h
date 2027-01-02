@@ -232,14 +232,25 @@ static struct wl_surface *g_ptr_surface = NULL;
 static double g_toast_ptr_x = -1, g_toast_ptr_y = -1;
 
 /* Thread-safe GDBus -> poll() queue */
+#define NT_QUEUE_CAP 64
 static int g_nt_pipe[2] = { -1, -1 };
 static pthread_mutex_t g_nt_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_nt_cond = PTHREAD_COND_INITIALIZER;
-static PendingToast g_nt_queue[16];
+static PendingToast g_nt_queue[NT_QUEUE_CAP];
 static int g_nt_qhead = 0, g_nt_qtail = 0, g_nt_qcount = 0;
-static uint32_t g_nt_close_q[16];
+static uint32_t g_nt_close_q[NT_QUEUE_CAP];
 static int g_nt_chead = 0, g_nt_ctail = 0, g_nt_ccount = 0;
 static uint32_t g_nt_next_id = 1;
+static double g_nt_last_drain_draw = 0.0;
+static double g_nt_last_osd_draw = 0.0;
+static double g_nt_last_toast_draw = 0.0;
+
+static uint32_t nt_alloc_id_locked(void) {
+    uint32_t id = g_nt_next_id++;
+    if (g_nt_next_id == 0) g_nt_next_id = 1;
+    if (id == 0) id = g_nt_next_id++;
+    return id;
+}
 static guint g_nt_owner_id = 0;
 static guint g_nt_reg_id = 0;
 static GDBusConnection *g_nt_conn = NULL;
@@ -321,14 +332,16 @@ static const struct zwlr_layer_surface_v1_listener g_toast_layer_listener = {
 static void osd_ensure_surface(void) {
     if (g_osd.surface || !g_comp || !g_layer_shell) return;
     g_osd.surface = wl_compositor_create_surface(g_comp);
+    if (!g_osd.surface) return;
     if (g_viewporter)
         g_osd.viewport = wp_viewporter_get_viewport(g_viewporter, g_osd.surface);
     if (g_frac_mgr) {
         g_osd.frac = wp_fractional_scale_manager_v1_get_fractional_scale(g_frac_mgr, g_osd.surface);
-        wp_fractional_scale_v1_add_listener(g_osd.frac, &g_frac_listener, NULL);
+        if (g_osd.frac) wp_fractional_scale_v1_add_listener(g_osd.frac, &g_frac_listener, NULL);
     }
     g_osd.layer = zwlr_layer_shell_v1_get_layer_surface(
         g_layer_shell, g_osd.surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "fioren-osd");
+    if (!g_osd.layer) { nt_osd_destroy_surface(); return; }
     zwlr_layer_surface_v1_set_anchor(g_osd.layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP);
     zwlr_layer_surface_v1_set_margin(g_osd.layer, g_cfg.margin_top + g_cfg.bar_height + g_cfg.osd_margin_top, 0, 0, 0);
     zwlr_layer_surface_v1_set_size(g_osd.layer, (uint32_t)g_cfg.osd_w, (uint32_t)g_cfg.osd_h);
@@ -337,22 +350,26 @@ static void osd_ensure_surface(void) {
     zwlr_layer_surface_v1_add_listener(g_osd.layer, &g_osd_layer_listener, NULL);
     /* Click-through so OSD never blocks clicks underneath */
     struct wl_region *empty = wl_compositor_create_region(g_comp);
-    wl_surface_set_input_region(g_osd.surface, empty);
-    wl_region_destroy(empty);
+    if (empty) {
+        wl_surface_set_input_region(g_osd.surface, empty);
+        wl_region_destroy(empty);
+    }
     wl_surface_commit(g_osd.surface);
 }
 
 static void toast_ensure_surface(void) {
     if (g_toast_surface || !g_comp || !g_layer_shell) return;
     g_toast_surface = wl_compositor_create_surface(g_comp);
+    if (!g_toast_surface) return;
     if (g_viewporter)
         g_toast_viewport = wp_viewporter_get_viewport(g_viewporter, g_toast_surface);
     if (g_frac_mgr) {
         g_toast_frac = wp_fractional_scale_manager_v1_get_fractional_scale(g_frac_mgr, g_toast_surface);
-        wp_fractional_scale_v1_add_listener(g_toast_frac, &g_frac_listener, NULL);
+        if (g_toast_frac) wp_fractional_scale_v1_add_listener(g_toast_frac, &g_frac_listener, NULL);
     }
     g_toast_layer = zwlr_layer_shell_v1_get_layer_surface(
         g_layer_shell, g_toast_surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "fioren-notify");
+    if (!g_toast_layer) { nt_toast_destroy_surface(); return; }
     zwlr_layer_surface_v1_set_anchor(g_toast_layer,
         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
     zwlr_layer_surface_v1_set_margin(g_toast_layer, g_cfg.margin_top + g_cfg.bar_height + g_cfg.toast_margin_top, g_cfg.margin_lr, 0, 0);
@@ -1211,12 +1228,12 @@ static void nt_drain_queue(void) {
         pthread_mutex_lock(&g_nt_lock);
         if (g_nt_qcount > 0) {
             pt = g_nt_queue[g_nt_qhead];
-            g_nt_qhead = (g_nt_qhead + 1) % 16;
+            g_nt_qhead = (g_nt_qhead + 1) % NT_QUEUE_CAP;
             g_nt_qcount--;
             has_pt = true;
         } else if (g_nt_ccount > 0) {
             cid = g_nt_close_q[g_nt_chead];
-            g_nt_chead = (g_nt_chead + 1) % 16;
+            g_nt_chead = (g_nt_chead + 1) % NT_QUEUE_CAP;
             g_nt_ccount--;
             has_cid = true;
         }
@@ -1281,7 +1298,8 @@ static bool nt_dock_needs_frame(void) {
     if (g_dock_h_spr.active || g_dock_w_spr.active ||
         g_dock_a_spr.active || g_dock_ghost_a.active) return true;
     if (g_osd.active && fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05) return true;
-    return nt_dock_has_drain();
+    /* Drain bar updates at 10 Hz via nt_poll_ms() instead of spinning at 60 FPS for up to 1h. */
+    return false;
 }
 
 static int nt_poll_ms(void) {
@@ -1290,36 +1308,36 @@ static int nt_poll_ms(void) {
         if (g_frame_cb) return 50;
         if (g_dock_h_spr.active || g_dock_w_spr.active ||
             g_dock_a_spr.active || g_dock_ghost_a.active)
-            return 8;
+            return 16;
         if (g_osd.active) {
             if (fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05 || now >= g_osd.hide_at)
-                return 8;
+                return 16;
             int ms = (int)ceil((g_osd.hide_at - now) * 1000.0);
-            if (ms < 8) ms = 8;
+            if (ms < 16) ms = 16;
             if (ms > 500) ms = 500;
             return ms;
         }
         if (nt_dock_has_drain())
-            return 16;
+            return 100;
         if (g_ntoasts > 0) {
             int best = 500;
             for (int i = 0; i < g_ntoasts; i++) {
                 double rem = g_toasts[i].expire_at - now;
-                if (rem <= 0.0) return 8;
+                if (rem <= 0.0) return 16;
                 int ms = (int)ceil(rem * 1000.0);
-                if (ms < 8) ms = 8;
+                if (ms < 16) ms = 16;
                 if (ms < best) best = ms;
             }
             return best;
         }
-        return 1000;
+        return 10000;
     }
     if (g_osd.surface != NULL) {
         if (g_osd.dirty || fabs(g_osd.shown_pct - g_osd.to_pct) > 0.05 || now >= g_osd.hide_at)
-            return 8;
+            return 16;
         double wait_s = g_osd.hide_at - now;
         int ms = (int)ceil(wait_s * 1000.0);
-        if (ms < 8) ms = 8;
+        if (ms < 16) ms = 16;
         if (ms > 500) ms = 500;
         return ms;
     }
@@ -1327,16 +1345,16 @@ static int nt_poll_ms(void) {
         int best = 500;
         for (int i = 0; i < g_ntoasts; i++) {
             if (now - g_toasts[i].born_at < 0.22 || g_toasts[i].expire_at - now < 0.22)
-                return 8;
+                return 16;
             double until_fade = (g_toasts[i].expire_at - 0.22) - now;
-            if (until_fade <= 0.0) return 8;
+            if (until_fade <= 0.0) return 16;
             int ms = (int)ceil(until_fade * 1000.0);
-            if (ms < 8) ms = 8;
+            if (ms < 16) ms = 16;
             if (ms < best) best = ms;
         }
         return best;
     }
-    return 1000;
+    return 10000;
 }
 
 static void nt_tick_and_render(void) {
@@ -1381,7 +1399,8 @@ static void nt_tick_and_render(void) {
             for (int i = g_ntoasts - 1; i >= 0; i--) {
                 if (now >= g_toasts[i].expire_at) nt_remove_toast_at(i, 1);
             }
-            if (nt_dock_has_drain() && (!g_frame_cb || now - g_last_render_ts >= 0.05)) {
+            if (nt_dock_has_drain() && (now - g_nt_last_drain_draw) >= 0.095) {
+                g_nt_last_drain_draw = now;
                 g_dirty = true;
             }
         }
@@ -1406,12 +1425,18 @@ static void nt_tick_and_render(void) {
                 double na = 1.0 - ease_out_cubic(fp);
                 if (fabs(na - g_osd.alpha) > 0.005) need = true;
                 g_osd.alpha = na;
-                if (need) nt_render_osd();
+                if (need && (g_osd.dirty || now - g_nt_last_osd_draw >= 0.016)) {
+                    g_nt_last_osd_draw = now;
+                    nt_render_osd();
+                }
             }
         } else {
             if (fabs(g_osd.alpha - 1.0) > 0.005) need = true;
             g_osd.alpha = 1.0;
-            if (need) nt_render_osd();
+            if (need && (g_osd.dirty || now - g_nt_last_osd_draw >= 0.016)) {
+                g_nt_last_osd_draw = now;
+                nt_render_osd();
+            }
         }
     }
 
@@ -1425,7 +1450,10 @@ static void nt_tick_and_render(void) {
                 if (now - g_toasts[i].born_at < 0.22 || g_toasts[i].expire_at - now < 0.22)
                     anim_t = true;
             }
-            if (anim_t) nt_render_toasts();
+            if (anim_t && (g_toast_dirty || now - g_nt_last_toast_draw >= 0.016)) {
+                g_nt_last_toast_draw = now;
+                nt_render_toasts();
+            }
         }
     }
 }
@@ -1487,9 +1515,9 @@ static void nt_method_call(GDBusConnection *conn, const gchar *sender, const gch
         guint32 id = 0;
         g_variant_get(params, "(u)", &id);
         pthread_mutex_lock(&g_nt_lock);
-        if (g_nt_ccount < 16) {
+        if (g_nt_ccount < NT_QUEUE_CAP) {
             g_nt_close_q[g_nt_ctail] = id;
-            g_nt_ctail = (g_nt_ctail + 1) % 16;
+            g_nt_ctail = (g_nt_ctail + 1) % NT_QUEUE_CAP;
             g_nt_ccount++;
         }
         pthread_mutex_unlock(&g_nt_lock);
@@ -1530,8 +1558,8 @@ static void nt_method_call(GDBusConnection *conn, const gchar *sender, const gch
         }
 
         pthread_mutex_lock(&g_nt_lock);
-        uint32_t id = repl > 0 ? repl : g_nt_next_id++;
-        if (g_nt_qcount < 16) {
+        uint32_t id = repl > 0 ? repl : nt_alloc_id_locked();
+        if (g_nt_qcount < NT_QUEUE_CAP) {
             PendingToast *pt = &g_nt_queue[g_nt_qtail];
             pt->id = id;
             pt->replaces_id = repl;
@@ -1542,7 +1570,7 @@ static void nt_method_call(GDBusConnection *conn, const gchar *sender, const gch
             pt->urgency = urgency;
             pt->has_default_action = has_default_action;
             pt->timeout_ms = timeout;
-            g_nt_qtail = (g_nt_qtail + 1) % 16;
+            g_nt_qtail = (g_nt_qtail + 1) % NT_QUEUE_CAP;
             g_nt_qcount++;
         }
         pthread_mutex_unlock(&g_nt_lock);
@@ -1661,8 +1689,8 @@ static void *nt_thread_main(void *arg) {
 static void nt_push_internal(const char *app, const char *summary, const char *body,
                              int urgency, int timeout_ms) {
     pthread_mutex_lock(&g_nt_lock);
-    uint32_t id = g_nt_next_id++;
-    if (g_nt_qcount < 16) {
+    uint32_t id = nt_alloc_id_locked();
+    if (g_nt_qcount < NT_QUEUE_CAP) {
         PendingToast *pt = &g_nt_queue[g_nt_qtail];
         pt->id = id;
         pt->replaces_id = 0;
@@ -1673,7 +1701,7 @@ static void nt_push_internal(const char *app, const char *summary, const char *b
         pt->urgency = urgency;
         pt->has_default_action = false;
         pt->timeout_ms = timeout_ms;
-        g_nt_qtail = (g_nt_qtail + 1) % 16;
+        g_nt_qtail = (g_nt_qtail + 1) % NT_QUEUE_CAP;
         g_nt_qcount++;
     }
     pthread_mutex_unlock(&g_nt_lock);
