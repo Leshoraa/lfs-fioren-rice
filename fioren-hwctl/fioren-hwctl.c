@@ -282,9 +282,9 @@ static int cmd_kbd(int argc, char **argv) {
     return 0;
 }
 
-/* ==================== Touchscreen (Progressive soft-toggle IPC) ==================== */
+/* ==================== Touchscreen / Touchpad (Progressive soft-toggle IPC) ==================== */
 
-static bool progressive_touch_ipc(const char *op, char *out, size_t out_cap) {
+static bool progressive_input_ipc(const char *target, const char *op, char *out, size_t out_cap) {
     int pfd[2];
     if (pipe2(pfd, O_CLOEXEC) != 0)
         return false;
@@ -312,8 +312,8 @@ static bool progressive_touch_ipc(const char *op, char *out, size_t out_cap) {
                     close(devnull);
             }
         }
-        char cmd[32];
-        snprintf(cmd, sizeof(cmd), "touch %s", op);
+        char cmd[48];
+        snprintf(cmd, sizeof(cmd), "%s %s", target, op);
         char *const argv[] = { "progressivectl", "raw", cmd, NULL };
         execvp("progressivectl", argv);
         _exit(127);
@@ -352,11 +352,11 @@ static bool progressive_touch_ipc(const char *op, char *out, size_t out_cap) {
     return !timed_out && WIFEXITED(status) && WEXITSTATUS(status) == 0 && strstr(out, "\"ok\":true") != NULL;
 }
 
-static int cmd_touch(int argc, char **argv) {
+static int cmd_progressive_input(const char *target, int argc, char **argv) {
     const char *op = (argc > 0) ? argv[0] : "status";
-    /* Never unbind I2C touchscreens at kernel level: re-binding can hang
-     * i2c_designware controllers until reboot. Progressive keeps touchscreen
-     * soft-disabled by default on every start and handles live soft-toggling over IPC. */
+    /* Never unbind I2C HID devices at kernel level: re-binding can hang
+     * i2c_designware controllers until reboot. Progressive handles live
+     * soft-toggling over IPC cleanly via libinput / seat caps. */
     if (strcmp(op, "restore") == 0)
         return 0;
 
@@ -366,19 +366,19 @@ static int cmd_touch(int argc, char **argv) {
     } else if (strcmp(op, "off") == 0 || strcmp(op, "disable") == 0) {
         ipc_op = "off";
     } else if (strcmp(op, "toggle") == 0) {
-        if (!debounce_ok("touch", TOUCH_COOLDOWN_MS))
+        if (!debounce_ok(target, TOUCH_COOLDOWN_MS))
             return 0;
         ipc_op = "toggle";
     } else if (strcmp(op, "status") == 0) {
         ipc_op = "status";
     } else {
-        fprintf(stderr, "usage: fioren-hwctl touch on|off|toggle|status|restore\n");
+        fprintf(stderr, "usage: fioren-hwctl %s on|off|toggle|status|restore\n", target);
         return 2;
     }
 
     char resp[256];
-    if (!progressive_touch_ipc(ipc_op, resp, sizeof(resp))) {
-        fprintf(stderr, "fioren-hwctl: progressive touch IPC failed (is updated progressive running?)\n");
+    if (!progressive_input_ipc(target, ipc_op, resp, sizeof(resp))) {
+        fprintf(stderr, "fioren-hwctl: progressive %s IPC failed (is updated progressive running?)\n", target);
         return 1;
     }
     bool enabled = strstr(resp, "\"enabled\":true") != NULL;
@@ -486,9 +486,10 @@ static int cmd_numpad(int argc, char **argv) {
 static void usage(void) {
     fprintf(stderr,
         "Usage: fioren-hwctl [-q] <command> ...\n"
-        "  kbd    up | down | cycle | off | set <N> | get | restore\n"
-        "  touch  on | off  | toggle | status | restore\n"
-        "  numpad on | off  | toggle | status | bright <0|1|2|cycle>\n");
+        "  kbd      up | down | cycle | off | set <N> | get | restore\n"
+        "  touch    on | off  | toggle | status | restore\n"
+        "  touchpad on | off  | toggle | status | restore\n"
+        "  numpad   on | off  | toggle | status | bright <0|1|2|cycle>\n");
 }
 
 int main(int argc, char **argv) {
@@ -514,7 +515,9 @@ int main(int argc, char **argv) {
     if (strcmp(sub, "kbd") == 0)
         return cmd_kbd(argc - i, argv + i);
     if (strcmp(sub, "touch") == 0)
-        return cmd_touch(argc - i, argv + i);
+        return cmd_progressive_input("touch", argc - i, argv + i);
+    if (strcmp(sub, "touchpad") == 0)
+        return cmd_progressive_input("touchpad", argc - i, argv + i);
     if (strcmp(sub, "numpad") == 0)
         return cmd_numpad(argc - i, argv + i);
     usage();

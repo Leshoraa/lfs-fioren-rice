@@ -300,6 +300,7 @@ install -m 644 "$REPO/etc/profile.d/lowmem.sh"            "$TARGET/etc/profile.d
 install -m 644 "$REPO/etc/profile.d/nix.sh"               "$TARGET/etc/profile.d/nix.sh"
 install -m 644 "$REPO/etc/profile.d/zz-auto-progressive.sh" "$TARGET/etc/profile.d/zz-auto-progressive.sh"
 install -m 644 "$REPO/etc/wireplumber/wireplumber.conf.d/50-minimal.conf" "$TARGET/etc/wireplumber/wireplumber.conf.d/50-minimal.conf"
+install -m 644 "$REPO/etc/wireplumber/wireplumber.conf.d/51-amd-dmic-boost.conf" "$TARGET/etc/wireplumber/wireplumber.conf.d/51-amd-dmic-boost.conf"
 install -m 644 "$REPO/etc/pipewire/pipewire.conf.d/50-minimal.conf"       "$TARGET/etc/pipewire/pipewire.conf.d/50-minimal.conf"
 install -m 644 "$REPO/etc/pipewire/client.conf.d/50-minimal.conf"         "$TARGET/etc/pipewire/client.conf.d/50-minimal.conf"
 install -m 644 "$REPO/etc/fioren-templates/btop.conf"             "$TARGET/etc/fioren-templates/btop.conf"

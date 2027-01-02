@@ -1,13 +1,19 @@
 /*
- * fioren-volume — zero-fork native ALSA volume controller for /usr/local/bin/volume.
+ * fioren-volume — native PipeWire-first (with ALSA fallback) volume controller
+ * for /usr/local/bin/volume.
  *
- * Uses exact cubic Master (round-up) + PCM (trim) dB stepping matching fioren-bar
- * so every 1% keypress is exact (0..100..0) and runs in < 1 ms even while held.
- * Falls back to wpctl only when already muted (on `up`), for `mute`/`micmute`,
- * or if no ALSA playback element is present.
+ * When PipeWire is running, controls @DEFAULT_AUDIO_SINK@ / @DEFAULT_AUDIO_SOURCE@
+ * directly via wpctl so UCM2 Speaker/Headphone/HDMI/USB/Bluetooth/DMIC routing stays
+ * 100% unified (zero Master+Speaker double-attenuation) with exact 1% stepping from
+ * 0..100%, then signals fioren-bar (SIGRTMIN+8 / SIGRTMIN+9) for instant OSD feedback.
+ * Falls back to direct ALSA mixer when PipeWire is absent (e.g. TTY/headless).
  */
 #define _GNU_SOURCE
 #include <alsa/asoundlib.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -51,23 +57,78 @@ static void exec_wpctl(char *const argv[]) {
     }
 }
 
-static void spawn_unmute_pw(void) {
-    if (!has_pipewire_sock()) return;
-    /* Double-fork so init/subreaper adopts wpctl and fioren-volume never leaves a zombie. */
+static bool run_wpctl(char *const argv[], char *out, size_t out_cap) {
+    int pfd[2] = { -1, -1 };
+    if (out && out_cap > 0) {
+        out[0] = '\0';
+        if (pipe2(pfd, O_CLOEXEC) != 0)
+            return false;
+    }
     pid_t pid = fork();
+    if (pid < 0) {
+        if (pfd[0] >= 0) close(pfd[0]);
+        if (pfd[1] >= 0) close(pfd[1]);
+        return false;
+    }
     if (pid == 0) {
-        pid_t gpid = fork();
-        if (gpid == 0) {
-            char *const args[] = { "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0", NULL };
-            exec_wpctl(args);
-            _exit(127);
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (pfd[0] >= 0) close(pfd[0]);
+        if (pfd[1] >= 0) {
+            if (pfd[1] == STDOUT_FILENO)
+                fcntl(STDOUT_FILENO, F_SETFD, 0);
+            else {
+                dup2(pfd[1], STDOUT_FILENO);
+                close(pfd[1]);
+            }
+        } else if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
         }
-        _exit(0);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        exec_wpctl(argv);
+        _exit(127);
     }
-    if (pid > 0) {
-        int st = 0;
-        while (waitpid(pid, &st, 0) < 0) {}
+    if (pfd[1] >= 0) close(pfd[1]);
+    if (pfd[0] >= 0) {
+        size_t used = 0;
+        while (used + 1 < out_cap) {
+            ssize_t n = read(pfd[0], out + used, out_cap - 1 - used);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            used += (size_t)n;
+        }
+        out[used] = '\0';
+        close(pfd[0]);
     }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+static void signal_fioren_bar(int sig) {
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    uid_t my_uid = getuid();
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        char path[288], comm[32] = "";
+        snprintf(path, sizeof(path), "/proc/%.24s/comm", de->d_name);
+        if (!read_line_small(path, comm, sizeof(comm))) continue;
+        if (strcmp(comm, "fioren-bar") != 0) continue;
+        struct stat st;
+        snprintf(path, sizeof(path), "/proc/%.24s", de->d_name);
+        if (stat(path, &st) == 0 && st.st_uid == my_uid) {
+            pid_t pid = (pid_t)strtol(de->d_name, NULL, 10);
+            if (pid > 1) kill(pid, sig);
+        }
+    }
+    closedir(d);
 }
 
 static bool open_alsa(snd_mixer_t **omx, snd_mixer_elem_t **om, snd_mixer_elem_t **op, snd_mixer_elem_t **oc) {
@@ -160,7 +221,7 @@ static int read_pct(snd_mixer_elem_t *elem, snd_mixer_elem_t *pelem) {
     return pct < 0 ? 0 : (pct > 100 ? 100 : pct);
 }
 
-static void set_pct(snd_mixer_elem_t *elem, snd_mixer_elem_t *pelem, int pct) {
+static void set_pct(snd_mixer_elem_t *elem, snd_mixer_elem_t *pelem, int pct, int delta) {
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     long vmin = 0, vmax = 100;
@@ -181,10 +242,24 @@ static void set_pct(snd_mixer_elem_t *elem, snd_mixer_elem_t *pelem, int pct) {
         if (m_db < (double)db_min) m_db = (double)db_min;
         if (m_db > (double)db_max) m_db = (double)db_max;
         long want_l = (long)llround(m_db);
-        long old_db = 0;
+        long old_db = 0, old_raw = 0;
         snd_mixer_selem_get_playback_dB(elem, SND_MIXER_SCHN_FRONT_LEFT, &old_db);
+        snd_mixer_selem_get_playback_volume(elem, SND_MIXER_SCHN_FRONT_LEFT, &old_raw);
         if (!pelem) {
-            snd_mixer_selem_set_playback_dB_all(elem, want_l, 0);
+            /* Round UP when raising and DOWN when lowering so coarse hardware dB steps
+             * (e.g. 0.75 dB/step without PCM trim) never stall at 43% on +1% steps. */
+            int dir = (delta > 0) ? 1 : (delta < 0 ? -1 : 0);
+            snd_mixer_selem_set_playback_dB_all(elem, want_l, dir);
+            long new_raw = old_raw;
+            if (delta != 0 &&
+                snd_mixer_selem_get_playback_volume(elem, SND_MIXER_SCHN_FRONT_LEFT, &new_raw) == 0 &&
+                new_raw == old_raw) {
+                long step_raw = old_raw + (delta > 0 ? 1 : -1);
+                if (step_raw < vmin) step_raw = vmin;
+                if (step_raw > vmax) step_raw = vmax;
+                if (step_raw != old_raw)
+                    snd_mixer_selem_set_playback_volume_all(elem, step_raw);
+            }
             return;
         }
         long pmin = 0, pmax = 0;
@@ -223,10 +298,15 @@ static void set_pct(snd_mixer_elem_t *elem, snd_mixer_elem_t *pelem, int pct) {
 
 int main(int argc, char **argv) {
     const char *cmd = (argc > 1) ? argv[1] : "get";
+    bool pw = has_pipewire_sock();
+
     if (!strcmp(cmd, "mute")) {
-        if (has_pipewire_sock()) {
+        if (pw) {
             char *const args[] = { "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle", NULL };
-            exec_wpctl(args);
+            if (run_wpctl(args, NULL, 0)) {
+                signal_fioren_bar(SIGRTMIN + 8);
+                return 0;
+            }
         }
         snd_mixer_t *mx = NULL;
         snd_mixer_elem_t *m = NULL, *p = NULL, *c = NULL;
@@ -235,6 +315,7 @@ int main(int argc, char **argv) {
             snd_mixer_selem_get_playback_switch(m, SND_MIXER_SCHN_FRONT_LEFT, &sw);
             snd_mixer_selem_set_playback_switch_all(m, sw ? 0 : 1);
             snd_mixer_close(mx);
+            signal_fioren_bar(SIGRTMIN + 8);
             return 0;
         }
         if (mx) snd_mixer_close(mx);
@@ -242,9 +323,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (!strcmp(cmd, "micmute")) {
-        if (has_pipewire_sock()) {
+        if (pw) {
             char *const args[] = { "wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle", NULL };
-            exec_wpctl(args);
+            if (run_wpctl(args, NULL, 0)) {
+                signal_fioren_bar(SIGRTMIN + 9);
+                return 0;
+            }
         }
         snd_mixer_t *mx = NULL;
         snd_mixer_elem_t *m = NULL, *p = NULL, *c = NULL;
@@ -253,6 +337,7 @@ int main(int argc, char **argv) {
             snd_mixer_selem_get_capture_switch(c, SND_MIXER_SCHN_FRONT_LEFT, &sw);
             snd_mixer_selem_set_capture_switch_all(c, sw ? 0 : 1);
             snd_mixer_close(mx);
+            signal_fioren_bar(SIGRTMIN + 9);
             return 0;
         }
         if (mx) snd_mixer_close(mx);
@@ -268,39 +353,55 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (pw) {
+        if (delta == 0) {
+            char buf[128];
+            char *const args[] = { "wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@", NULL };
+            double v = 0.0;
+            if (run_wpctl(args, buf, sizeof(buf)) && sscanf(buf, "Volume: %lf", &v) == 1) {
+                int pct = (int)lround(v * 100.0);
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                printf("%d%%\n", pct);
+                return 0;
+            }
+        } else if (delta > 0) {
+            char *const unm[] = { "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0", NULL };
+            char *const up[] = { "wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "1%+", NULL };
+            (void)run_wpctl(unm, NULL, 0);
+            if (run_wpctl(up, NULL, 0)) {
+                signal_fioren_bar(SIGRTMIN + 8);
+                return 0;
+            }
+        } else {
+            char *const dn[] = { "wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "1%-", NULL };
+            if (run_wpctl(dn, NULL, 0)) {
+                signal_fioren_bar(SIGRTMIN + 8);
+                return 0;
+            }
+        }
+    }
+
     snd_mixer_t *mx = NULL;
     snd_mixer_elem_t *m = NULL, *p = NULL, *c = NULL;
     if (open_alsa(&mx, &m, &p, &c)) {
         if (delta > 0 && snd_mixer_selem_has_playback_switch(m)) {
             int sw = 1;
             snd_mixer_selem_get_playback_switch(m, SND_MIXER_SCHN_FRONT_LEFT, &sw);
-            if (sw == 0) {
+            if (sw == 0)
                 snd_mixer_selem_set_playback_switch_all(m, 1);
-                spawn_unmute_pw();
-            }
         }
         int cur = read_pct(m, p);
         if (delta == 0) {
             printf("%d%%\n", cur >= 0 ? cur : 0);
         } else if (cur >= 0) {
-            set_pct(m, p, cur + delta);
+            set_pct(m, p, cur + delta, delta);
+            signal_fioren_bar(SIGRTMIN + 8);
         }
         snd_mixer_close(mx);
         return 0;
     }
 
-    if (has_pipewire_sock()) {
-        if (delta > 0) {
-            char *const args[] = { "wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "1%+", NULL };
-            exec_wpctl(args);
-        } else if (delta < 0) {
-            char *const args[] = { "wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "1%-", NULL };
-            exec_wpctl(args);
-        } else {
-            char *const args[] = { "wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@", NULL };
-            exec_wpctl(args);
-        }
-    }
-    fprintf(stderr, "fioren-volume: no Master mixer control\n");
+    fprintf(stderr, "fioren-volume: no PipeWire sink or ALSA Master control\n");
     return 1;
 }

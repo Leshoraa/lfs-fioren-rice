@@ -53,10 +53,13 @@ case "$MODE" in
         ./scripts/kconfig/merge_config.sh -m .config "$FRAG"
         make olddefconfig
 
-        echo "=== [2/3] Verifying long-uptime Kconfig options ==="
+        echo "=== [2/3] Verifying long-uptime & laptop hardware Kconfig options ==="
         for opt in CONFIG_PSI CONFIG_LRU_GEN CONFIG_LRU_GEN_ENABLED CONFIG_MAGIC_SYSRQ \
                    CONFIG_NVME_HWMON CONFIG_WATCHDOG CONFIG_BLK_WBT CONFIG_SCHED_AUTOGROUP \
-                   CONFIG_TRANSPARENT_HUGEPAGE CONFIG_ZRAM_WRITEBACK CONFIG_MEMORY_FAILURE; do
+                   CONFIG_TRANSPARENT_HUGEPAGE CONFIG_ZRAM_WRITEBACK CONFIG_MEMORY_FAILURE \
+                   CONFIG_VIDEO_DEV CONFIG_USB_VIDEO_CLASS CONFIG_SND_USB_AUDIO \
+                   CONFIG_SND_SOC CONFIG_SND_SOC_DMIC CONFIG_SND_SOC_AMD_RENOIR \
+                   CONFIG_SND_SOC_AMD_RENOIR_MACH; do
             if ! grep -qE "^${opt}=[ym]$" .config; then
                 echo "WARN: ${opt} is not enabled in .config (check dependencies)" >&2
             else

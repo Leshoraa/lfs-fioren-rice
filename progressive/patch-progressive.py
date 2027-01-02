@@ -2888,6 +2888,43 @@ def main():
             "\ttablet_dev = NULL;\n}"
         ),
         (
+            "static void\napply_pointer_config(struct wlr_pointer *pointer)\n{\n"
+            "\tstruct libinput_device *device;",
+            "static bool touchpad_enabled = true;\n\n"
+            "static bool\npointer_is_touchpad(struct libinput_device *device)\n{\n"
+            "\treturn device && libinput_device_config_tap_get_finger_count(device) > 0;\n}\n\n"
+            "static void\napply_pointer_config(struct wlr_pointer *pointer)\n{\n"
+            "\tstruct libinput_device *device;"
+        ),
+        (
+            "\tif (libinput_device_config_send_events_get_modes(device))\n"
+            "\t\tlibinput_device_config_send_events_set_mode(device,\n"
+            "\t\t\tlibinput_enum(cfg.send_events_mode, LIBINPUT_CONFIG_SEND_EVENTS_ENABLED));",
+            "\tif (libinput_device_config_send_events_get_modes(device)) {\n"
+            "\t\tuint32_t mode = libinput_enum(cfg.send_events_mode, LIBINPUT_CONFIG_SEND_EVENTS_ENABLED);\n"
+            "\t\tif (!touchpad_enabled && pointer_is_touchpad(device))\n"
+            "\t\t\tmode = LIBINPUT_CONFIG_SEND_EVENTS_DISABLED;\n"
+            "\t\tlibinput_device_config_send_events_set_mode(device, mode);\n"
+            "\t}"
+        ),
+        (
+            "static void\nreapply_pointer_config(void)\n{\n"
+            "\tPointerDevice *pd;\n\n"
+            "\twl_list_for_each(pd, &pointer_devices, link)\n"
+            "\t\tapply_pointer_config(pd->pointer);\n}",
+            "static void\nreapply_pointer_config(void)\n{\n"
+            "\tPointerDevice *pd;\n\n"
+            "\twl_list_for_each(pd, &pointer_devices, link)\n"
+            "\t\tapply_pointer_config(pd->pointer);\n}\n\n"
+            "static void\ntouchpad_set_enabled(bool enable, bool notify)\n{\n"
+            "\ttouchpad_enabled = enable;\n"
+            "\treapply_pointer_config();\n"
+            "\tif (notify)\n"
+            "\t\tspawn_cmd(enable\n"
+            "\t\t\t? \"notify-send -u low -t 1600 -a Progressive -i input-touchpad -h string:x-canonical-private-synchronous:fioren-touchpad Touchpad Enabled\"\n"
+            "\t\t\t: \"notify-send -u low -t 1600 -a Progressive -i input-touchpad -h string:x-canonical-private-synchronous:fioren-touchpad Touchpad Disabled\");\n}"
+        ),
+        (
             "static void\ntablettoolproximity(struct wl_listener *listener, void *data)\n"
             "{\n"
             "\tstruct wlr_tablet_tool_proximity_event *event = data;\n"
@@ -4336,6 +4373,19 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             "\t\t\telse if (!strcmp(op, \"toggle\"))\n"
             "\t\t\t\ttouch_set_enabled(!touch_enabled, true);\n"
             "\t\t\tsnprintf(out, cap, \"{\\\"ok\\\":true,\\\"enabled\\\":%s}\", touch_enabled ? \"true\" : \"false\");\n"
+            "\t\t}\n"
+            "\t} else if (!strcmp(cmd, \"touchpad\")) {\n"
+            "\t\tconst char *op = a1 ? a1 : \"status\";\n"
+            "\t\tif (locked && strcmp(op, \"status\") != 0) {\n"
+            "\t\t\tipc_error(out, cap, \"session is locked\");\n"
+            "\t\t} else {\n"
+            "\t\t\tif (!strcmp(op, \"on\") || !strcmp(op, \"enable\"))\n"
+            "\t\t\t\ttouchpad_set_enabled(true, true);\n"
+            "\t\t\telse if (!strcmp(op, \"off\") || !strcmp(op, \"disable\"))\n"
+            "\t\t\t\ttouchpad_set_enabled(false, true);\n"
+            "\t\t\telse if (!strcmp(op, \"toggle\"))\n"
+            "\t\t\t\ttouchpad_set_enabled(!touchpad_enabled, true);\n"
+            "\t\t\tsnprintf(out, cap, \"{\\\"ok\\\":true,\\\"enabled\\\":%s}\", touchpad_enabled ? \"true\" : \"false\");\n"
             "\t\t}"
         ),
         (
@@ -4429,6 +4479,19 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             "\t\t\ttouch_set_enabled(false, true);\n"
             "\t\telse if (!strcmp(arg, \"toggle\"))\n"
             "\t\t\ttouch_set_enabled(!touch_enabled, true);\n"
+            "\t} else if (!strcmp(name, \"toggletouchpad\")) {\n"
+            "\t\tstatic double last_tp_toggle_ms = 0.0;\n"
+            "\t\tif (now - last_tp_toggle_ms >= 250.0) {\n"
+            "\t\t\tlast_tp_toggle_ms = now;\n"
+            "\t\t\ttouchpad_set_enabled(!touchpad_enabled, true);\n"
+            "\t\t}\n"
+            "\t} else if (!strcmp(name, \"touchpad\")) {\n"
+            "\t\tif (!strcmp(arg, \"on\") || !strcmp(arg, \"enable\"))\n"
+            "\t\t\ttouchpad_set_enabled(true, true);\n"
+            "\t\telse if (!strcmp(arg, \"off\") || !strcmp(arg, \"disable\"))\n"
+            "\t\t\ttouchpad_set_enabled(false, true);\n"
+            "\t\telse if (!strcmp(arg, \"toggle\"))\n"
+            "\t\t\ttouchpad_set_enabled(!touchpad_enabled, true);\n"
             '\t} else if (!strcmp(name, "cameracenter")) {\n\t\tClient *tc = sel ? sel : focustop(m);\n\t\tif (tc && tc->body)\n\t\t\tworld_fly_to_window(tc->mon, tc->body, now);\n\t} else if (!strcmp(name, "orbitcenter")) {\n\t\tClient *tc = sel ? sel : focustop(m);\n\t\tBody *hub = NULL;\n\t\tmod_pan_rearm_if_held();\n\t\tif (cursor_mode == CurPan && pan_mon) {\n\t\t\tpan_mon->pan_coast = false;\n\t\t\tpan_mon->pan_vx = pan_mon->pan_vz = pan_mon->pan_vyaw = pan_mon->pan_vpitch = 0.0;\n\t\t\tpan_mon->pan_last_ms = 0.0;\n\t\t\tgrab_release();\n\t\t}\n\t\tm->pan_coast = false;\n\t\tm->pan_vx = m->pan_vz = m->pan_vyaw = m->pan_vpitch = 0.0;\n\t\tif (tc && tc->body) {\n\t\t\thub = tc->body;\n\t\t\twhile (hub->parent)\n\t\t\t\thub = hub->parent;\n\t\t}\n\t\tif (hub && tc->mon) {\n\t\t\tCamState to = cam_goal(tc->mon);\n\t\t\tto.zoom = tc->mon->cam.cur.zoom;\n\t\t\tto.dist = tc->mon->cam.cur.dist;\n\t\t\tto.target = hub->pos;\n\t\t\tif (tc->mon->mode == ModeSpace) {\n\t\t\t\tto.pitch = M_PI / 2.0;\n\t\t\t\tto.yaw = 0.0;\n\t\t\t}\n\t\t\ttc->mon->overview = false;\n\t\t\ttc->mon->zoom_smoothing = false;\n\t\t\tcam_use_curve(tc->mon, cfg.animation_curve_camera);\n\t\t\tcam_follow(&tc->mon->cam, hub, now, cfg.animation_duration_camera, &to);\n\t\t\t{\n\t\t\t\tClient *hc = body_client(hub);\n\t\t\t\tif (hc)\n\t\t\t\t\tfocusclient(hc, 1);\n\t\t\t}\n\t\t\twake_monitor(tc->mon);\n\t\t}'
         ),
         (
@@ -4608,6 +4671,10 @@ focus_dir(Monitor *m, Client *sel, double dx, double dy)
             '    ["NONE", "XF86KbdBrightnessUp", "spawn", "/usr/local/bin/fioren-hwctl kbd up"],\n'
             '    ["NONE", "XF86KbdBrightnessDown", "spawn", "/usr/local/bin/fioren-hwctl kbd down"],\n'
             '    ["NONE", "XF86KbdLightOnOff", "spawn", "/usr/local/bin/fioren-hwctl kbd cycle"],\n'
+            '    ["NONE", "XF86TouchpadToggle", "toggletouchpad", None],\n'
+            '    ["SUPER|CTRL", "XF86TouchpadToggle", "toggletouchpad", None],\n'
+            '    ["NONE", "XF86TouchpadOn", "touchpad", "on"],\n'
+            '    ["NONE", "XF86TouchpadOff", "touchpad", "off"],\n'
             '    ["MODKEY|SHIFT", "t", "toggletouch", None],\n'
             '    ["MODKEY|ALT", "n", "spawn", "/usr/local/bin/fioren-hwctl numpad toggle"],'
         ),

@@ -207,6 +207,8 @@ static volatile sig_atomic_t g_toggle_power = 0;
 static volatile sig_atomic_t g_open_power = 0;
 static volatile sig_atomic_t g_rec_check = 0;
 static volatile sig_atomic_t g_bl_check = 0;
+static volatile sig_atomic_t g_vol_check = 0;
+static volatile sig_atomic_t g_mic_check = 0;
 
 typedef struct {
     bool active;
@@ -476,6 +478,10 @@ static void on_sig(int sig) {
         g_bl_check = 1;
     else if (sig == SIGRTMIN + 7)
         g_open_power = 1;
+    else if (sig == SIGRTMIN + 8)
+        g_vol_check = 1;
+    else if (sig == SIGRTMIN + 9)
+        g_mic_check = 1;
     else
         g_running = 0;
 }
@@ -1279,6 +1285,61 @@ static void alsa_unmute_sub(snd_mixer_t *mx, const char *name) {
         snd_mixer_selem_set_playback_switch_all(el, 1);
 }
 
+static bool pw_sock_ready(void) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    char p[256];
+    if (rt && rt[0])
+        snprintf(p, sizeof(p), "%s/pipewire-0", rt);
+    else
+        snprintf(p, sizeof(p), "/tmp/runtime-%u/pipewire-0", (unsigned)getuid());
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISSOCK(st.st_mode);
+}
+
+static bool pw_get_vol(const char *target, int *out_pct, bool *out_muted) {
+    if (!pw_sock_ready()) return false;
+    char out[128] = "";
+    char *const argv[] = { "wpctl", "get-volume", (char *)target, NULL };
+    if (!run_cmd_capture_timeout(argv, out, sizeof(out), 150))
+        return false;
+    double v = 0.0;
+    if (sscanf(out, "Volume: %lf", &v) != 1)
+        return false;
+    int pct = (int)lround(v * 100.0);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (out_pct) *out_pct = pct;
+    if (out_muted) *out_muted = (strstr(out, "MUTED") != NULL);
+    return true;
+}
+
+static bool pw_read_sink(void) {
+    int pct = 0;
+    bool muted = false;
+    if (!pw_get_vol("@DEFAULT_AUDIO_SINK@", &pct, &muted))
+        return false;
+    g_sound.vol = pct;
+    g_sound.muted = muted;
+    return true;
+}
+
+static bool pw_read_source(void) {
+    int pct = 0;
+    bool muted = false;
+    if (!pw_get_vol("@DEFAULT_AUDIO_SOURCE@", &pct, &muted))
+        return false;
+    g_sound.mic_vol = pct;
+    g_sound.mic_muted = muted;
+    g_sound.mic_present = true;
+    return true;
+}
+
+static bool pw_read_state(void) {
+    bool ok_s = pw_read_sink();
+    bool ok_m = pw_read_source();
+    return ok_s || ok_m;
+}
+
 static void alsa_set_playback_pct(int pct) {
     if (!g_alsa_elem) return;
     if (pct < 0) pct = 0;
@@ -1299,8 +1360,13 @@ static void alsa_set_playback_pct(int pct) {
             double m_db = want_db;
             if (m_db < (double)db_min) m_db = (double)db_min;
             if (m_db > (double)db_max) m_db = (double)db_max;
-            /* Round Master UP when PCM trim is available so rem <= 0 and every 1% step is exact. */
-            snd_mixer_selem_set_playback_dB_all(g_alsa_elem, (long)llround(m_db), g_alsa_pcm_elem ? 1 : 0);
+            /* Round Master UP when PCM trim is available so rem <= 0 and every 1% step is exact.
+             * Without PCM trim, pick nearest step (round up if raising) so coarse dB steps never stall. */
+            long want_l = (long)llround(m_db);
+            long old_db = 0;
+            snd_mixer_selem_get_playback_dB(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &old_db);
+            int dir = g_alsa_pcm_elem ? 1 : (want_l > old_db ? 1 : -1);
+            snd_mixer_selem_set_playback_dB_all(g_alsa_elem, want_l, dir);
             if (g_alsa_pcm_elem) {
                 long pmin = 0, pmax = 0, actual_db = (long)llround(m_db);
                 if (snd_mixer_selem_get_playback_dB_range(g_alsa_pcm_elem, &pmin, &pmax) == 0 &&
@@ -1528,7 +1594,39 @@ static void restore_backlight_state(void) {
 }
 
 static void restore_audio_state(void) {
-    if (g_audio_restored || !g_alsa_mx || !g_alsa_elem) return;
+    if (g_audio_restored) return;
+    if (pw_sock_ready()) {
+        /* When PipeWire/WirePlumber is active, restore only via wpctl (never write raw ALSA
+         * Master behind UCM2's back, which causes Master+Speaker double attenuation). */
+        if (!pw_read_state())
+            return;
+        g_audio_restored = true;
+        char v[64] = "";
+        if (!read_small_file("/etc/fioren-audio", v, sizeof(v)) || !v[0]) return;
+        int vol = -1, muted = 0, mvol = -1, mmuted = 0;
+        int n = sscanf(v, "%d %d %d %d", &vol, &muted, &mvol, &mmuted);
+        if (n < 2) return;
+        char cmd[192];
+        if (vol >= 0 && vol <= 100) {
+            snprintf(cmd, sizeof(cmd),
+                     "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%% && wpctl set-mute @DEFAULT_AUDIO_SINK@ %d",
+                     vol, muted ? 1 : 0);
+            spawn_cmd(cmd);
+            g_sound.vol = vol;
+            g_sound.muted = (muted != 0);
+        }
+        if (n >= 4 && mvol >= 0 && mvol <= 100) {
+            snprintf(cmd, sizeof(cmd),
+                     "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SOURCE@ %d%% && wpctl set-mute @DEFAULT_AUDIO_SOURCE@ %d",
+                     mvol, mmuted ? 1 : 0);
+            spawn_cmd(cmd);
+            g_sound.mic_vol = mvol;
+            g_sound.mic_muted = (mmuted != 0);
+            g_sound.mic_present = true;
+        }
+        return;
+    }
+    if (!g_alsa_mx || !g_alsa_elem) return;
     g_audio_restored = true;
     char v[64] = "";
     if (!read_small_file("/etc/fioren-audio", v, sizeof(v)) || !v[0]) return;
@@ -1562,7 +1660,22 @@ static void alsa_handle_events(void) {
     if (!g_alsa_mx) return;
     int old_vol = g_sound.vol, old_mv = g_sound.mic_vol;
     bool old_muted = g_sound.muted, old_mm = g_sound.mic_muted;
-    if (snd_mixer_handle_events(g_alsa_mx) < 0 || !alsa_read_state()) {
+    if (snd_mixer_handle_events(g_alsa_mx) < 0) {
+        alsa_close();
+        g_alsa_retry_at = anim_now_sec() + 2.0;
+        return;
+    }
+    if (pw_sock_ready()) {
+        if (!pw_read_sink())
+            return;
+        if (g_sound.vol != old_vol || g_sound.muted != old_muted) {
+            if (g_audio_restored && (anim_now_sec() - g_start_mono) > 3.0) save_audio_state();
+            g_dirty = true;
+            osd_show_volume(g_sound.vol, g_sound.muted);
+        }
+        return;
+    }
+    if (!alsa_read_state()) {
         alsa_close();
         g_alsa_retry_at = anim_now_sec() + 2.0;
         return;
@@ -1579,14 +1692,26 @@ static void alsa_handle_events(void) {
 }
 
 static void update_sound(void) {
-    if (alsa_open()) {
+    alsa_open(); /* keep ALSA mixer fd open for instant hardware wakeups */
+    if (pw_sock_ready()) {
+        restore_audio_state();
+        pw_read_state();
+        return;
+    }
+    if (g_alsa_mx) {
         restore_audio_state();
         alsa_read_state();
     }
 }
 
 static void toggle_sound_mute(void) {
-    if (alsa_open() && snd_mixer_selem_has_playback_switch(g_alsa_elem)) {
+    if (pw_sock_ready()) {
+        spawn_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
+        g_sound.muted = !g_sound.muted;
+        save_audio_state();
+        g_dirty = true;
+        osd_show_volume(g_sound.vol >= 0 ? g_sound.vol : 0, g_sound.muted);
+    } else if (alsa_open() && snd_mixer_selem_has_playback_switch(g_alsa_elem)) {
         int sw = 1;
         snd_mixer_selem_get_playback_switch(g_alsa_elem, SND_MIXER_SCHN_FRONT_LEFT, &sw);
         sw = !sw;
@@ -1599,16 +1724,30 @@ static void toggle_sound_mute(void) {
         save_audio_state();
         g_dirty = true;
         osd_show_volume(g_sound.vol, g_sound.muted);
-    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
-        spawn_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
-        g_sound.muted = !g_sound.muted;
-        g_dirty = true;
-        osd_show_volume(g_sound.vol >= 0 ? g_sound.vol : 0, g_sound.muted);
     }
 }
 
 static void adjust_sound_vol(int delta_pct) {
-    if (alsa_open()) {
+    if (pw_sock_ready()) {
+        int cur = g_sound.vol >= 0 ? g_sound.vol : 0;
+        int np = cur + delta_pct;
+        if (np < 0) np = 0;
+        if (np > 100) np = 100;
+        char cmd[128];
+        if (delta_pct > 0 && g_sound.muted) {
+            snprintf(cmd, sizeof(cmd),
+                     "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%",
+                     np);
+            g_sound.muted = false;
+        } else {
+            snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%", np);
+        }
+        spawn_cmd(cmd);
+        g_sound.vol = np;
+        save_audio_state();
+        g_dirty = true;
+        osd_show_volume(g_sound.vol, g_sound.muted);
+    } else if (alsa_open()) {
         alsa_read_state();
         int sw = 1;
         bool has_sw = snd_mixer_selem_has_playback_switch(g_alsa_elem);
@@ -1627,16 +1766,18 @@ static void adjust_sound_vol(int delta_pct) {
         save_audio_state();
         g_dirty = true;
         osd_show_volume(g_sound.vol, g_sound.muted);
-    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
-        char cmd[96];
-        snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%%s",
-                 delta_pct < 0 ? -delta_pct : delta_pct, delta_pct < 0 ? "-" : "+");
-        spawn_cmd(cmd);
     }
 }
 
 static void toggle_mic_mute(void) {
-    if (alsa_open() && g_alsa_cap_elem && snd_mixer_selem_has_capture_switch(g_alsa_cap_elem)) {
+    if (pw_sock_ready()) {
+        spawn_cmd("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle");
+        g_sound.mic_muted = !g_sound.mic_muted;
+        g_sound.mic_present = true;
+        save_audio_state();
+        g_dirty = true;
+        osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
+    } else if (alsa_open() && g_alsa_cap_elem && snd_mixer_selem_has_capture_switch(g_alsa_cap_elem)) {
         int sw = 1;
         snd_mixer_selem_get_capture_switch(g_alsa_cap_elem, SND_MIXER_SCHN_FRONT_LEFT, &sw);
         sw = !sw;
@@ -1645,16 +1786,31 @@ static void toggle_mic_mute(void) {
         save_audio_state();
         g_dirty = true;
         osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
-    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
-        spawn_cmd("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle");
-        g_sound.mic_muted = !g_sound.mic_muted;
-        g_dirty = true;
-        osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
     }
 }
 
 static void adjust_mic_vol(int delta_pct) {
-    if (alsa_open() && g_alsa_cap_elem && snd_mixer_selem_has_capture_volume(g_alsa_cap_elem)) {
+    if (pw_sock_ready()) {
+        int cur = g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0;
+        int np = cur + delta_pct;
+        if (np < 0) np = 0;
+        if (np > 100) np = 100;
+        char cmd[128];
+        if (delta_pct > 0 && g_sound.mic_muted) {
+            snprintf(cmd, sizeof(cmd),
+                     "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0 && wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SOURCE@ %d%%",
+                     np);
+            g_sound.mic_muted = false;
+        } else {
+            snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SOURCE@ %d%%", np);
+        }
+        spawn_cmd(cmd);
+        g_sound.mic_vol = np;
+        g_sound.mic_present = true;
+        save_audio_state();
+        g_dirty = true;
+        osd_show_mic(g_sound.mic_vol, g_sound.mic_muted);
+    } else if (alsa_open() && g_alsa_cap_elem && snd_mixer_selem_has_capture_volume(g_alsa_cap_elem)) {
         long vmin = 0, vmax = 100, vcur = 0;
         snd_mixer_selem_get_capture_volume_range(g_alsa_cap_elem, &vmin, &vmax);
         snd_mixer_selem_get_capture_volume(g_alsa_cap_elem, SND_MIXER_SCHN_FRONT_LEFT, &vcur);
@@ -1676,11 +1832,6 @@ static void adjust_mic_vol(int delta_pct) {
         save_audio_state();
         g_dirty = true;
         osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
-    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
-        char cmd[96];
-        snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SOURCE@ %d%%%s",
-                 delta_pct < 0 ? -delta_pct : delta_pct, delta_pct < 0 ? "-" : "+");
-        spawn_cmd(cmd);
     }
 }
 
@@ -1721,7 +1872,23 @@ static void adjust_backlight(int delta_pct) {
 static void set_sound_vol_pct(int pct) {
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
-    if (alsa_open()) {
+    if (pw_sock_ready()) {
+        if (pct == g_sound.vol && (pct == 0 || !g_sound.muted))
+            return;
+        char cmd[128];
+        if (pct > 0 && g_sound.muted) {
+            snprintf(cmd, sizeof(cmd),
+                     "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%",
+                     pct);
+            g_sound.muted = false;
+        } else {
+            snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%", pct);
+        }
+        spawn_cmd(cmd);
+        g_sound.vol = pct;
+        save_audio_state();
+        g_dirty = true;
+    } else if (alsa_open()) {
         alsa_set_playback_pct(pct);
         if (pct > 0 && snd_mixer_selem_has_playback_switch(g_alsa_elem)) {
             snd_mixer_selem_set_playback_switch_all(g_alsa_elem, 1);
@@ -1731,17 +1898,30 @@ static void set_sound_vol_pct(int pct) {
         alsa_read_state();
         save_audio_state();
         g_dirty = true;
-    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
-        char cmd[96];
-        snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%", pct);
-        spawn_cmd(cmd);
     }
 }
 
 static void set_mic_vol_pct(int pct) {
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
-    if (alsa_open() && g_alsa_cap_elem && snd_mixer_selem_has_capture_volume(g_alsa_cap_elem)) {
+    if (pw_sock_ready()) {
+        if (pct == g_sound.mic_vol && (pct == 0 || !g_sound.mic_muted))
+            return;
+        char cmd[128];
+        if (pct > 0 && g_sound.mic_muted) {
+            snprintf(cmd, sizeof(cmd),
+                     "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0 && wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SOURCE@ %d%%",
+                     pct);
+            g_sound.mic_muted = false;
+        } else {
+            snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SOURCE@ %d%%", pct);
+        }
+        spawn_cmd(cmd);
+        g_sound.mic_vol = pct;
+        g_sound.mic_present = true;
+        save_audio_state();
+        g_dirty = true;
+    } else if (alsa_open() && g_alsa_cap_elem && snd_mixer_selem_has_capture_volume(g_alsa_cap_elem)) {
         long vmin = 0, vmax = 100;
         snd_mixer_selem_get_capture_volume_range(g_alsa_cap_elem, &vmin, &vmax);
         if (vmax > vmin) {
@@ -1753,10 +1933,6 @@ static void set_mic_vol_pct(int pct) {
         alsa_read_state();
         save_audio_state();
         g_dirty = true;
-    } else if (access("/usr/bin/wpctl", X_OK) == 0) {
-        char cmd[96];
-        snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SOURCE@ %d%%", pct);
-        spawn_cmd(cmd);
     }
 }
 
@@ -4604,6 +4780,8 @@ int main(void) {
     signal(SIGRTMIN + 5, on_sig);
     signal(SIGRTMIN + 6, on_sig);
     signal(SIGRTMIN + 7, on_sig);
+    signal(SIGRTMIN + 8, on_sig);
+    signal(SIGRTMIN + 9, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
     g_start_mono = anim_now_sec();
@@ -4750,6 +4928,22 @@ int main(void) {
                 osd_show_brightness(g_bl.pct);
             }
         }
+        if (g_vol_check) {
+            g_vol_check = 0;
+            if (pw_sock_ready() ? pw_read_sink() : (alsa_open() && alsa_read_state())) {
+                if (g_audio_restored && (anim_now_sec() - g_start_mono) > 3.0) save_audio_state();
+                g_dirty = true;
+                osd_show_volume(g_sound.vol >= 0 ? g_sound.vol : 0, g_sound.muted);
+            }
+        }
+        if (g_mic_check) {
+            g_mic_check = 0;
+            if (pw_sock_ready() ? pw_read_source() : (alsa_open() && alsa_read_state())) {
+                if (g_audio_restored && (anim_now_sec() - g_start_mono) > 3.0) save_audio_state();
+                g_dirty = true;
+                osd_show_mic(g_sound.mic_vol >= 0 ? g_sound.mic_vol : 0, g_sound.mic_muted);
+            }
+        }
         ln_tick_anim();
         clip_drain_orphan_surfs();
         if (g_wp_need_free) {
@@ -4767,11 +4961,13 @@ int main(void) {
         ipc_connect_watch();
         pctl_connect();
         cava_sync();
-        if (!g_alsa_mx) {
-            int old_sv = g_sound.vol;
-            bool old_sm = g_sound.muted;
-            if (alsa_open()) {
-                restore_audio_state();
+        if (!g_alsa_mx || (!g_audio_restored && pw_sock_ready())) {
+            static double last_pw_try = 0.0;
+            if (!g_alsa_mx || (now_mono - last_pw_try >= 0.5)) {
+                last_pw_try = now_mono;
+                int old_sv = g_sound.vol;
+                bool old_sm = g_sound.muted;
+                update_sound();
                 if (old_sv != g_sound.vol || old_sm != g_sound.muted)
                     g_dirty = true;
             }

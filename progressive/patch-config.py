@@ -114,6 +114,10 @@ if anchor in s:
         ('XF86KbdBrightnessUp', '    ["NONE", "XF86KbdBrightnessUp", "spawn", "/usr/local/bin/fioren-hwctl kbd up"],\n'),
         ('XF86KbdBrightnessDown', '    ["NONE", "XF86KbdBrightnessDown", "spawn", "/usr/local/bin/fioren-hwctl kbd down"],\n'),
         ('XF86KbdLightOnOff', '    ["NONE", "XF86KbdLightOnOff", "spawn", "/usr/local/bin/fioren-hwctl kbd cycle"],\n'),
+        ('["NONE", "XF86TouchpadToggle"', '    ["NONE", "XF86TouchpadToggle", "toggletouchpad", None],\n'),
+        ('["SUPER|CTRL", "XF86TouchpadToggle"', '    ["SUPER|CTRL", "XF86TouchpadToggle", "toggletouchpad", None],\n'),
+        ('XF86TouchpadOn', '    ["NONE", "XF86TouchpadOn", "touchpad", "on"],\n'),
+        ('XF86TouchpadOff', '    ["NONE", "XF86TouchpadOff", "touchpad", "off"],\n'),
         ('["MODKEY|SHIFT", "t", "toggletouch", None]', '    ["MODKEY|SHIFT", "t", "toggletouch", None],\n'),
         ('["MODKEY|ALT", "n", "spawn", "/usr/local/bin/fioren-hwctl numpad toggle"]', '    ["MODKEY|ALT", "n", "spawn", "/usr/local/bin/fioren-hwctl numpad toggle"],\n'),
     ]:

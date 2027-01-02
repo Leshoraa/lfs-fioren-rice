@@ -100,6 +100,15 @@ rm -f /etc/local.d/vivobook-sysfs.start /etc/local.d/vivobook-sysfs.start.bak*
 install -m 644 "$REPO/etc/udev/rules.d/50-cpu-epp.rules" /etc/udev/rules.d/50-cpu-epp.rules
 rm -f /etc/udev/rules.d/50-amd-epp.rules
 install -m 644 "$REPO/etc/modprobe.d/snd-hda-powersave.conf" /etc/modprobe.d/snd-hda-powersave.conf
+install -d -m 755 /etc/wireplumber/wireplumber.conf.d
+install -m 644 "$REPO/etc/wireplumber/wireplumber.conf.d/51-amd-dmic-boost.conf" /etc/wireplumber/wireplumber.conf.d/51-amd-dmic-boost.conf
+if [ -n "$TARGET_USER" ]; then
+    TARGET_HOME="$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6 || true)"
+    if [ -n "$TARGET_HOME" ] && [ -d "$TARGET_HOME/.config/wireplumber/wireplumber.conf.d" ]; then
+        install -m 644 -o "$TARGET_USER" -g "$TARGET_USER" "$REPO/etc/wireplumber/wireplumber.conf.d/51-amd-dmic-boost.conf" \
+            "$TARGET_HOME/.config/wireplumber/wireplumber.conf.d/51-amd-dmic-boost.conf"
+    fi
+fi
 [ -w /sys/module/snd_hda_intel/parameters/power_save ] && printf '1\n' > /sys/module/snd_hda_intel/parameters/power_save 2>/dev/null || true
 [ -w /sys/module/snd_hda_intel/parameters/power_save_controller ] && printf 'Y\n' > /sys/module/snd_hda_intel/parameters/power_save_controller 2>/dev/null || true
 install -m 644 "$REPO/progressive/config.py"    /etc/progressive/config.py

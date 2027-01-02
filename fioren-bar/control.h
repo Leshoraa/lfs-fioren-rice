@@ -420,6 +420,8 @@ static void cc_refresh_state(bool force) {
     double now = anim_now_sec();
     if (!force && now - g_cc_state_ts < 2.0) return;
     g_cc_state_ts = now;
+    if (force)
+        update_sound();
     cc_refresh_bt();
     cc_refresh_boost();
     cc_refresh_charge();
