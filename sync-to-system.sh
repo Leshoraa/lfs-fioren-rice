@@ -72,6 +72,7 @@ chmod 4755 /usr/local/libexec/fioren-lock-auth
 
 # Scripts
 install -m 755 "$REPO/bin/start-progressive" /usr/local/bin/start-progressive
+install -m 755 "$REPO/bin/fioren-gamemode"   /usr/local/bin/fioren-gamemode
 
 # Mirror sources into /usr/src
 install -d -m 755 /usr/src/{fioren-bar,fioren-view,fioren-rec,fioren-hwctl,fioren-wifictl,fioren-lock,fioren-portal,fioren-keeper,fioren-battop,fioren-falkon-autohide}
@@ -94,11 +95,46 @@ install -m 755 "$REPO/etc/init.d/fioren-keeper" /etc/init.d/fioren-keeper
 install -m 755 "$REPO/etc/init.d/earlyoom"      /etc/init.d/earlyoom
 install -m 755 "$REPO/etc/init.d/fioren-numpad" /etc/init.d/fioren-numpad
 install -m 755 "$REPO/etc/local.d/fioren-sysfs.start" /etc/local.d/fioren-sysfs.start
-rm -f /etc/local.d/vivobook-sysfs.start
+install -m 755 "$REPO/etc/local.d/fastfetch-issue.start" /etc/local.d/fastfetch-issue.start
+rm -f /etc/local.d/vivobook-sysfs.start /etc/local.d/vivobook-sysfs.start.bak*
 install -m 644 "$REPO/etc/udev/rules.d/50-cpu-epp.rules" /etc/udev/rules.d/50-cpu-epp.rules
 rm -f /etc/udev/rules.d/50-amd-epp.rules
+install -m 644 "$REPO/etc/modprobe.d/snd-hda-powersave.conf" /etc/modprobe.d/snd-hda-powersave.conf
+[ -w /sys/module/snd_hda_intel/parameters/power_save ] && printf '1\n' > /sys/module/snd_hda_intel/parameters/power_save 2>/dev/null || true
+[ -w /sys/module/snd_hda_intel/parameters/power_save_controller ] && printf 'Y\n' > /sys/module/snd_hda_intel/parameters/power_save_controller 2>/dev/null || true
 install -m 644 "$REPO/progressive/config.py"    /etc/progressive/config.py
 install -m 644 "$REPO/etc/fioren-bar/config.conf" /etc/fioren-bar/config.conf
+
+# Enable OpenRC parallel boot & prune verified no-op boot services (reversible anytime via rc-update)
+if [ -f /etc/rc.conf ]; then
+    if grep -qE '^#?rc_parallel=' /etc/rc.conf; then
+        sed -i 's/^#\?rc_parallel=.*/rc_parallel="YES"/' /etc/rc.conf
+    else
+        printf '\nrc_parallel="YES"\n' >> /etc/rc.conf
+    fi
+fi
+if [ -d /etc/runlevels/boot ]; then
+    for noop in save-keymaps save-termencoding; do
+        rm -f "/etc/runlevels/boot/$noop"
+    done
+    if [ -L /etc/runlevels/boot/network ] && ! grep -qE '^[[:space:]]*[^#[:space:]]' /etc/conf.d/network 2>/dev/null; then
+        rm -f /etc/runlevels/boot/network
+    fi
+    if [ -L /etc/runlevels/boot/staticroute ] && ! grep -qE '^[[:space:]]*[^#[:space:]]' /etc/conf.d/staticroute 2>/dev/null; then
+        rm -f /etc/runlevels/boot/staticroute
+    fi
+    if [ -L /etc/runlevels/boot/binfmt ] && ! ls /etc/binfmt.d/*.conf /usr/lib/binfmt.d/*.conf >/dev/null 2>&1; then
+        rm -f /etc/runlevels/boot/binfmt
+    fi
+    if [ -L /etc/runlevels/boot/swap ] && [ -L /etc/runlevels/boot/zram ] &&
+       ! grep -qE '^[[:space:]]*[^#[:space:]][^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+swap([[:space:]]|$)' /etc/fstab 2>/dev/null; then
+        rm -f /etc/runlevels/boot/swap
+    fi
+fi
+if [ -f /etc/init.d/udev-trigger ] && grep -q -- '--action=change --type=devices' /etc/init.d/udev-trigger; then
+    cp -a /etc/init.d/udev-trigger /etc/init.d/udev-trigger.bak-fioren 2>/dev/null || true
+    sed -i '/--action=change --type=devices/d; s/udevadm settle --timeout=5/udevadm settle --timeout=3/' /etc/init.d/udev-trigger
+fi
 
 echo "=== [4/6] Bounding /run (512M) and /dev/shm (2G) tmpfs in /etc/fstab ==="
 if [ -f /etc/fstab ]; then

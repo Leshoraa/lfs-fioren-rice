@@ -291,14 +291,14 @@ def main():
     patch_file(root, "src/effects/wallpaper.h", [
         (
             "#include <sys/stat.h>\n#include \"image_load.h\"",
-            "#include <pthread.h>\n#include <sys/stat.h>\n#include \"image_load.h\""
+            "#include <pthread.h>\n#ifdef __GLIBC__\n#include <malloc.h>\n#endif\n#include <sys/stat.h>\n#include \"image_load.h\""
         ),
         (
             "static double wp_t0;                    /* start of the running fade; 0 = none */\n\n"
             "static void ipc_event_rootimage(void);",
             "static double wp_t0;                    /* start of the running fade; 0 = none */\n\n"
-            "#define WP_CACHE_MAX_SLOTS 4\n"
-            "#define WP_CACHE_MAX_BYTES (64UL * 1024UL * 1024UL)\n\n"
+            "#define WP_CACHE_MAX_SLOTS 2\n"
+            "#define WP_CACHE_MAX_BYTES (24UL * 1024UL * 1024UL)\n\n"
             "typedef struct {\n"
             "\tchar path[PATH_MAX];\n"
             "\ttime_t mtime;\n"
@@ -474,7 +474,10 @@ def main():
             "\t\tm->wp_key[0] = 1e30;\n"
             "\t\tif (m->blur_layer)\n"
             "\t\t\twlr_scene_optimized_blur_mark_dirty(m->blur_layer);\n"
-            "\t}\n}"
+            "\t}\n"
+            "#ifdef __GLIBC__\n"
+            "\tmalloc_trim(0);\n"
+            "#endif\n}"
         ),
         (
             "\t\tm->wp_key[0] = 1e30;\n"
@@ -1653,6 +1656,25 @@ def main():
          '\t\t\t(fan_spin_active && m == selmon) || m->fan_rpm > 0.0)\n'
          '\t\tuni_step(m->uni, dt);'),
         (
+            "\treturn v3_len(b->vel) > 0.5;\n}",
+            "\treturn v3_len(b->vel) > 0.5;\n}\n\n"
+            "static bool\nbody_visible_orbit_active(Monitor *m, const Universe *u, const Body *b)\n{\n"
+            "\tif (!body_active(u, b))\n\t\treturn false;\n"
+            "\tif (!b->parent || b->dragging || b->has_settle || b->capture_id ||\n"
+            "\t\t\tu->time < b->immune_until ||\n"
+            "\t\t\tfabs(b->ring_r - b->ring_target) > 0.05 ||\n"
+            "\t\t\tfabs(wrap_pi(b->off_target - b->off)) > 1e-3)\n"
+            "\t\treturn true;\n"
+            "\t/* Steady orbiting satellite: skip 60fps wakeup when completely offscreen/occluded\n"
+            "\t * behind a stationary 1:1 filled (Super+Shift+F) window. */\n"
+            "\tClient *c = b->user;\n"
+            "\tif (c && (!c->want_vis || c->occ_hidden) &&\n"
+            "\t\t\tm->cam.follow && body_is_filled(m, m->cam.follow) &&\n"
+            "\t\t\t!cam_moving(&m->cam) && fabs(m->cam.cur.zoom - 1.0) < 0.02)\n"
+            "\t\treturn false;\n"
+            "\treturn true;\n}"
+        ),
+        (
             "\tfor (i = 0; i < m->uni->n && !more; i++)\n"
             "\t\tif (body_active(m->uni, m->uni->bodies[i]))\n"
             "\t\t\tmore = true;\n"
@@ -1662,7 +1684,7 @@ def main():
             "\t\tmore = true;\n"
             "\tif (!m->occluded || m->tag_anim) {\n"
             "\t\tfor (i = 0; i < m->uni->n && !more; i++)\n"
-            "\t\t\tif (body_active(m->uni, m->uni->bodies[i]))\n"
+            "\t\t\tif (body_visible_orbit_active(m, m->uni, m->uni->bodies[i]))\n"
             "\t\t\t\tmore = true;\n"
             "\t}"
         ),
@@ -2103,6 +2125,14 @@ def main():
             "\t\t}\n"
             "\t\tPy_DECREF(g2);\n"
             "\t}"
+        ),
+        (
+            "#include <ctype.h>\n#include <fnmatch.h>\n#include <math.h>",
+            "#include <ctype.h>\n#include <fnmatch.h>\n#ifdef __GLIBC__\n#include <malloc.h>\n#endif\n#include <math.h>"
+        ),
+        (
+            "out:\n\tPy_DECREF(globals);\n\tif (!ok) {",
+            "out:\n\tPy_DECREF(globals);\n\tPyGC_Collect();\n#ifdef __GLIBC__\n\tmalloc_trim(0);\n#endif\n\tif (!ok) {"
         ),
     ])
 

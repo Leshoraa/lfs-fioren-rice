@@ -924,6 +924,7 @@ static bool pal_generate_from_image(const char *path, PalRGB *out_bg, PalRGB *ou
         }
     }
     stbi_image_free(px);
+    bar_trim_heap();
     return pal_finish_from_bins(b_wt, b_sin, b_cos, b_sat, sat_hist, total_px,
                                 out_bg, out_fg, out_c1, out_accent, out_sec, ansi);
 }

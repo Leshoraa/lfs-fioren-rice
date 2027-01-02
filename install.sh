@@ -324,6 +324,7 @@ rm -f "$TARGET/etc/local.d/vivobook-sysfs.start"
 install -m 755 "$REPO/etc/local.d/fastfetch-issue.start" "$TARGET/etc/local.d/fastfetch-issue.start"
 install -m 644 "$REPO/etc/modprobe.d/asus-wmi.conf"     "$TARGET/etc/modprobe.d/asus-wmi.conf"
 install -m 644 "$REPO/etc/modprobe.d/iwlwifi.conf"      "$TARGET/etc/modprobe.d/iwlwifi.conf"
+install -m 644 "$REPO/etc/modprobe.d/snd-hda-powersave.conf" "$TARGET/etc/modprobe.d/snd-hda-powersave.conf"
 install -m 644 "$REPO/etc/udev/rules.d/50-cpu-epp.rules"   "$TARGET/etc/udev/rules.d/50-cpu-epp.rules"
 rm -f "$TARGET/etc/udev/rules.d/50-amd-epp.rules"
 install -m 644 "$REPO/etc/udev/rules.d/80-uinput.rules"    "$TARGET/etc/udev/rules.d/80-uinput.rules"
@@ -391,7 +392,38 @@ if [ -e "$TARGET/etc/init.d/earlyoom" ] && [ -d "$TARGET/etc/runlevels/default" 
     ln -sfn /etc/init.d/earlyoom "$TARGET/etc/runlevels/default/earlyoom"
 fi
 
+# Optimize OpenRC boot parallelism & prune verified empty/no-op boot services.
+if [ -f "$TARGET/etc/rc.conf" ]; then
+    if grep -qE '^#?rc_parallel=' "$TARGET/etc/rc.conf"; then
+        sed -i 's/^#\?rc_parallel=.*/rc_parallel="YES"/' "$TARGET/etc/rc.conf"
+    else
+        printf '\nrc_parallel="YES"\n' >> "$TARGET/etc/rc.conf"
+    fi
+fi
+if [ -d "$TARGET/etc/runlevels/boot" ]; then
+    for noop in save-keymaps save-termencoding; do
+        rm -f "$TARGET/etc/runlevels/boot/$noop"
+    done
+    if [ -L "$TARGET/etc/runlevels/boot/network" ] && ! grep -qE '^[[:space:]]*[^#[:space:]]' "$TARGET/etc/conf.d/network" 2>/dev/null; then
+        rm -f "$TARGET/etc/runlevels/boot/network"
+    fi
+    if [ -L "$TARGET/etc/runlevels/boot/staticroute" ] && ! grep -qE '^[[:space:]]*[^#[:space:]]' "$TARGET/etc/conf.d/staticroute" 2>/dev/null; then
+        rm -f "$TARGET/etc/runlevels/boot/staticroute"
+    fi
+    if [ -L "$TARGET/etc/runlevels/boot/binfmt" ] && ! ls "$TARGET/etc/binfmt.d/"*.conf "$TARGET/usr/lib/binfmt.d/"*.conf >/dev/null 2>&1; then
+        rm -f "$TARGET/etc/runlevels/boot/binfmt"
+    fi
+    if [ -L "$TARGET/etc/runlevels/boot/swap" ] && [ -L "$TARGET/etc/runlevels/boot/zram" ] &&
+       ! grep -qE '^[[:space:]]*[^#[:space:]][^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+swap([[:space:]]|$)' "$TARGET/etc/fstab" 2>/dev/null; then
+        rm -f "$TARGET/etc/runlevels/boot/swap"
+    fi
+fi
+if [ -f "$TARGET/etc/init.d/udev-trigger" ] && grep -q -- '--action=change --type=devices' "$TARGET/etc/init.d/udev-trigger"; then
+    sed -i '/--action=change --type=devices/d; s/udevadm settle --timeout=5/udevadm settle --timeout=3/' "$TARGET/etc/init.d/udev-trigger"
+fi
+
 install -m 755 "$REPO/bin/start-progressive" "$TARGET/usr/local/bin/start-progressive"
+install -m 755 "$REPO/bin/fioren-gamemode"   "$TARGET/usr/local/bin/fioren-gamemode"
 install -m 755 "$REPO/bin/fioren-shot"       "$TARGET/usr/local/bin/fioren-shot"
 install -m 755 "$REPO/bin/brightness"        "$TARGET/usr/local/bin/brightness"
 install -m 755 "$REPO/bin/volume"            "$TARGET/usr/local/bin/volume"

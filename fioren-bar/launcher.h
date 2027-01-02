@@ -1075,6 +1075,8 @@ static void ln_tick_anim(void) {
                 nt_dock_reset_all();
                 wp_free_all();
                 clip_free_surfaces();
+                panel_cache_free();
+                bar_trim_heap();
             } else {
                 g_ln_prog = g_ln_anim_from;
                 g_dirty = true;
@@ -1096,6 +1098,8 @@ static void ln_tick_anim(void) {
                      * re-opening does not re-scan all of $PATH every time. */
                     wp_free_all();
                     clip_free_surfaces();
+                    panel_cache_free();
+                    bar_trim_heap();
                 }
             } else if (p <= 0.0) {
                 g_ln_prog = g_ln_anim_from;

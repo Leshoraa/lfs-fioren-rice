@@ -6,6 +6,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <math.h>
 #include <pango/pangocairo.h>
 #include <poll.h>
@@ -220,6 +223,12 @@ static bool g_wp_restored_once = false;
 static Palette g_pal;
 static uint64_t g_pal_gen = 1;
 static void panel_cache_free(void);
+
+static inline void bar_trim_heap(void) {
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
+}
 
 /* Wayland state */
 static struct wl_display *g_dpy = NULL;
@@ -3420,6 +3429,7 @@ static void draw_capsule(cairo_t *cr, double *out_w, double *out_h, bool do_pain
                         wp_request_cancel();
                         g_wp_need_free = true;
                         clip_free_surfaces();
+                        panel_cache_free();
                     }
                     lt = 0.0;
                     bar_w = fmax((double)dw, p_bar_w);
@@ -4745,6 +4755,8 @@ int main(void) {
         if (g_wp_need_free) {
             g_wp_need_free = false;
             wp_free_all();
+            panel_cache_free();
+            bar_trim_heap();
         }
         wp_poll_pending_pal();
         if (g_ln_open && g_ln_mode == 4 && !g_ln_animating)
@@ -4882,6 +4894,8 @@ int main(void) {
         if (g_wp_need_free) {
             g_wp_need_free = false;
             wp_free_all();
+            panel_cache_free();
+            bar_trim_heap();
         }
 
         while (wl_display_prepare_read(g_dpy) != 0) {

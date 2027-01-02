@@ -1,0 +1,142 @@
+#!/bin/sh
+# fioren-gamemode — zero-dependency rootless game booster for Fioren LFS.
+# Temporarily lifts CPU/GPU power limits (performance + boost + EPP + abm=0) and
+# enables low-latency Vulkan/RADV flags (mailbox present mode + GPL shader cache)
+# while the wrapped game runs, then restores your previous profile automatically.
+#
+# Usage:
+#   fioren-gamemode <command> [args...]
+#   fioren-gamemode flatpak run org.vinegarhq.Sober
+set -eu
+
+if [ "$#" -eq 0 ]; then
+    echo "Usage: fioren-gamemode <command> [args...]" >&2
+    exit 2
+fi
+
+LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}/fioren-gamemode.lock"
+STATE_FILE="${XDG_RUNTIME_DIR:-/tmp}/fioren-gamemode.saved"
+OWNS_BOOST=0
+
+read_one() {
+    [ -r "$1" ] && head -n 1 "$1" 2>/dev/null | tr -d ' \r\n' || true
+}
+
+write_if_w() {
+    [ -w "$1" ] && printf '%s\n' "$2" > "$1" 2>/dev/null || true
+}
+
+is_on_battery() {
+    ac_on=0
+    bat_dis=0
+    for ps in /sys/class/power_supply/*; do
+        [ -r "$ps/type" ] || continue
+        case "$(read_one "$ps/type")" in
+            Mains|USB*) [ "$(read_one "$ps/online")" = "1" ] && ac_on=1 ;;
+            Battery)
+                case "$(basename "$ps")" in hid-*) continue ;; esac
+                [ "$(read_one "$ps/scope")" = "Device" ] && continue
+                [ "$(read_one "$ps/status")" = "Discharging" ] && bat_dis=1
+                ;;
+        esac
+    done
+    [ "$ac_on" -eq 0 ] && [ "$bat_dis" -eq 1 ]
+}
+
+set_boost() {
+    b="$1"
+    if [ -w /sys/devices/system/cpu/cpufreq/boost ]; then
+        write_if_w /sys/devices/system/cpu/cpufreq/boost "$b"
+    elif [ -w /sys/devices/system/cpu/intel_pstate/no_turbo ]; then
+        [ "$b" = "1" ] && nt="0" || nt="1"
+        write_if_w /sys/devices/system/cpu/intel_pstate/no_turbo "$nt"
+    fi
+}
+
+get_boost() {
+    if [ -r /sys/devices/system/cpu/cpufreq/boost ]; then
+        read_one /sys/devices/system/cpu/cpufreq/boost
+    elif [ -r /sys/devices/system/cpu/intel_pstate/no_turbo ]; then
+        nt="$(read_one /sys/devices/system/cpu/intel_pstate/no_turbo)"
+        [ "$nt" = "0" ] && printf '1' || printf '0'
+    fi
+}
+
+set_abm() {
+    for pps in /sys/class/drm/card*-eDP-*/amdgpu/panel_power_savings; do
+        write_if_w "$pps" "$1"
+    done
+}
+
+get_abm() {
+    for pps in /sys/class/drm/card*-eDP-*/amdgpu/panel_power_savings; do
+        if [ -r "$pps" ]; then
+            read_one "$pps"
+            return 0
+        fi
+    done
+}
+
+apply_profile() {
+    acpi="$1"; epp="$2"; boost="$3"
+    if [ "$acpi" = "quiet" ] && [ -r /sys/firmware/acpi/platform_profile_choices ]; then
+        ch="$(cat /sys/firmware/acpi/platform_profile_choices 2>/dev/null || true)"
+        case " $ch " in
+            *" quiet "*) ;;
+            *" low-power "*) acpi="low-power" ;;
+        esac
+    fi
+    write_if_w /sys/firmware/acpi/platform_profile "$acpi"
+    for ep in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+        write_if_w "$ep" "$epp"
+    done
+    [ -n "$boost" ] && set_boost "$boost"
+}
+
+restore_state() {
+    if [ "$OWNS_BOOST" -eq 1 ]; then
+        if [ -r "$STATE_FILE" ] && [ ! -e /run/fioren-keeper/thermal-saved ]; then
+            SAVED_ACPI="" SAVED_EPP="" SAVED_BOOST="" SAVED_ABM=""
+            # shellcheck disable=SC1090
+            . "$STATE_FILE" 2>/dev/null || true
+            [ -n "$SAVED_ACPI" ] && apply_profile "$SAVED_ACPI" "${SAVED_EPP:-balance_performance}" "${SAVED_BOOST:-1}"
+            [ -n "$SAVED_ABM" ] && set_abm "$SAVED_ABM"
+        fi
+        rm -f "$STATE_FILE" 2>/dev/null || true
+        rmdir "$LOCK_DIR" 2>/dev/null || true
+        OWNS_BOOST=0
+    fi
+}
+trap restore_state EXIT INT TERM
+
+# Acquire single-instance game-mode boost lock (nested launches share the outer lock).
+if mkdir "$LOCK_DIR" 2>/dev/null; then
+    OWNS_BOOST=1
+    SAVED_ACPI="$(read_one /sys/firmware/acpi/platform_profile)"
+    SAVED_EPP="$(read_one /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference)"
+    SAVED_BOOST="$(get_boost)"
+    SAVED_ABM="$(get_abm)"
+    cat > "$STATE_FILE" <<EOF
+SAVED_ACPI='$SAVED_ACPI'
+SAVED_EPP='$SAVED_EPP'
+SAVED_BOOST='$SAVED_BOOST'
+SAVED_ABM='$SAVED_ABM'
+EOF
+    if [ ! -e /run/fioren-keeper/thermal-saved ]; then
+        if is_on_battery && [ "${FIOREN_GAMEMODE_AC_ONLY:-0}" = "1" ]; then
+            apply_profile "balanced" "balance_performance" "1"
+        else
+            apply_profile "performance" "performance" "1"
+        fi
+        set_abm "0"
+    fi
+fi
+
+# Low-latency, stutter-free Mesa/Vulkan defaults (respect explicit user overrides).
+export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-mailbox}"
+export RADV_PERFTEST="${RADV_PERFTEST:-gpl}"
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-2G}"
+
+rc=0
+"$@" || rc=$?
+exit "$rc"

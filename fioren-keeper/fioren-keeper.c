@@ -88,6 +88,10 @@ typedef struct {
     int  tmpfs_warn_pct;
     int  inode_warn_pct;
     int  min_bat_pct;
+    int  auto_ac_profile;
+    char ac_profile[32];
+    char bat_profile[32];
+    int  bat_panel_power_savings;
     char nix_gc_age[32];
     int  tmp_max_days;
     int  cache_max_days;
@@ -352,9 +356,9 @@ static void config_defaults(Config *c) {
     memset(c, 0, sizeof(*c));
     snprintf(c->target_user, sizeof(c->target_user), "auto");
     c->poll_sec         = 20;
-    c->temp_hot         = 82;
-    c->temp_cool        = 66;
-    c->temp_crit        = 92;
+    c->temp_hot         = 86;
+    c->temp_cool        = 70;
+    c->temp_crit        = 94;
     c->nvme_warn        = 70;
     c->mem_warn_pct     = 12;
     c->mem_check_sec    = 300;
@@ -363,6 +367,10 @@ static void config_defaults(Config *c) {
     c->tmpfs_warn_pct   = 75;
     c->inode_warn_pct   = 85;
     c->min_bat_pct      = 25;
+    c->auto_ac_profile  = 1;
+    snprintf(c->ac_profile, sizeof(c->ac_profile), "balanced");
+    snprintf(c->bat_profile, sizeof(c->bat_profile), "quiet");
+    c->bat_panel_power_savings = 1;
     snprintf(c->nix_gc_age, sizeof(c->nix_gc_age), "7d");
     c->tmp_max_days     = 7;
     c->cache_max_days   = 14;
@@ -430,6 +438,10 @@ static void config_load(Config *c, const char *path) {
         else if (!strcmp(k, "TMPFS_WARN_PCT"))    c->tmpfs_warn_pct = clamp_int(atoi(v), 40, 98);
         else if (!strcmp(k, "INODE_WARN_PCT"))    c->inode_warn_pct = clamp_int(atoi(v), 50, 98);
         else if (!strcmp(k, "MIN_BAT_PCT"))       c->min_bat_pct = clamp_int(atoi(v), 5, 95);
+        else if (!strcmp(k, "AUTO_AC_PROFILE"))   c->auto_ac_profile = atoi(v) ? 1 : 0;
+        else if (!strcmp(k, "AC_PROFILE"))        snprintf(c->ac_profile, sizeof(c->ac_profile), "%.31s", v);
+        else if (!strcmp(k, "BAT_PROFILE"))       snprintf(c->bat_profile, sizeof(c->bat_profile), "%.31s", v);
+        else if (!strcmp(k, "BAT_PANEL_POWER_SAVINGS")) c->bat_panel_power_savings = clamp_int(atoi(v), 0, 4);
         else if (!strcmp(k, "NIX_GC_AGE")) {
             if (valid_nix_age(v)) snprintf(c->nix_gc_age, sizeof(c->nix_gc_age), "%.31s", v);
         }
@@ -669,6 +681,18 @@ static bool is_mains_ps(const char *name) {
     snprintf(p, sizeof(p), "/sys/class/power_supply/%.63s/type", name);
     if (!read_small_file(p, buf, sizeof(buf))) return false;
     return !strcmp(buf, "Mains") || !strncmp(buf, "USB", 3);
+}
+
+static bool has_system_battery(void) {
+    DIR *d = opendir("/sys/class/power_supply");
+    if (!d) return false;
+    bool found = false;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (is_system_battery_ps(de->d_name)) { found = true; break; }
+    }
+    closedir(d);
+    return found;
 }
 
 static bool is_on_battery(void) {
@@ -1169,6 +1193,74 @@ static void apply_cooling(void) {
     snprintf(buf, sizeof(buf), "SAVED_ACPI=%s\nSAVED_EPP=%s\nSAVED_BOOST=%s\n", acpi, epp, boost);
     (void)write_atomic_file(THERMAL_STATE, buf, 0644);
     enforce_cooling_locked();
+    release_flock(lfd);
+}
+
+static void apply_panel_power_savings(int level) {
+    if (level < 0) level = 0;
+    if (level > 4) level = 4;
+    DIR *d = opendir("/sys/class/drm");
+    if (!d) return;
+    char val[8];
+    snprintf(val, sizeof(val), "%d\n", level);
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (strncmp(de->d_name, "card", 4) != 0 || !strstr(de->d_name, "-eDP-")) continue;
+        char p[320];
+        snprintf(p, sizeof(p), "/sys/class/drm/%.127s/amdgpu/panel_power_savings", de->d_name);
+        if (access(p, W_OK) == 0)
+            (void)write_sysfs_str(p, val);
+    }
+    closedir(d);
+}
+
+static int read_panel_power_savings(void) {
+    DIR *d = opendir("/sys/class/drm");
+    if (!d) return -1;
+    int lvl = -1;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (strncmp(de->d_name, "card", 4) != 0 || !strstr(de->d_name, "-eDP-")) continue;
+        char p[320];
+        snprintf(p, sizeof(p), "/sys/class/drm/%.127s/amdgpu/panel_power_savings", de->d_name);
+        long v = -1;
+        if (read_long_file(p, &v) && v >= 0 && v <= 4) {
+            lvl = (int)v;
+            break;
+        }
+    }
+    closedir(d);
+    return lvl;
+}
+
+static void apply_profile_transition(const char *prof) {
+    if (!prof || !prof[0]) return;
+    const char *acpi = "balanced", *epp = "balance_performance", *boost = "1";
+    if (!strcmp(prof, "quiet") || !strcmp(prof, "low-power") || !strcmp(prof, "power")) {
+        acpi = "quiet"; epp = "power"; boost = "0";
+    } else if (!strcmp(prof, "performance")) {
+        acpi = "performance"; epp = "performance"; boost = "1";
+    }
+
+    int lfd = acquire_flock(POWER_LOCK_PATH, 1500);
+    if (access(THERMAL_STATE, F_OK) == 0) {
+        /* Thermal cooling is active: update saved restore target without lifting cooling. */
+        char buf[256];
+        snprintf(buf, sizeof(buf), "SAVED_ACPI=%s\nSAVED_EPP=%s\nSAVED_BOOST=%s\n", acpi, epp, boost);
+        (void)write_atomic_file(THERMAL_STATE, buf, 0644);
+    } else {
+        write_platform_profile_compat(acpi);
+        set_all_cpu_epp(epp);
+        write_cpu_boost_state(boost);
+    }
+    /* Keep /etc/fioren-power-profile in sync (preserving root:video 0664 for fioren-bar). */
+    int fd = open("/etc/fioren-power-profile", O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        char line[40];
+        int n = snprintf(line, sizeof(line), "%s\n", acpi);
+        if (n > 0) { ssize_t w = write(fd, line, (size_t)n); (void)w; }
+        close(fd);
+    }
     release_flock(lfd);
 }
 
@@ -2310,11 +2402,14 @@ static int cmd_status(bool check_only) {
     printf(" dhcp=%s syslog=%s\n", dh_ok ? "ok" : "DOWN", sy_ok ? "ok" : "DOWN");
     printf("uptime        : total=%s (active=%s, slept=%s, resumes=%ld)\n",
            up_boot, up_act, up_slp, susp_cnt);
+    int abm = read_panel_power_savings();
     printf("thermal       : CPU=%dC", t.cpu_c);
     if (t.has_gpu) printf(" GPU=%dC", t.gpu_c);
     if (t.has_nvme) printf(" NVMe=%dC", t.nvme_c);
     if (t.has_bat) printf(" BAT=%dC", t.bat_c);
-    printf(" | profile=%s gov=%s epp=%s boost=%s | guard=%s\n", prof, gov, epp, boost, guard);
+    printf(" | profile=%s gov=%s epp=%s boost=%s", prof, gov, epp, boost);
+    if (abm >= 0) printf(" abm=%d", abm);
+    printf(" | guard=%s\n", guard);
     printf("memory        : used=%s/%s avail=%s (%d%%) slab=%s\n",
            m_used, m_tot, m_av, ms.avail_pct, m_slab);
     if (ms.has_zram) {
@@ -2406,6 +2501,10 @@ static int run_daemon(void) {
     double last_fd_warn_m = -1000.0;
     double last_ntp_m = -100000.0;
     int    lid_closed_streak = 0;
+    bool   has_bat = has_system_battery();
+    bool   prev_on_bat = has_bat ? is_on_battery() : false;
+    if (has_bat)
+        apply_panel_power_savings(prev_on_bat ? g_cfg.bat_panel_power_savings : 0);
 
     long susp_cnt = 0;
     (void)read_long_file(SUSPEND_CNT_FILE, &susp_cnt);
@@ -2492,6 +2591,25 @@ static int run_daemon(void) {
             if (g_cfg.ntp_enabled) {
                 last_ntp_m = now_m;
                 launch_sntp_async();
+            }
+        }
+
+        /* 2b. AC <-> Battery transition auto-profile + AMD panel power savings (ABM) */
+        if (has_bat) {
+            bool cur_on_bat = is_on_battery();
+            if (cur_on_bat != prev_on_bat) {
+                prev_on_bat = cur_on_bat;
+                int abm_lvl = cur_on_bat ? g_cfg.bat_panel_power_savings : 0;
+                apply_panel_power_savings(abm_lvl);
+                if (g_cfg.auto_ac_profile) {
+                    const char *tgt = cur_on_bat ? g_cfg.bat_profile : g_cfg.ac_profile;
+                    apply_profile_transition(tgt);
+                    log_msg("POWER", "%s -> profile=%s abm=%d",
+                            cur_on_bat ? "AC -> Battery" : "Battery -> AC", tgt, abm_lvl);
+                } else {
+                    log_msg("POWER", "%s -> abm=%d",
+                            cur_on_bat ? "AC -> Battery" : "Battery -> AC", abm_lvl);
+                }
             }
         }
 

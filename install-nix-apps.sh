@@ -215,7 +215,7 @@ if [ -d "$NIX_P/share" ]; then
     esac
 fi
 if [ -z "${QTWEBENGINE_CHROMIUM_FLAGS:-}" ]; then
-    export QTWEBENGINE_CHROMIUM_FLAGS="--lang=en-US --disable-blink-features=AutomationControlled --renderer-process-limit=3 --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --enable-gpu-rasterization --ignore-gpu-blocklist"
+    export QTWEBENGINE_CHROMIUM_FLAGS="--lang=en-US --disable-blink-features=AutomationControlled --renderer-process-limit=3 --js-flags=--max-old-space-size=512 --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiIgnoreDriverChecks"
 fi
 # Avoid Chromium reporting en-POSIX (triggers Google anti-bot CAPTCHAs) when system LANG=C.UTF-8.
 case "${LANG:-}" in

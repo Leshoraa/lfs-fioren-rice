@@ -1,6 +1,7 @@
 #!/bin/sh
 # Generate /etc/issue with a TTY-safe fastfetch banner before agetty starts.
-# OpenRC agetty declares `after local`, so tty1 shows this right above `lfs login:`.
+# Skips regeneration on normal reboots when /etc/issue already matches the running kernel
+# and is newer than /etc/fastfetch/issue.jsonc (0ms boot overhead).
 
 FASTFETCH=/usr/bin/fastfetch
 CFG=/etc/fastfetch/issue.jsonc
@@ -8,6 +9,12 @@ TMP=/etc/issue.tmp
 
 [ -x "$FASTFETCH" ] || exit 0
 [ -r "$CFG" ] || exit 0
+
+KREL="$(uname -r 2>/dev/null || true)"
+if [ -s /etc/issue ] && [ -n "$KREL" ] && [ /etc/issue -nt "$CFG" ] &&
+   grep -Fq "$KREL" /etc/issue 2>/dev/null; then
+    exit 0
+fi
 
 {
     printf '\n'
